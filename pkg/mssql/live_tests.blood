@@ -142,7 +142,7 @@ priv fn spell(v: tds.Value) -> str {
         let p = c.prepare("SELECT @n * 2", [Param.int("n", 0)])?
         for n in 0i32..3 { assert one(c.run(p, [Param.int("n", n)])?) == .Int(n * 2) }
         c.unprepare(p)?
-        assert (try c.run(p, [Param.int("n", 1)])) is .Err(.Server(_))
+        assert (try c.run(p, [Param.int("n", 1)])) is .Err(.Usage(_))
         assert c.query("SELECT 1", [])?.sets.len() == 1
     }
 }

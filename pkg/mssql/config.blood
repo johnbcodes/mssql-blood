@@ -37,6 +37,12 @@ pub struct Config {
     pub connect_timeout: std.time.Duration = std.time.nanos(15_000_000_000),
     /// The first `Client.timeout`.
     pub timeout: std.time.Duration = std.time.nanos(30_000_000_000),
+    /// How often to try logging in again when a request finds that the connection was lost since the
+    /// last one. The server then restores the session, except for what `sp_set_session_context` set.
+    /// Zero turns this off. It needs the credentials, so `connect_with_token` goes without.
+    pub reconnects: u32 = 1,
+    /// How long to wait between two tries. All of it counts towards `Client.timeout`.
+    pub reconnect_wait: std.time.Duration = std.time.nanos(10_000_000_000),
     /// The server may choose another.
     pub packet_size: u32 = 8000,
     /// Names this program and this machine in the server's views and logs.

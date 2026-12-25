@@ -1,0 +1,83 @@
+/// Lost connections on a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+/// Ends the connection of `c` from the outside.
+priv fn kill(mut judge: Client, mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let .Int(id) = one(c.batch("SELECT CAST(@@SPID AS int)")?) else { fail .Protocol("no session id") }
+    let _ = judge.batch("KILL $id")?
+    std.sys.Clock.sleep(std.time.millis(200))
+}
+
+@tag("live") test "live: a session continues on a new connection" {
+    provide { Real } {
+        for encrypt in [Encrypt.On, Encrypt.LoginOnly, Encrypt.Strict] {
+            if encrypt is .Strict && major()? < 17 { return }
+            let .Some(config) = real(encrypt) else { return }
+            let judge = connect(config)?
+            defer judge.close()
+            let c = connect(config)?
+            defer c.close()
+            let _ = c.batch("USE tempdb; SET LANGUAGE French; SET NOCOUNT ON; SET LOCK_TIMEOUT 5; SET DATEFORMAT ydm; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET CONTEXT_INFO 0x0102")?
+            let p = c.prepare("SELECT @n + 1", [Param.int("n", 0)])?
+            let state = "SELECT DB_NAME(), @@LANGUAGE, @@OPTIONS, CAST(transaction_isolation_level AS int), lock_timeout, date_format, context_info FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
+            let before = c.batch(state)?.sets[0].rows.clone()
+            let language = c.language.clone()
+            // More than once, since each restored session has to describe itself again.
+            for _i in 0..3 {
+                kill(mut judge, mut c)?
+                assert c.batch(state)?.sets[0].rows == before
+                assert c.database == "tempdb" && c.language == language
+                assert one(c.run(p, [Param.int("n", 41)])?) == .Int(42)
+            }
+            kill(mut judge, mut c)?
+            assert one(c.run(p, [Param.int("n", 41)])?) == .Int(42)
+            // Changes made since then count too, and a reset still goes back to the first login.
+            let _ = c.batch("USE master; SET LOCK_TIMEOUT 77")?
+            kill(mut judge, mut c)?
+            assert one(c.batch("SELECT @@LOCK_TIMEOUT")?) == .Int(77) && c.database == "master"
+            let _ = c.batch("USE tempdb")?
+            kill(mut judge, mut c)?
+            c.reset()?
+            assert text_of(one(c.batch("SELECT DB_NAME()")?)) == "master" && c.database == "master" && one(c.batch("SELECT @@LOCK_TIMEOUT")?) == .Int(-1)
+            kill(mut judge, mut c)?
+            assert one(c.batch("SELECT @@LOCK_TIMEOUT")?) == .Int(-1)
+        }
+    }
+}
+
+@tag("live") test "live: some sessions cannot continue" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let judge = connect(config)?
+        defer judge.close()
+        for sql in ["CREATE TABLE #t (n int)", "BEGIN TRAN", "EXEC sp_getapplock 'mssql-blood', 'Shared', 'Session'", "EXECUTE AS LOGIN = 'sa'"] {
+            let c = connect(config)?
+            defer c.close()
+            let _ = c.batch(sql)?
+            kill(mut judge, mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(_)) && !c.is_open()
+        }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE TABLE #t (n int)")?
+        let _ = c.batch("DROP TABLE #t")?
+        c.begin(.ReadCommitted)?
+        c.commit()?
+        kill(mut judge, mut c)?
+        assert one(c.batch("SELECT 1")?) == .Int(1)
+    }
+}
+
+@tag("live") test "live: a session context is lost without a word" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let judge = connect(config)?
+        defer judge.close()
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("EXEC sp_set_session_context N'who', N'me'")?
+        kill(mut judge, mut c)?
+        // If this fails, servers have learned to keep it, and `Config.reconnects` should say so.
+        assert one(c.batch("SELECT CAST(SESSION_CONTEXT(N'who') AS nvarchar(9))")?) == .Null
+    }
+}

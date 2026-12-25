@@ -1,0 +1,140 @@
+/// Logging in again when a connection is lost between two requests.
+namespace mssql
+
+/// How soon a task that waits to try again notices that it was cancelled.
+priv const NAP_NS: u64 = 100_000_000
+
+/// The sequence number by which a server says that it will never restore a session.
+priv const NEVER: u32 = 0xFFFF_FFFF
+
+/// What it takes to continue the session on a new connection.
+priv struct Recovery {
+    /// Kept only if the login offered this.
+    config: Option<Config> = .None,
+    /// The server takes part.
+    agreed: bool = false,
+    never: bool = false,
+    /// The server's own notes on how the session began, and on what changed since.
+    first: Vec<(u8, Vec<u8>)> = [],
+    changed: Map<u8, tds.SessionState> = Map.new<u8, tds.SessionState>(),
+}
+
+/// Notes what the server says about the session. Its states come one at a time.
+priv fn note_state(mut r: Recovery, s: tds.SessionState) {
+    if s.sequence == NEVER { r.never = true; return }
+    for (id, data) in s.states {
+        r.changed.insert(id, tds.SessionState { sequence: s.sequence, recoverable: s.recoverable, states: [(id, data.clone())] })
+    }
+}
+
+/// Whether the server can give another connection all that this session has.
+priv fn Recovery.is_possible(r: Recovery) -> bool {
+    if r.never { return false }
+    for id in r.changed.keys_view() { if r.changed.get_cloned(id) is .Some(s) && !s.recoverable { return false } }
+    true
+}
+
+priv fn Recovery.changes(r: Recovery) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    for id in r.changed.keys_view() { if r.changed.get_cloned(id) is .Some(s) { for (n, data) in s.states { out.push((n, data.clone())) } } }
+    out
+}
+
+/// Makes sure that a request has a connection to go to. If the server hung up since the last one,
+/// this logs in again and has the server restore the session. A request that was already sent is
+/// never repeated, since nobody can tell how far it got.
+priv fn revive(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if !c.recovery.agreed || c.phase != .Idle || wire_is_up(mut c.wire) { return }
+    let began = std.sys.Clock.now()
+    let done: Result<(), Error> = try log_in_again(mut c)
+    if move done is .Err(e) {
+        c.phase = .Broken
+        if e is .Cancelled | .Lost(_) { fail move e }
+        fail .Lost("logging in again failed: ${e.text()}")
+    }
+    c.spent += std.sys.Clock.now() - began
+}
+
+priv fn log_in_again(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let .Some(config) = c.recovery.config.clone() else { fail .Closed }
+    if c.in_transaction() { fail .Lost("a transaction was open, which the server rolled back") }
+    if !c.recovery.is_possible() { fail .Lost("the session had something that cannot be restored, such as a temporary table") }
+    let past = asked(try tds.Feature.recover(
+        tds.SessionData { database: c.home.database.clone(), collation: .Some(c.home.collation), language: c.home.language.clone(), states: c.recovery.first.clone() },
+        tds.SessionData {
+            database: if c.database == c.home.database { "" } else { c.database.clone() },
+            collation: if c.collation == c.home.collation { .None } else { .Some(c.collation) },
+            language: if c.language == c.home.language { "" } else { c.language.clone() },
+            states: c.recovery.changes(),
+        }))?
+    let end = deadline_in(c.timeout)
+    let last = Error.Closed
+    for attempt in 0..config.reconnects {
+        if attempt > 0 && !nap(config.reconnect_wait, end)? { break }
+        match move (try enter(config, .Some(past.clone()), sooner(deadline_in(config.connect_timeout), end))) {
+            .Ok(fresh) => { adopt(mut c, move fresh)?; return }
+            .Err(e) => { if !may_pass(e) { fail move e }; last = move e }
+        }
+    }
+    fail move last
+}
+
+priv fn may_pass(e: Error) -> bool {
+    match e {
+        .Io(_) | .Dns(_) | .Closed | .Timeout => true,
+        .Server(all) => { for m in all { if passes(m.number) { return true } }; false }
+        _ => false,
+    }
+}
+
+/// Errors of a server that may let us in a little later: it is starting, moving, or too busy.
+priv fn passes(number: u32) -> bool {
+    match number {
+        4060 | 4221 | 10928 | 10929 | 17187 | 18401 | 40143 | 40197 | 40501 | 40540 | 40613 | 42108 | 42109 | 49918 | 49919 | 49920 => true,
+        _ => false,
+    }
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(std.num.min(x, y)), (.Some(x), .None) => .Some(x), (.None, y) => y }
+}
+
+/// Sleeps for `d`, or not at all and returns false if `end` comes first.
+priv fn nap(d: std.time.Duration, end: Option<u64>) -> bool needs { std.sys.Clock } fails { Error } {
+    let .Some(until) = deadline_in(d) else { return true }
+    if end is .Some(e) && e <= until { return false }
+    while true {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(NAP_NS, until - now)))
+    }
+    true
+}
+
+/// Goes on with the connection of `fresh`, whose login restored the session.
+priv fn adopt(mut c: Client, move fresh: Client) needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { Error } {
+    let why = if !fresh.recovery.agreed { "the server no longer restores sessions" }
+        else if fresh.server_version.major != c.server_version.major { "the server has another version now" }
+        else { "" }
+    if why.len > 0 { fresh.close(); fail .Lost(why) }
+    let Client { wire: w, recovery, session, packet_size, encrypted, server_version, database, language, collation, descriptor, takes_tokens, token_used, .. } = move fresh
+    wire_close(std.mem.replace(mut c.wire, move w))
+    c.tokens = tds.TokenReader.new()
+    c.packet_size = packet_size
+    c.encrypted = encrypted
+    c.server_version = server_version
+    c.database = move database
+    c.language = move language
+    c.collation = collation
+    c.descriptor = descriptor
+    c.takes_tokens = takes_tokens
+    c.token_used = token_used
+    // The statements prepared before have to be prepared again.
+    c.session = session
+    // The new session counts its changes from the same beginning.
+    c.recovery.never = recovery.never
+    c.recovery.changed = Map.new<u8, tds.SessionState>()
+    note_state(mut c.recovery, tds.SessionState { sequence: 0, recoverable: true, states: recovery.first.clone() })
+    for id in recovery.changed.keys_view() { if recovery.changed.get_cloned(id) is .Some(s) { note_state(mut c.recovery, s) } }
+}

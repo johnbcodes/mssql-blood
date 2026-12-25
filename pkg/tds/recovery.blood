@@ -1,0 +1,88 @@
+/// Restoring a lost session in a new login, which Microsoft calls connection resiliency.
+namespace tds
+
+/// What a session was like. Each state is the server's own affair: a number and some bytes.
+@derive(Eq, Show)
+pub struct SessionData {
+    pub database: str = "",
+    pub collation: Option<Collation> = .None,
+    pub language: str = "",
+    pub states: Vec<(u8, Vec<u8>)> = [],
+}
+
+/// Asks a login to continue a lost session, which was like `first` when it began. `changed` has
+/// what was different at its end, and leaves the rest empty.
+pub fn Feature.recover(first: SessionData, changed: SessionData) -> Feature fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_session(mut out, first)?
+    put_session(mut out, changed)?
+    Feature { id: FEATURE_SESSION_RECOVERY, data: out.into_vec() }
+}
+
+/// The two parts that `recover` wrote.
+pub fn Feature.lost_session(f: Feature) -> (SessionData, SessionData) fails { Error } {
+    try {
+        let r = std.bytes.Reader.new(f.data)
+        let first = get_session(mut r)?
+        let changed = get_session(mut r)?
+        expect_end(r, "the session data")?
+        (move first, move changed)
+    } catch { e => fail sealed(e, "the session data") }
+}
+
+/// The states that a server's answer to the feature carries: how a session begins.
+pub fn Feature.states(f: Feature) -> Vec<(u8, Vec<u8>)> fails { Error } {
+    try { get_states(mut std.bytes.Reader.new(f.data))? } catch { e => fail sealed(e, "the session states") }
+}
+
+/// An answer to the feature with these states.
+pub fn Feature.recoverable(states: [(u8, Vec<u8>)]) -> Feature fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_states(mut out, states)?
+    Feature { id: FEATURE_SESSION_RECOVERY, data: out.into_vec() }
+}
+
+priv fn put_session(mut out: std.bytes.Bytes, d: SessionData) fails { Error } {
+    let at = out.len()
+    out.push_u32_le(0)
+    put_b_varchar(mut out, d.database, "the database")?
+    put_opt_collation(mut out, d.collation)
+    put_b_varchar(mut out, d.language, "the language")?
+    put_states(mut out, d.states)?
+    seal_u32(mut out, at, "the session data")?
+}
+
+priv fn get_session(mut r: std.bytes.Reader) -> SessionData fails { Error } {
+    let n = get_u32(mut r)?.to_u64()
+    let part = std.bytes.Reader.new(get_bytes(mut r, n)?)
+    let d = SessionData { database: get_b_varchar(mut part)? }
+    d.collation = get_opt_collation(mut part)?
+    d.language = get_b_varchar(mut part)?
+    d.states = get_states(mut part)?
+    d
+}
+
+priv fn put_states(mut out: std.bytes.Bytes, states: [(u8, Vec<u8>)]) fails { Error } {
+    for (id, data) in states {
+        out.push_byte(id)
+        if data.len() < 0xFF { out.push_byte(data.len().to_u8()); out.push_bytes(data) }
+        else {
+            out.push_byte(0xFF)
+            let at = out.len()
+            out.push_u32_le(0)
+            out.push_bytes(data)
+            seal_u32(mut out, at, "a session state")?
+        }
+    }
+}
+
+priv fn get_states(mut r: std.bytes.Reader) -> Vec<(u8, Vec<u8>)> fails { Error } {
+    let out: Vec<(u8, Vec<u8>)> = []
+    while !r.is_empty() {
+        let id = get_u8(mut r)?
+        let short_len = get_u8(mut r)?
+        let n = if short_len == 0xFF { get_u32(mut r)?.to_u64() } else { short_len.to_u64() }
+        out.push((id, get_bytes(mut r, n)?.to_vec()))
+    }
+    out
+}

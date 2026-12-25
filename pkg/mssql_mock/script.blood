@@ -32,6 +32,8 @@ pub struct Response {
     pub database: Option<str> = .None,
     /// Reports a change to this language, as SET LANGUAGE does.
     pub language: Option<str> = .None,
+    /// Reports a change to what a lost session needs to continue.
+    pub state: Option<tds.SessionState> = .None,
     /// How long the query runs. An Attention cuts it short.
     pub delay: std.time.Duration = std.time.nanos(0),
     /// Hang up once the answer is sent.
@@ -95,7 +97,11 @@ pub struct Settings {
     pub fail_commit: bool = false,
     /// Sent before the answer to any transaction request.
     pub transaction_messages: Vec<tds.ServerMessage> = [],
+    /// Offer to restore a lost session. A login that asks for it gets its database and language back.
     pub session_recovery: bool = false,
+    /// How every session begins, as the offer describes it.
+    pub session_states: Vec<(u8, Vec<u8>)> = [],
+    pub major_version: u8 = 16,
     /// Confirm a connection reset that a request asks for.
     pub reset_ack: bool = true,
     pub classification: ClassificationAck = .AsRequested,
@@ -172,6 +178,7 @@ priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
     let w = tds.TokenWriter.new()
     if r.database is .Some(d) { w.push(.EnvChange(.Database { new: d.clone(), old: "" }))? }
     if r.language is .Some(l) { w.push(.EnvChange(.Language { new: l.clone(), old: "" }))? }
+    if r.state is .Some(s) { w.push(.SessionState(s.clone()))? }
     if r.sets.is_empty() {
         for m in r.trailing { w.push(.Info(m.clone()))? }
         w.push(match r.rows_affected {

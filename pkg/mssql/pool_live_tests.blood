@@ -20,12 +20,12 @@ priv const SESSION_SQL: str = "SELECT DB_NAME(), @@LANGUAGE, @@TRANCOUNT, OBJECT
             assert c.batch(SESSION_SQL)?.sets[0].rows == fresh
             assert c.database == database && c.language == language && !c.in_transaction()
             assert (try c.run(p, [])) is .Err(.Usage(_))
-            // On another connection the same number is another statement, which must not run instead.
+            // To another connection the server may give the same handle for another statement.
             let .Some(same) = real(encrypt) else { return }
             let d = connect(same)?
             defer d.close()
             let q = d.prepare("SELECT 43", [])?
-            assert q.handle == p.handle && (try d.run(p, [])) is .Err(.Usage(_)) && one(d.run(q, [])?) == .Int(43)
+            assert (try d.run(p, [])) is .Err(.Usage(_)) && one(d.run(q, [])?) == .Int(43)
             // Transactions work as before.
             c.begin(.ReadCommitted)?
             let _ = c.batch("SELECT 1")?

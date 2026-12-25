@@ -28,7 +28,7 @@ pub struct Table {
 /// list means every column that takes values, in the type's order. The type has to be in the
 /// current database.
 pub fn Client.table(mut c: Client, type_name: str, columns: [str]) -> Table
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let parts = name_parts(type_name)?
     if parts.len() > 2 { fail .Usage("a table type has to be in the current database, so $type_name can only have a schema and a name") }
     let target = quoted_name(type_name)?

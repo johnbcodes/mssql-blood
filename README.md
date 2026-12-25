@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool, automatic reconnect |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -46,6 +46,15 @@ defer pool.close()
 
 let r = pool.with<mssql.Results, mssql.Error>() { mut c => c.batch("SELECT name FROM people")? }?
 ```
+
+### Lost connections
+
+If the server hung up between two requests, the next request logs in again and the server restores the session: database, language, `SET` options and isolation level. Prepared statements are prepared again. `Config.reconnects` and `Config.reconnect_wait` say how often to try, and zero turns it off.
+
+- A request that was already sent is never repeated, because nobody can tell how far it got.
+- A session with an open transaction, a temporary table, a cursor or a session lock cannot be restored. The request then fails with `Error.Lost` without having been sent.
+- **Values from `sp_set_session_context` are lost without a word**, because the server does not report them. If you use them, for instance for row-level security, set `reconnects` to 0.
+- Connections opened with `connect_with_token` are not restored, since their token is not kept.
 
 ### Microsoft Entra tokens
 
@@ -92,7 +101,8 @@ dev/sql-server.sh stop
 - [ ] Kerberos
 - [ ] MARS (several active queries on one connection)
 - [x] Connection reset and pooling
-- [ ] Automatic reconnect, named instances, data classification
+- [x] Automatic reconnect
+- [ ] Named instances, data classification
 - [ ] macOS and Windows
 
 **Integration**

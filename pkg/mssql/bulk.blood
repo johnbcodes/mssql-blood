@@ -52,7 +52,7 @@ priv struct Load {
 ///
 ///     c.bulk_copy("dbo.people", .{ columns: ["id", "name"] }, [[.Int(1), .Text(.from_str("Ada"))]])?
 pub fn Client.bulk_copy(mut c: Client, table: str, options: BulkOptions, rows: [Vec<tds.Value>]) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let _ = c.start_bulk(table, options)?
     for row in rows {
         if (try c.bulk_row(row)) is .Err(e) {
@@ -69,7 +69,7 @@ pub fn Client.bulk_copy(mut c: Client, table: str, options: BulkOptions, rows: [
 /// `table` is a name as SQL writes it, such as `people`, `dbo.people` or `[my db].dbo.[odd.name]`.
 /// The client's `timeout` applies to each batch.
 pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec<tds.Column>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     expect_idle(c)?
     c.copied = 0
     let target = quoted_name(table)?
@@ -113,7 +113,7 @@ pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec
 
 /// Adds a row to the bulk copy. A row that does not fit fails with `Usage` and is left out; the
 /// copy goes on, so skip it or `cancel`. After any other failure the copy is over.
-pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     expect_loading(c)?
     c.load.seen += 1
     let at = c.load.body.len()
@@ -129,7 +129,7 @@ pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std
 
 /// Ends the bulk copy and returns how many rows it stored. The server counts them, so
 /// duplicates that the table ignores are not among them.
-pub fn Client.finish_bulk(mut c: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.finish_bulk(mut c: Client) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     expect_loading(c)?
     if c.load.rows > 0 { flush_load(mut c, true)? }
     c.load = .{}
@@ -147,7 +147,7 @@ priv fn expect_loading(c: Client) fails { Error } {
 }
 
 /// Sends the rows gathered so far, and with `end` completes the batch. A failure ends the copy.
-priv fn flush_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn flush_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if (try send_load(mut c, end)) is .Err(e) {
         c.load = .{}
         fail e.clone()
@@ -155,7 +155,7 @@ priv fn flush_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, 
     c.phase = .Loading
 }
 
-priv fn send_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn send_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if !c.load.sending {
         c.phase = .Idle
         let command = c.load.command.clone()
@@ -274,7 +274,7 @@ priv fn bulk_type(t: tds.TypeInfo, collation: tds.Collation) -> (str, tds.TypeIn
 /// The collation of each `char`, `varchar` and `text` column, and "" for the others. INSERT BULK
 /// has to name it, or the server takes the bytes for another code page's.
 priv fn collation_names(mut c: Client, target: str, columns: [tds.Column]) -> Vec<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let out: Vec<str> = []
     let narrow: Vec<str> = []
     let asks: Vec<str> = []

@@ -24,10 +24,15 @@ pub fn connect(config: Config) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
     check_credentials(config, false)?
-    let deadline = deadline_in(config.connect_timeout)
+    enter(config, .None, deadline_in(config.connect_timeout))?
+}
+
+/// Logs in with settings that make sense. `past` is a lost session to continue.
+priv fn enter(config: Config, past: Option<tds.Feature>, deadline: Option<u64>) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let to = first_target(config)
     for _hop in 0..MAX_REDIRECTS + 1 {
-        match move knock(config, to, false, deadline)? {
+        match move knock(config, to, false, past, deadline)? {
             .In(c) => return move c,
             .Elsewhere(next) => to = move next,
             .Asks(c, _) => { c.close(); fail .Protocol("the server asked for a token that was not offered") }
@@ -96,7 +101,7 @@ priv fn go_on(config: Config, move e: Errand, token: std.Redacted<str>) -> Progr
 priv fn seek(config: Config, move to: Target, deadline: Option<u64>, hops: u64) -> Progress
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     for hop in hops..MAX_REDIRECTS + 1 {
-        match move knock(config, to, true, deadline)? {
+        match move knock(config, to, true, .None, deadline)? {
             .In(c) => return .In(move c),
             .Elsewhere(next) => to = move next,
             .Asks(c, info) => return .Asks(Errand { client: move c, info: move info, to: move to, deadline, hops: hop }),
@@ -110,11 +115,11 @@ priv fn first_target(config: Config) -> Target { Target { host: config.host.clon
 priv fn lost() -> Error { .Protocol("the server redirected the login more than $MAX_REDIRECTS times") }
 
 /// Connects to one server and logs in there.
-priv fn knock(config: Config, to: Target, later: bool, deadline: Option<u64>) -> Login
+priv fn knock(config: Config, to: Target, later: bool, past: Option<tds.Feature>, deadline: Option<u64>) -> Login
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let c = greet(config, to, later || config.access_token is .Some(_), deadline)?
     errdefer c.close()
-    match move log_in(mut c, config, to, later, deadline)? {
+    match move log_in(mut c, config, to, later, past, deadline)? {
         .Welcome => .In(move c),
         .Elsewhere(next) => { c.close(); .Elsewhere(move next) }
         .Asks(info) => .Asks(move c, move info),
@@ -212,7 +217,7 @@ priv fn agree(wanted: Encrypt, answer: tds.Encryption) -> bool fails { Error } {
     }
 }
 
-priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, deadline: Option<u64>) -> Verdict
+priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, past: Option<tds.Feature>, deadline: Option<u64>) -> Verdict
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let features: Vec<tds.Feature> = [
         tds.Feature { id: tds.FEATURE_UTF8 },
@@ -222,6 +227,11 @@ priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, deadline:
     ]
     if config.access_token is .Some(t) { features.push(asked(try tds.Feature.access_token(t, c.takes_tokens))?) }
     if later { features.push(tds.Feature.token_later(tds.WORKFLOW_INTERACTIVE, c.takes_tokens)) }
+    // A token that `later` brings is gone by the time that another login needs it.
+    if config.reconnects > 0 && !later {
+        c.recovery.config = .Some(config.clone())
+        features.push(past.clone() ?? tds.Feature { id: tds.FEATURE_SESSION_RECOVERY })
+    }
     let body = std.bytes.Bytes.new()
     asked(try tds.Login {
         tds_version: if config.encrypt is .Strict { tds.TDS_8_0 } else { tds.TDS_7_4 },
@@ -259,7 +269,13 @@ priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Opti
                 .EnvChange(.Routing { server, port, database }) => if route is .None {
                     route = .Some(Target { host: server.clone(), port, database: (database ?? to.database).clone() })
                 },
-                .FeatureExtAck(all) => for f in all { if f.id == tds.FEATURE_FED_AUTH { c.token_used = true } },
+                .FeatureExtAck(all) => for f in all {
+                    if f.id == tds.FEATURE_FED_AUTH { c.token_used = true }
+                    if f.id == tds.FEATURE_SESSION_RECOVERY && c.recovery.config is .Some(_) {
+                        c.recovery.agreed = true
+                        c.recovery.first = wire(try f.states())?
+                    }
+                },
                 .FedAuthInfo(info) => asks = .Some(info.clone()),
                 _ => { let _ = absorb(mut c, move t)? }
             }

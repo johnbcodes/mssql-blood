@@ -107,17 +107,7 @@ pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], cl
             out.push_u32_le(0)
             out.push_u32_le(s.sequence)
             out.push_byte(flag(s.recoverable))
-            for (id, data) in s.states {
-                out.push_byte(id)
-                if data.len() < 0xFF { out.push_byte(data.len().to_u8()); out.push_bytes(data) }
-                else {
-                    out.push_byte(0xFF)
-                    let n = out.len()
-                    out.push_u32_le(0)
-                    out.push_bytes(data)
-                    seal_u32(mut out, n, "a session state")?
-                }
-            }
+            put_states(mut out, s.states)?
             seal_u32(mut out, at, "SESSIONSTATE")?
         }
         .FedAuthInfo(i) => write_fed_auth_info(mut out, i)?,

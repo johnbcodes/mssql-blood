@@ -29,7 +29,8 @@ test "a reset starts the session afresh" {
             let _ = c.batch("move")?
             c.begin(.Snapshot)?
             assert c.database == "elsewhere" && c.language == "Français" && c.in_transaction()
-            let old = Prepared { handle: 1, session: c.session }
+            let old = Prepared { id: 1 }
+            c.statements.insert(1, Statement { sql: "SELECT 1", declared: "", handle: 1, session: c.session })
             c.reset()?
             assert c.database == database && c.language == language && !c.in_transaction()
             // The server has forgotten it.

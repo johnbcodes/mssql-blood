@@ -1,0 +1,18 @@
+namespace tds
+
+test "a lost session's record" {
+    let first = SessionData { database: "ä", collation: .Some(.latin1()), language: "us", states: [(5, [1, 2])] }
+    let f = Feature.recover(first, SessionData { states: [(7, [4])] })?
+    assert f.id == FEATURE_SESSION_RECOVERY
+    assert f.data == [18, 0, 0, 0, 1, 0xE4, 0, 5, 9, 4, 0xD0, 0, 52, 2, 0x75, 0, 0x73, 0, 5, 2, 1, 2, 6, 0, 0, 0, 0, 0, 0, 7, 1, 4]
+    let long = SessionData { database: "x", states: [(0, Vec.filled(254, 1u8)), (1, Vec.filled(255, 2u8)), (2, [])] }
+    assert Feature.recover(first, long)?.lost_session()? == (first, long)
+    for n in 0..f.data.len() { assert (try Feature { id: 1, data: f.data[0..n].to_vec() }.lost_session()) is .Err(.Protocol(_)) }
+}
+
+test "the states a session begins with" {
+    let states: Vec<(u8, Vec<u8>)> = [(0, [1]), (9, Vec.filled(300, 3u8))]
+    assert Feature.recoverable(states)?.states()? == states
+    assert Feature { id: 1 }.states()?.is_empty()
+    assert (try Feature { id: 1, data: [5, 2, 1] }.states()) is .Err(.Protocol(_))
+}

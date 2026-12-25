@@ -413,12 +413,7 @@ priv fn read_routing(mut r: std.bytes.Reader, enhanced: bool) -> EnvChange fails
 priv fn read_session_state(body: [u8]) -> Token fails { Error } {
     let r = std.bytes.Reader.new(body)
     let s = SessionState { sequence: get_u32(mut r)?, recoverable: get_u8(mut r)? & 1 == 1 }
-    while !r.is_empty() {
-        let id = get_u8(mut r)?
-        let short_len = get_u8(mut r)?
-        let n = if short_len == 0xFF { get_u32(mut r)?.to_u64() } else { short_len.to_u64() }
-        s.states.push((id, get_bytes(mut r, n)?.to_vec()))
-    }
+    s.states = get_states(mut r)?
     .SessionState(move s)
 }
 

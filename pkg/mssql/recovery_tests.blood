@@ -1,0 +1,310 @@
+/// Lost connections, against `mssql_mock`.
+namespace mssql
+
+/// A mock that restores sessions. "bye" makes it hang up, once it has answered.
+priv fn restoring(mut s: mssql_mock.State) fails { tds.Error } {
+    s.script.settings.session_recovery = true
+    s.script.settings.session_states = [(5, [255, 255]), (7, [2])]
+    let bye = mssql_mock.Response.affected(0)
+    bye.close = true
+    s.script.on("bye", bye)?
+}
+
+priv fn answers_state(mut s: mssql_mock.State, sql: str, sequence: u32, recoverable: bool, id: u8, data: [u8]) fails { tds.Error } {
+    let r = mssql_mock.Response.affected(0)
+    r.state = .Some(tds.SessionState { sequence, recoverable, states: [(id, data.to_vec())] })
+    s.script.on(sql, r)?
+}
+
+priv fn lose(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let _ = c.batch("bye")?
+    std.sys.Clock.sleep(std.time.millis(50))
+}
+
+/// Runs `body` with a client of a mock that restores sessions.
+@inline priv fn with_session<E>(reconnects: u32, body: |mut Client, std.sync.Mutex<mssql_mock.State>| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
+    let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move state)
+    asked(state.with { mut s => try restoring(mut s) })?
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+        defer mock.cancel()
+        let config = settings(mssql_mock.port_of(state)?, .Never)
+        config.reconnects = reconnects
+        config.reconnect_wait = std.time.millis(200)
+        let c = connect(config)?
+        defer c.close()
+        body(mut c, state)?
+    }
+}
+
+test "a session continues on a new connection" {
+    provide { Machine } {
+        with_session<Error>(1) { mut c, state =>
+            asked(state.with { mut s => try {
+                let moved = mssql_mock.Response.affected(0)
+                moved.database = .Some("elsewhere")
+                moved.language = .Some("Français")
+                s.script.on("move", moved)?
+                answers_state(mut s, "lock", 1, true, 5, [9, 9])?
+                answers_state(mut s, "rows", 2, true, 8, [3])?
+            } })?
+            let _ = c.batch("move")?
+            let _ = c.batch("lock")?
+            let _ = c.batch("rows")?
+            c.timeout = std.time.millis(4000)
+            for n in 1u64..3 {
+                lose(mut c)?
+                assert c.batch("SELECT 1")?.sets.len() == 1
+                assert seen(state) == n + 1 && c.is_open() && c.database == "elsewhere" && c.language == "Français"
+                assert c.timeout.ns == std.time.millis(4000).ns
+                let .Some((first, changed)) = state.with { mut s => s.connections[n].lost_session() } else { fail Error.Closed }
+                assert first == tds.SessionData { database: "master", collation: .Some(.latin1()), states: [(5, [255, 255]), (7, [2])] }
+                assert changed.database == "elsewhere" && changed.language == "Français" && changed.collation is .None
+                // The second time, what counts is how the mock described the restored session.
+                assert changed.states == (if n == 1 { [(5u8, [9u8, 9]), (8, [3])] } else { [(5, [255, 255]), (7, [2])] })
+            }
+            // The first login had nothing to restore.
+            assert state.with { mut s => s.connections[0].login.feature(tds.FEATURE_SESSION_RECOVERY) } == .Some(tds.Feature { id: tds.FEATURE_SESSION_RECOVERY })
+        }?
+    }
+}
+
+test "every kind of request can continue a session" {
+    provide { Machine } {
+        with_session<Error>(1) { mut c, state =>
+            lose(mut c)?
+            let _ = c.query("SELECT 1", [])?
+            lose(mut c)?
+            let _ = c.call("p", [])?
+            lose(mut c)?
+            c.begin(.ReadCommitted)?
+            assert c.in_transaction()
+            c.commit()?
+            lose(mut c)?
+            c.reset()?
+            assert seen(state) == 5 && state.with { mut s => s.connections[4].resets } == 1
+            // Prepared statements are prepared again. The mock does not know how, but it was asked.
+            c.statements.insert(7, Statement { sql: "SELECT 1", declared: "", handle: 1, session: c.session })
+            lose(mut c)?
+            assert (try c.run(Prepared { id: 7 }, [])) is .Err(.Protocol(_))
+            assert state.with { mut s => s.connections[5].calls.len() == 1 && s.connections[5].calls[0].procedure is .Id(tds.PROC_PREPARE) }
+            // There is nothing left to forget.
+            c.unprepare(Prepared { id: 7 })?
+            assert state.with { mut s => s.connections[5].calls.len() } == 1
+            assert (try c.unprepare(Prepared { id: 7 })) is .Err(.Usage(_))
+        }?
+    }
+}
+
+test "some sessions cannot continue" {
+    provide { Machine } {
+        for step in ["begin", "temporary table", "never"] {
+            with_session<Error>(1) { mut c, state =>
+                asked(state.with { mut s => try {
+                    answers_state(mut s, "temporary table", 1, false, 254, [5])?
+                    answers_state(mut s, "dropped", 2, true, 254, [0])?
+                    answers_state(mut s, "never", 0xFFFF_FFFF, true, 5, [])?
+                } })?
+                if step == "begin" { c.begin(.ReadCommitted)? } else { let _ = c.batch(step)? }
+                lose(mut c)?
+                assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, if step == "begin" { "transaction" } else { "restored" })
+                assert !c.is_open() && (try c.batch("SELECT 1")) is .Err(.Closed) && seen(state) == 1
+            }?
+        }
+        with_session<Error>(1) { mut c, state =>
+            asked(state.with { mut s => try {
+                answers_state(mut s, "temporary table", 1, false, 254, [5])?
+                answers_state(mut s, "dropped", 2, true, 254, [0])?
+            } })?
+            let _ = c.batch("temporary table")?
+            let _ = c.batch("dropped")?
+            lose(mut c)?
+            let _ = c.batch("SELECT 1")?
+            // A reset drops them too.
+            let _ = c.batch("temporary table")?
+            c.reset()?
+            lose(mut c)?
+            let _ = c.batch("SELECT 1")?
+            assert seen(state) == 3
+        }?
+    }
+}
+
+test "a request that was sent is not repeated" {
+    provide { Machine } {
+        with_session<Error>(1) { mut c, state =>
+            let fatal = mssql_mock.Response.error(823, 24, "the disk is gone")
+            fatal.close = true
+            asked(state.with { mut s => try s.script.on("INSERT", fatal) })?
+            c.start_batch("INSERT")?
+            assert (try c.batch("SELECT 1")) is .Err(.Busy)
+            assert (try c.collect()) is .Err(.Server(_)) && seen(state) == 1
+        }?
+    }
+}
+
+test "continuing a session can be turned off, on either side" {
+    provide { Machine } {
+        with_session<Error>(0) { mut c, state =>
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Closed | .Io(_)) && !c.is_open() && seen(state) == 1
+            assert state.with { mut s => s.connections[0].login.feature(tds.FEATURE_SESSION_RECOVERY) } is .None
+        }?
+        with_session<Error>(1) { mut c, state =>
+            state.with { mut s => s.script.settings.session_recovery = false }
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "no longer") && !c.is_open() && seen(state) == 2
+        }?
+        with_session<Error>(1) { mut c, state =>
+            state.with { mut s => s.script.settings.major_version = 17 }
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "version") && !c.is_open()
+        }?
+    }
+}
+
+priv fn refuse(state: std.sync.Mutex<mssql_mock.State>, number: Option<u32>) {
+    state.with { mut s => s.script.settings.login_error = number.map() { move n => mssql_mock.error_message(n, 14, "not now") } }
+}
+
+/// A mock that restores sessions, for tests whose tasks share it.
+priv fn restoring_state() -> std.sync.Mutex<mssql_mock.State> fails { tds.Error } {
+    let s = mssql_mock.State.new()?
+    restoring(mut s)?
+    std.sync.Mutex.new(move s)
+}
+
+test "a server that comes back late" {
+    provide { Machine } {
+        let state = restoring_state()?
+        defer let_go(move state)
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let config = settings(mssql_mock.port_of(state)?, .Never)
+            config.reconnects = 3
+            config.reconnect_wait = std.time.millis(200)
+            let c = connect(config)?
+            defer c.close()
+            // Busy at first.
+            refuse(state, .Some(40613))
+            lose(mut c)?
+            let began = std.sys.Clock.now()
+            let later = fork { std.sys.Clock.sleep(std.time.millis(300)); refuse(state, .None) }
+            defer later.cancel()
+            let _ = c.batch("SELECT 1")?
+            let took = std.sys.Clock.now() - began
+            assert seen(state) == 4 && took >= 400_000_000 && took < 3_000_000_000
+            // Busy for good.
+            refuse(state, .Some(40613))
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "40613") && seen(state) == 7
+        }
+        with_session<Error>(3) { mut c, state =>
+            // Waiting does not help here.
+            refuse(state, .Some(18456))
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "18456") && seen(state) == 2
+        }?
+    }
+}
+
+test "continuing a session counts towards the time limit" {
+    provide { Machine } {
+        with_session<Error>(100) { mut c, state =>
+            // No time for another try.
+            refuse(state, .Some(40613))
+            lose(mut c)?
+            c.timeout = std.time.millis(500)
+            let began = std.sys.Clock.now()
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(_)) && std.sys.Clock.now() - began < 1_500_000_000 && seen(state) <= 4
+        }?
+        with_session<Error>(1) { mut c, state =>
+            // A login that hangs.
+            state.with { mut s => s.script.settings.login_delay = std.time.seconds(4) }
+            lose(mut c)?
+            c.timeout = std.time.millis(300)
+            let began = std.sys.Clock.now()
+            assert (try c.batch("SELECT 1")) is .Err(.Lost(_)) && std.sys.Clock.now() - began < 2_000_000_000
+        }?
+        with_session<Error>(1) { mut c, state =>
+            asked(state.with { mut s => try {
+                s.script.settings.login_delay = std.time.millis(600)
+                let slow = mssql_mock.Response.affected(0)
+                slow.delay = std.time.millis(600)
+                s.script.on("slow", slow)?
+            } })?
+            lose(mut c)?
+            c.timeout = std.time.millis(1000)
+            assert (try c.batch("slow")) is .Err(.Timeout) && seen(state) == 2
+            // By itself it is fast enough.
+            let _ = c.batch("slow")?
+        }?
+    }
+}
+
+test "a cancelled task stops waiting for a server to come back" {
+    provide { Machine } {
+        let state = restoring_state()?
+        defer let_go(move state)
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let port = mssql_mock.port_of(state)?
+            let work = fork {
+                let config = settings(port, .Never)
+                config.reconnects = 100
+                config.reconnect_wait = std.time.seconds(60)
+                config.timeout = std.time.seconds(0)
+                let c = connect(config)?
+                defer c.close()
+                lose(mut c)?
+                refuse(state, .Some(40613))
+                if (try c.batch("SELECT 1")) is .Err(.Cancelled) && !c.is_open() { let _ = good.fetch_add(1, .Relaxed) }
+            }
+            while seen(state) < 2 { std.sys.Clock.sleep(std.time.millis(10)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let began = std.sys.Clock.now()
+            work.cancel()
+            while good.load(.Relaxed) == 0 && std.sys.Clock.now() - began < 3_000_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+        assert good.load(.Relaxed) == 1 && seen(state) == 2
+    }
+}
+
+test "a token on request leaves nothing to log in with again" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            asked(state.with { mut s => try restoring(mut s) })?
+            let c = connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new("token") }?
+            defer c.close()
+            assert state.with { mut s => s.connections[0].login.feature(tds.FEATURE_SESSION_RECOVERY) } is .None
+            lose(mut c)?
+            assert (try c.batch("SELECT 1")) is .Err(.Closed | .Io(_)) && seen(state) == 1
+            // One that came with the settings may still be good.
+            let d = connect(token_settings(port, .Never, .Some("token")))?
+            defer d.close()
+            lose(mut d)?
+            let _ = d.batch("SELECT 1")?
+            assert seen(state) == 3 && state.with { mut s => s.connections[2].token_text() } == .Some("token")
+        }?
+    }
+}
+
+test "a pool replaces a lost connection but a lease continues on one" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            asked(state.with { mut s => try restoring(mut s) })?
+            let p = pool_for(port, .{})?
+            defer p.close()
+            p.with<(), Error>() { mut c => lose(mut c)?; let _ = c.batch("SELECT 1")? }?
+            assert seen(state) == 2 && state.with { mut s => s.connections[1].is_recovery() }
+            p.with<(), Error>() { mut c => lose(mut c)? }?
+            ping(p)?
+            assert seen(state) == 3 && state.with { mut s => !s.connections[2].is_recovery() }
+        }?
+    }
+}

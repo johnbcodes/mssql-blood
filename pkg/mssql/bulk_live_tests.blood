@@ -4,7 +4,7 @@ namespace mssql
 priv fn wide(s: str) -> tds.Value { .Text(.from_str(s)) }
 
 /// The first value of the first row, as a number.
-priv fn count_of(mut c: Client, sql: str) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn count_of(mut c: Client, sql: str) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if one(c.batch(sql)?) is .Int(n) { n } else { fail .Protocol("not an int: $sql") }
 }
 

@@ -113,6 +113,18 @@ priv fn wire_next(mut w: Wire, deadline: Option<u64>) -> tds.Packet
     fail .Closed
 }
 
+/// Whether the server is still there, as far as one can tell without asking it. A machine that
+/// vanished without a word is not noticed.
+priv fn wire_is_up(mut w: Wire) -> bool needs { std.sys.Net, ossl.Native } {
+    while w.packets.pending() < READ_AHEAD {
+        match (try wire_receive(mut w)) {
+            .Ok(more) => { if !more { return true }; if (try wire_decode(mut w)) is .Err(_) { return false } }
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// A whole message, for the small ones that open a connection.
 priv fn wire_message(mut w: Wire, deadline: Option<u64>) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {

@@ -49,8 +49,12 @@ pub linear struct Client {
     priv token_used: bool = false,
     /// What a reset goes back to.
     priv home: Home = .{},
-    /// Differs for every connection, and after each reset. It tells whose a `Prepared` is.
+    /// Differs for every login. A statement's handle is good for one.
     priv session: u64 = 0,
+    priv statements: Map<u64, Statement> = Map.new<u64, Statement>(),
+    priv recovery: Recovery = .{},
+    /// How much of the next request's `timeout` is gone already.
+    priv spent: u64 = 0,
     /// How long a request may keep us waiting for the server, all waits together. Zero is forever.
     /// A change applies from the next request on.
     pub timeout: std.time.Duration,
@@ -164,8 +168,10 @@ priv fn absorb(mut c: Client, move t: tds.Token) -> Option<Item> fails { Error }
             }
             .BeginTransaction(d) | .EnlistTransaction(d) => c.descriptor = d,
             .CommitTransaction(_) | .RollbackTransaction(_) | .DefectTransaction(_) | .TransactionEnded(_) => c.descriptor = 0,
+            .ConnectionReset => c.recovery.changed = Map.new<u8, tds.SessionState>(),
             _ => {}
         },
+        .SessionState(s) => note_state(mut c.recovery, s),
         _ => {}
     }
     .None
@@ -240,7 +246,8 @@ priv fn open_request(mut c: Client) fails { Error } {
     c.phase = .Answering
     c.last_packet = false
     c.tokens = tds.TokenReader.new()
-    c.budget = if c.timeout.ns <= 0 { .None } else { .Some(c.timeout.ns.to_u64()) }
+    c.budget = if c.timeout.ns <= 0 { .None } else { .Some(c.timeout.ns.to_u64().saturating_sub(c.spent)) }
+    c.spent = 0
 }
 
 /// Sends all or some of a request, as `wire_send_part` does.
@@ -333,12 +340,13 @@ priv fn Client.headers(c: Client) -> tds.RequestHeaders { tds.RequestHeaders { d
 
 /// Runs SQL text as it is, which may hold several statements. Never build it from outside input:
 /// `query` takes parameters.
-pub fn Client.batch(mut c: Client, sql: str) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.batch(mut c: Client, sql: str) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.start_batch(sql)?
     c.collect()?
 }
 
-pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    revive(mut c)?
     let body = std.bytes.Bytes.new()
     tds.write_sql_batch(mut body, sql, c.headers())
     c.request(.SqlBatch, body.view_of())?
@@ -346,12 +354,12 @@ pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.
 
 /// Runs SQL text that names its parameters, as in `WHERE id = @id`, through `sp_executesql`.
 /// Temporary tables it makes and options it sets are gone afterwards.
-pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.start_query(sql, params)?
     c.collect()?
 }
 
-pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let all: Vec<tds.Parameter> = [text_argument(sql)]
     if !params.is_empty() {
         all.push(text_argument(declarations(params)?))
@@ -362,19 +370,25 @@ pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.
 
 /// Calls a stored procedure. Parameters go by name, and those marked `out` come back in
 /// `Results.outputs`.
-pub fn Client.call(mut c: Client, procedure: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.call(mut c: Client, procedure: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.start_call(procedure, params)?
     c.collect()?
 }
 
-pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if procedure.len == 0 { fail .Usage("the procedure has no name") }
     let all: Vec<tds.Parameter> = []
     for p in params { all.push(argument(p)?) }
     c.start_rpc(tds.RpcCall { procedure: .Name(procedure.clone()), params: move all })?
 }
 
-priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    revive(mut c)?
+    c.send_rpc(move call)?
+}
+
+/// For calls that only make sense in the session as it is.
+priv fn Client.send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     for i in 0..call.params.len() {
         if call.params[i].info.id is .NVarChar | .NChar { call.params[i].info.collation = c.collation }
     }
@@ -387,9 +401,12 @@ priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.
 /// options, and to `READ COMMITTED`. An open transaction is rolled back, and temporary tables and
 /// prepared statements are gone. The answer to the last request has to be read first. Any failure
 /// closes the connection, since nobody can tell what state it is in.
-pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     expect_idle(c)?
-    reset_by(mut c, deadline_in(c.timeout))?
+    let deadline = deadline_in(c.timeout)
+    revive(mut c)?
+    c.spent = 0
+    reset_by(mut c, deadline)?
 }
 
 /// The same with a time limit of its own.
@@ -406,7 +423,7 @@ priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sy
     c.collation = c.home.collation
     c.descriptor = 0
     c.copied = 0
-    c.session = std.sync.next_unique_id()
+    c.statements = Map.new<u64, Statement>()
     // A reset leaves the isolation level as it was.
     let body = std.bytes.Bytes.new()
     tds.write_sql_batch(mut body, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", c.headers())
@@ -429,61 +446,94 @@ priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sy
 /// A statement the server keeps ready. It belongs to the connection that prepared it, until that
 /// is reset.
 @derive(Copy, Eq, Show)
-pub struct Prepared { priv handle: i32, priv session: u64 }
+pub struct Prepared { priv id: u64 }
 
-/// Every connection counts its handles from 1, so one from elsewhere could run another statement.
-priv fn expect_own(c: Client, p: Prepared) fails { Error } {
-    if p.session != c.session { fail .Usage("the statement was prepared on another connection, or before a reset") }
+/// What a `Prepared` stands for.
+priv struct Statement {
+    sql: str,
+    declared: str,
+    /// The server's number for it in the login that `session` names. Every login counts from 1.
+    handle: i32,
+    session: u64,
 }
 
 /// Compiles a statement to run many times. Only the names and types of `params` matter here.
-pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let id = std.sync.next_unique_id()
+    c.compile(id, sql, declarations(params)?)?
+    Prepared { id }
+}
+
+priv fn Client.compile(mut c: Client, id: u64, sql: str, declared: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_PREPARE), params: [
         tds.Parameter { status: tds.PARAM_OUTPUT, info: .int(4), value: .Null },
-        text_argument(declarations(params)?),
+        text_argument(declared),
         text_argument(sql),
         tds.Parameter { info: .int(4), value: .Int(1) },
     ] })?
-    for o in c.collect()?.outputs { if o.value is .Int(handle) { return Prepared { handle, session: c.session } } }
+    for o in c.collect()?.outputs {
+        if o.value is .Int(handle) {
+            c.statements.insert(id, Statement { sql: sql.clone(), declared: declared.clone(), handle, session: c.session })
+            return
+        }
+    }
     fail .Protocol("the server gave the prepared statement no handle")
 }
 
+priv fn Client.statement(c: Client, p: Prepared) -> Statement fails { Error } {
+    let .Some(s) = c.statements.get_cloned(p.id) else { fail .Usage("the statement was prepared on another connection or before a reset, or is no longer prepared") }
+    s
+}
+
 /// Runs a prepared statement with the same parameters, in the same order, as `prepare` had.
-pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    expect_own(c, p)?
-    let all: Vec<tds.Parameter> = [tds.Parameter { info: .int(4), value: .Int(p.handle) }]
+pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let s = c.statement(p)?
+    let all: Vec<tds.Parameter> = [tds.Parameter { info: .int(4), value: .Null }]
     for x in params { all.push(argument(x)?) }
-    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
+    let began = std.sys.Clock.now()
+    revive(mut c)?
+    if s.session != c.session {
+        // A new connection does not have it.
+        c.compile(p.id, s.sql, s.declared)?
+        c.spent = std.sys.Clock.now() - began
+        s = c.statement(p)?
+    }
+    all[0].value = .Int(s.handle)
+    c.send_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
     c.collect()?
 }
 
 /// Lets the server forget a prepared statement. Closing the connection does so too.
-pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    expect_own(c, p)?
-    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(p.handle) }] })?
-    let _ = c.collect()?
+pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let s = c.statement(p)?
+    revive(mut c)?
+    if s.session == c.session {
+        c.send_rpc(tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(s.handle) }] })?
+        let _ = c.collect()?
+    }
+    let _ = c.statements.remove(p.id)
 }
 
 /// Begins a transaction. The isolation level stays in force after it ends, until changed.
-pub fn Client.begin(mut c: Client, isolation: tds.Isolation) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.begin(mut c: Client, isolation: tds.Isolation) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.manage(.Begin(tds.NewTransaction { isolation }))?
 }
 
-pub fn Client.commit(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.commit(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.manage(.Commit { name: "", next: .None })?
 }
 
-pub fn Client.rollback(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.rollback(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.manage(.Rollback { name: "", next: .None })?
 }
 
 /// Marks a point that `rollback_to` can return to.
-pub fn Client.save(mut c: Client, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.save(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.manage(.Save(point_name(name)?))?
 }
 
 /// Undoes what was done since `save`. The transaction stays open.
-pub fn Client.rollback_to(mut c: Client, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.rollback_to(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     c.manage(.Rollback { name: point_name(name)?, next: .None })?
 }
 
@@ -494,7 +544,8 @@ priv fn point_name(name: str) -> str fails { Error } {
     name.clone()
 }
 
-priv fn Client.manage(mut c: Client, command: tds.TransactionCommand) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.manage(mut c: Client, command: tds.TransactionCommand) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    revive(mut c)?
     let body = std.bytes.Bytes.new()
     asked(try tds.write_transaction(mut body, command, c.headers()))?
     c.request(.TransactionManager, body.view_of())?

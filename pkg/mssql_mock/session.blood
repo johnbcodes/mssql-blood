@@ -49,6 +49,13 @@ pub fn Connection.is_recovery(c: Connection) -> bool {
     c.login.feature(tds.FEATURE_SESSION_RECOVERY) is .Some(f) && !f.data.is_empty()
 }
 
+/// The lost session that the login wants to continue: how it began, and what changed since.
+pub fn Connection.lost_session(c: Connection) -> Option<(tds.SessionData, tds.SessionData)> {
+    if !c.is_recovery() { return .None }
+    let .Some(f) = c.login.feature(tds.FEATURE_SESSION_RECOVERY) else { return .None }
+    match move (try f.lost_session()) { .Ok(both) => .Some(move both), .Err(_) => .None }
+}
+
 /// The data classification version the client asked for.
 pub fn Connection.classification(c: Connection) -> Option<u8> {
     let .Some(f) = c.login.feature(tds.FEATURE_DATA_CLASSIFICATION) else { return .None }
@@ -209,7 +216,7 @@ priv fn greet(mut s: Session, settings: Settings, body: [u8]) -> Vec<Stage> fail
     s.greeted = true
     let out = std.bytes.Bytes.new()
     tds.Prelogin {
-        version: .{ major: 16 },
+        version: .{ major: settings.major_version },
         encryption: .Some(if s.encrypts { .On } else { .NotSupported }),
         mars: .Some(false),
         fed_auth_required: .Some(settings.fed_auth),
@@ -297,7 +304,7 @@ priv fn take_token(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fai
 
 priv fn welcome(settings: Settings) -> Vec<tds.Token> {
     [
-        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, program: "MockTdsServer", major: 16 }),
+        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, program: "MockTdsServer", major: settings.major_version }),
         .EnvChange(.Collation { new: .Some(settings.collation), old: .None }),
         .EnvChange(.Database { new: "master", old: "" }),
         .EnvChange(.PacketSize { new: PACKET_SIZE.to_u32(), old: PACKET_SIZE.to_u32() }),
@@ -306,12 +313,18 @@ priv fn welcome(settings: Settings) -> Vec<tds.Token> {
 
 priv fn welcome_tokens(settings: Settings, c: Connection) -> Vec<u8> fails { tds.Error } {
     let tokens = welcome(settings)
+    if settings.session_recovery && c.lost_session() is .Some((first, changed)) {
+        let database = if changed.database.is_empty() { first.database.clone() } else { changed.database.clone() }
+        let language = if changed.language.is_empty() { first.language.clone() } else { changed.language.clone() }
+        tokens.push(.EnvChange(.Database { new: database, old: "" }))
+        tokens.push(.EnvChange(.Language { new: language, old: "" }))
+    }
     if settings.fed_auth && c.login.feature(tds.FEATURE_FED_AUTH) is .Some(_) {
         tokens.push(.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }]))
     }
     let acks: Vec<tds.Feature> = []
     if settings.session_recovery && c.login.feature(tds.FEATURE_SESSION_RECOVERY) is .Some(_) {
-        acks.push(tds.Feature { id: tds.FEATURE_SESSION_RECOVERY })
+        acks.push(tds.Feature.recoverable(settings.session_states)?)
     }
     if c.classification() is .Some(asked) {
         let version: Option<u8> = match settings.classification { .AsRequested => .Some(asked), .Version(v) => .Some(v), .Omitted => .None }
