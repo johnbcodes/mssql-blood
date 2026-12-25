@@ -68,6 +68,8 @@ pub struct Redirect {
     /// Puts that answer before the route instead of after it.
     pub ack_first: bool = false,
     pub login_ack: bool = true,
+    /// Lets a login that brings its token later send that first.
+    pub after_token: bool = false,
     /// Further routes, which a real server never sends: enhanced ones for `Some`.
     pub extra: Vec<Option<str>> = [],
 }

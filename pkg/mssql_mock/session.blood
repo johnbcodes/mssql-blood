@@ -24,6 +24,8 @@ pub struct Connection {
     /// The procedure calls, with all their arguments.
     pub calls: Vec<tds.RpcCall> = [],
     pub transactions: Vec<tds.TransactionCommand> = [],
+    /// How many requests asked for a connection reset.
+    pub resets: u64 = 0,
     /// What was bulk loaded. The mock takes any rows, whether or not an INSERT BULK came first.
     pub loads: Vec<tds.BulkLoad> = [],
     pub closed: bool = false,
@@ -168,6 +170,7 @@ priv fn answer(mut s: Session, script: Script, m: tds.Message) -> Vec<Stage> fai
     let is_request = m.kind is .SqlBatch | .RpcRequest | .TransactionManager | .BulkLoad
     if is_request && !s.record.authenticated { return refusal("Not authenticated")? }
     s.owes_reset = is_request && m.reset is .Reset | .ResetKeepTransaction && script.settings.reset_ack
+    if is_request && !(m.reset is .Keep) { s.record.resets += 1; s.changed = true }
     s.running = is_request || m.kind is .Login7
     try {
         match m.kind {
@@ -258,10 +261,11 @@ priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Sta
     s.record.authenticated = true
     s.changed = true
     let fed_auth = s.record.login.feature(tds.FEATURE_FED_AUTH) is .Some(_)
-    if script.settings.redirect is .Some(r) {
+    let asks = fed_auth && script.settings.fed_auth && s.record.token is .None
+    if script.settings.redirect is .Some(r) && !(asks && r.after_token) {
         return [Stage { delay, tokens: redirect_tokens(r, s.record.login)? }]
     }
-    if fed_auth && script.settings.fed_auth && s.record.token is .None {
+    if asks {
         s.awaits_token = true
         s.record.authenticated = false
         return [Stage { delay, tokens: tokens_of([
@@ -287,6 +291,7 @@ priv fn take_token(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fai
     s.record.token = .Some(tds.read_fed_auth_token(body)?)
     s.record.authenticated = true
     s.changed = true
+    if script.settings.redirect is .Some(r) { return [Stage { tokens: redirect_tokens(r, s.record.login)? }] }
     let_in(mut s, script.settings, 0)?
 }
 

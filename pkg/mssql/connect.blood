@@ -48,22 +48,58 @@ pub fn connect(config: Config) -> Client
 /// it is only as trustworthy as the server.
 @inline pub fn connect_with_token<E>(config: Config, get: |tds.FedAuthInfo| -> std.Redacted<str> fails E) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    loop (at: Progress = set_out(config)?) {
+        match move at {
+            .In(c) => break move c,
+            .Asks(errand) => {
+                let token = {
+                    errdefer drop_errand(move errand)
+                    get(errand.info)?
+                }
+                continue(go_on(config, move errand, token)?)
+            }
+        }
+    }
+}
+
+/// A login that waits for its token.
+priv linear struct Errand { client: Client, info: tds.FedAuthInfo, to: Target, deadline: Option<u64>, hops: u64 }
+
+/// How far a login with a token on request has come. The caller fetches the token in between,
+/// because its callback cannot be handed on to another function.
+priv enum Progress { In(Client), Asks(Errand) }
+
+priv fn drop_errand(move e: Errand) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+    let Errand { client, .. } = move e
+    client.close()
+}
+
+priv fn set_out(config: Config) -> Progress
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
     check_credentials(config, true)?
-    let deadline = deadline_in(config.connect_timeout)
-    let to = first_target(config)
-    for _hop in 0..MAX_REDIRECTS + 1 {
+    seek(config, first_target(config), deadline_in(config.connect_timeout), 0)?
+}
+
+/// Sends the token, and tries the next server if this one redirects us after all.
+priv fn go_on(config: Config, move e: Errand, token: std.Redacted<str>) -> Progress
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let Errand { client, to, deadline, hops, .. } = move e
+    match move (try hand_over(mut client, token, to, deadline)) {
+        .Ok(.None) => .In(move client),
+        .Ok(.Some(next)) => { client.close(); seek(config, move next, deadline, hops + 1)? }
+        .Err(why) => { client.close(); fail move why }
+    }
+}
+
+/// Follows redirects until a server lets us in or asks for the token.
+priv fn seek(config: Config, move to: Target, deadline: Option<u64>, hops: u64) -> Progress
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    for hop in hops..MAX_REDIRECTS + 1 {
         match move knock(config, to, true, deadline)? {
-            .In(c) => return move c,
+            .In(c) => return .In(move c),
             .Elsewhere(next) => to = move next,
-            .Asks(c, info) => {
-                errdefer c.close()
-                let token = get(info)?
-                match move hand_over(mut c, token, to, deadline)? {
-                    .Some(next) => { c.close(); to = move next }
-                    .None => return move c,
-                }
-            }
+            .Asks(c, info) => return .Asks(Errand { client: move c, info: move info, to: move to, deadline, hops: hop }),
         }
     }
     fail lost()
@@ -89,6 +125,8 @@ priv fn knock(config: Config, to: Target, later: bool, deadline: Option<u64>) ->
 priv fn hand_over(mut c: Client, token: std.Redacted<str>, to: Target, deadline: Option<u64>) -> Option<Target>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_token(token)?
+    // An answer that is already here gets read without a look at the clock.
+    let _ = left_until(deadline)?
     let body = std.bytes.Bytes.new()
     let text = tds.Text.from_str(token.expose())
     asked(try tds.write_fed_auth_token(mut body, text.bytes()))?
@@ -235,6 +273,8 @@ priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Opti
     if !accepted { fail .Protocol("the server did not answer the login") }
     // Otherwise it let us in as someone else.
     if with_token && !c.token_used { fail .Protocol("the server ignored the access token") }
+    c.home = Home { database: c.database.clone(), language: c.language.clone(), collation: c.collation }
+    c.session = std.sync.next_unique_id()
     c.phase = .Idle
     .Welcome
 }

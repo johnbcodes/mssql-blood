@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -34,6 +34,17 @@ let _ = c.bulk_copy("dbo.people", .{ columns: ["id", "name"] }, rows)?
 let ids = c.table("dbo.id_list", [])?
 ids.add([.Int(7)])?
 let found = c.query("SELECT p.name FROM people p JOIN @ids i ON i.id = p.id", [mssql.Param.table("ids", ids)])?
+```
+
+### Connection pool
+
+Tasks can share a pool. Everyone who gets a connection finds a fresh session on it: the login's own database and options, `READ COMMITTED`, and no transaction, temporary tables or prepared statements of whoever had it before.
+
+```blood
+let pool = mssql.Pool.open(move config, .{ max_size: 20 })?
+defer pool.close()
+
+let r = pool.with<mssql.Results, mssql.Error>() { mut c => c.batch("SELECT name FROM people")? }?
 ```
 
 ### Microsoft Entra tokens
@@ -80,7 +91,8 @@ dev/sql-server.sh stop
 - [ ] Always Encrypted
 - [ ] Kerberos
 - [ ] MARS (several active queries on one connection)
-- [ ] Connection reset and pooling, automatic reconnect, named instances, data classification
+- [x] Connection reset and pooling
+- [ ] Automatic reconnect, named instances, data classification
 - [ ] macOS and Windows
 
 **Integration**

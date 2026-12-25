@@ -140,15 +140,15 @@ priv fn wire_send_all(mut w: Wire, deadline: Option<u64>) needs { std.sys.Net, s
 
 priv fn wire_send(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, deadline: Option<u64>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    let _ = wire_send_part(mut w, kind, body, packet_size, 1, true, deadline)?
+    let _ = wire_send_part(mut w, kind, body, packet_size, .Keep, 1, true, deadline)?
 }
 
 /// Sends part of a message. The first packet gets the id `first`, and the next part starts with
-/// the id this returns. Only the last part has `end`.
-priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, first: u8, end: bool, deadline: Option<u64>) -> u8
+/// the id this returns. Only the last part has `end`, and only the first can ask for a reset.
+priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, reset: tds.Reset, first: u8, end: bool, deadline: Option<u64>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let out = std.bytes.Bytes.new()
-    let next = tds.write_packets(mut out, kind, body, packet_size, .Keep, first, end)
+    let next = tds.write_packets(mut out, kind, body, packet_size, reset, first, end)
     if w.secure && w.tls is .Some(t) {
         // One write per packet: SQL Server hangs up when a TLS record holds parts of two.
         let all = out.view_of()

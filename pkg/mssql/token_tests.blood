@@ -148,6 +148,27 @@ test "tokens follow redirects" {
     }
 }
 
+test "a redirect after the token" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { last, end =>
+            with_mock<Error>(.Plain) { first, port =>
+                first.with { mut s => s.script.settings.redirect = .Some(mssql_mock.Redirect { host: "127.0.0.1", port: end, login_ack: false, after_token: true }) }
+                let asked: u64 = 0
+                let c = connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => asked += 1; std.Redacted.new("token$asked") }?
+                c.close()
+                assert first.with { mut s => s.connections[0].token_text() } == .Some("token1")
+                assert last.with { mut s => s.connections[0].token_text() } == .Some("token2")
+                // In circles.
+                last.with { mut s => s.script.settings.redirect = .Some(mssql_mock.Redirect { host: "127.0.0.1", port, login_ack: false, after_token: true }) }
+                asked = 0
+                let r = try connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => asked += 1; std.Redacted.new(TOKEN.clone()) }
+                match move r { .Ok(d) => { d.close(); assert false }, .Err(e) => assert e is .Protocol(why) && std.text.contains(why, "redirected") }
+                assert asked == 11
+            }?
+        }?
+    }
+}
+
 test "a slow token runs out of time" {
     provide { Machine } {
         with_mock<Error>(.Plain) { _state, port =>

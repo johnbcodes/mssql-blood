@@ -1,0 +1,83 @@
+/// Connection resets and the pool against a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+/// Everything about a session that a user can change and the next should not notice.
+priv const SESSION_SQL: str = "SELECT DB_NAME(), @@LANGUAGE, @@TRANCOUNT, OBJECT_ID('tempdb..#left'), @@OPTIONS, CAST(transaction_isolation_level AS int), CAST(SESSION_CONTEXT(N'who') AS nvarchar(9)), lock_timeout FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
+
+@tag("live") test "live: a reset leaves nothing behind" {
+    provide { Real } {
+        for encrypt in [Encrypt.On, Encrypt.LoginOnly] {
+            let .Some(config) = real(encrypt) else { return }
+            let c = connect(config)?
+            defer c.close()
+            let fresh = c.batch(SESSION_SQL)?.sets[0].rows.clone()
+            let (database, language) = (c.database.clone(), c.language.clone())
+            let _ = c.batch("USE tempdb; SET LANGUAGE French; SET NOCOUNT ON; SET LOCK_TIMEOUT 5; CREATE TABLE #left (n int); EXEC sp_set_session_context N'who', N'me'; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")?
+            let p = c.prepare("SELECT 42", [])?
+            c.begin(.Serializable)?
+            assert c.database == "tempdb" && c.batch(SESSION_SQL)?.sets[0].rows != fresh
+            c.reset()?
+            assert c.batch(SESSION_SQL)?.sets[0].rows == fresh
+            assert c.database == database && c.language == language && !c.in_transaction()
+            assert (try c.run(p, [])) is .Err(.Usage(_))
+            // On another connection the same number is another statement, which must not run instead.
+            let .Some(same) = real(encrypt) else { return }
+            let d = connect(same)?
+            defer d.close()
+            let q = d.prepare("SELECT 43", [])?
+            assert q.handle == p.handle && (try d.run(p, [])) is .Err(.Usage(_)) && one(d.run(q, [])?) == .Int(43)
+            // Transactions work as before.
+            c.begin(.ReadCommitted)?
+            let _ = c.batch("SELECT 1")?
+            c.commit()?
+        }
+    }
+}
+
+/// The next user can make the same temporary table only if this one's is gone.
+priv fn own_table(p: Pool, n: i32) -> tds.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    one(p.with<Results, Error>() { mut c =>
+        let _ = c.batch("CREATE TABLE #mine (n int); INSERT #mine VALUES ($n)")?
+        c.query("SELECT SUM(n) FROM #mine WHERE n = @n", [Param.int("n", n)])?
+    }?)
+}
+
+@tag("live") test "live: a pool shared by many tasks" {
+    provide { Real, std.tasks.PoolTasks } {
+        let .Some(config) = real(.On) else { return }
+        let p = Pool.open(move config, .{ max_size: 4 })?
+        defer p.close()
+        let good = std.sync.Atomic.new(0u64)
+        std.tasks.par_for([i for i in 0..16]) { t => for i in 0..25 {
+            let n = (t * 100 + i).to_i32()
+            if (try own_table(p, n)) is .Ok(v) && v == .Int(n) { let _ = good.fetch_add(1, .Relaxed) }
+        } }
+        let s = p.stats()
+        assert good.load(.Relaxed) == 400 && s.in_use == 0 && s.idle <= 4 && s.misses <= 4 && s.hits + s.misses == 400
+    }
+}
+
+@tag("live") test "live: a pool after lost connections and forgotten transactions" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let .Some(other) = real(.On) else { return }
+        let judge = connect(other)?
+        defer judge.close()
+        let _ = judge.batch("DROP TABLE IF EXISTS tempdb.dbo.blood_pool; CREATE TABLE tempdb.dbo.blood_pool (n int)")?
+        defer { let _ = try judge.batch("DROP TABLE IF EXISTS tempdb.dbo.blood_pool") }
+        let p = Pool.open(move config, .{ max_size: 1 })?
+        defer p.close()
+        p.with<(), Error>() { mut c =>
+            c.begin(.ReadCommitted)?
+            let _ = c.batch("INSERT tempdb.dbo.blood_pool VALUES (1)")?
+        }?
+        // Nothing holds the row any more, and it is gone.
+        assert one(judge.batch("SET LOCK_TIMEOUT 5000; SELECT COUNT(*) FROM tempdb.dbo.blood_pool")?) == .Int(0)
+        let spid = one(p.with<Results, Error>() { mut c => c.batch("SELECT CAST(@@SPID AS int)")? }?)
+        let .Int(id) = spid else { fail Error.Protocol("no session id") }
+        let _ = judge.batch("KILL $id")?
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert one(p.with<Results, Error>() { mut c => c.batch("SELECT 7")? }?) == .Int(7)
+        assert p.stats().invalidated == 2 && p.stats().idle == 1
+    }
+}

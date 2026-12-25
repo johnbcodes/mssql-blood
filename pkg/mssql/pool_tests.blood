@@ -1,0 +1,260 @@
+/// Connection resets and the pool, against `mssql_mock`.
+namespace mssql
+
+priv fn pool_for(port: u16, options: PoolOptions) -> Pool fails { Error } { Pool.open(settings(port, .Never), options)? }
+
+priv fn ping(p: Pool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    p.with<(), Error>() { mut c => assert c.batch("SELECT 1")?.sets.len() == 1 }?
+}
+
+/// Two connections at once.
+priv fn two(p: Pool) -> (Lease, Lease) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let a = p.acquire()?
+    errdefer p.discard(move a)
+    let b = p.acquire()?
+    (move a, move b)
+}
+
+priv fn seen(state: std.sync.Mutex<mssql_mock.State>) -> u64 { state.with { mut s => s.connections.len() } }
+
+test "a reset starts the session afresh" {
+    let script = mssql_mock.Script.new()?
+    let moved = mssql_mock.Response.affected(0)
+    moved.database = .Some("elsewhere")
+    moved.language = .Some("Français")
+    script.on("move", moved)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, state =>
+            let (database, language) = (c.database.clone(), c.language.clone())
+            let _ = c.batch("move")?
+            c.begin(.Snapshot)?
+            assert c.database == "elsewhere" && c.language == "Français" && c.in_transaction()
+            let old = Prepared { handle: 1, session: c.session }
+            c.reset()?
+            assert c.database == database && c.language == language && !c.in_transaction()
+            // The server has forgotten it.
+            assert (try c.run(old, [])) is .Err(.Usage(_)) && (try c.unprepare(old)) is .Err(.Usage(_))
+            assert c.batch("SELECT 1")?.sets.len() == 1
+            // One request asked for it, outside of the transaction.
+            assert state.with { mut s => (s.connections[0].resets, s.connections[0].requests.len()) } == (1, 3)
+            assert state.with { mut s => s.connections[0].requests[1].descriptor } == 0
+        }?
+    }
+}
+
+test "a reset that fails closes the connection" {
+    let script = mssql_mock.Script.new()?
+    script.settings.reset_ack = false
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, _state =>
+            c.start_batch("SELECT 1")?
+            // Too early, which does no harm.
+            assert (try c.reset()) is .Err(.Busy)
+            let _ = c.collect()?
+            assert (try c.reset()) is .Err(.Protocol(why)) && std.text.contains(why, "confirm")
+            assert !c.is_open() && (try c.reset()) is .Err(.Closed)
+        }?
+    }
+}
+
+test "a pool uses connections again" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{})?
+            defer p.close()
+            for _i in 0..5 { ping(p)? }
+            let s = p.stats()
+            assert seen(state) == 1 && s.idle == 1 && s.in_use == 0 && s.misses == 1 && s.hits == 4
+            // Once for each time but the first.
+            assert state.with { mut s => s.connections[0].resets } == 4
+            // What one user changed does not reach the next.
+            p.with<(), Error>() { mut c => c.timeout = std.time.millis(1) }?
+            p.with<(), Error>() { mut c => assert c.timeout.ns == std.time.millis(5000).ns }?
+        }?
+    }
+}
+
+test "a pool has room for so many" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{ max_size: 2, wait_timeout: std.time.millis(50) })?
+            defer p.close()
+            let (a, b) = two(p)?
+            match move (try p.acquire()) { .Ok(c) => { p.release(move c); assert false }, .Err(e) => assert e is .Exhausted }
+            p.release(move a)
+            assert (try ping(p)) is .Ok(_)
+            p.discard(move b)
+            let s = p.stats()
+            assert s.idle == 1 && s.in_use == 0 && s.invalidated == 1 && seen(state) == 2
+            // A place given up can be filled again.
+            let (c, d) = two(p)?
+            p.release(move c)
+            p.release(move d)
+            assert seen(state) == 3
+        }?
+    }
+}
+
+test "tasks take turns with a pool" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{ max_size: 3 })?
+            defer p.close()
+            let good = std.sync.Atomic.new(0u64)
+            std.tasks.par_for([i for i in 0..12]) { _t => for _i in 0..20 { if (try ping(p)) is .Ok(_) { let _ = good.fetch_add(1, .Relaxed) } } }
+            assert good.load(.Relaxed) == 240
+            let s = p.stats()
+            assert seen(state) <= 3 && s.idle == seen(state) && s.in_use == 0 && s.hits + s.misses == 240
+        }?
+    }
+}
+
+test "a pool replaces connections that died while idle" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let last = mssql_mock.Response.affected(1)
+            last.close = true
+            asked(state.with { mut s => try s.script.on("last words", last) })?
+            let p = pool_for(port, .{ max_size: 2 })?
+            defer p.close()
+            let (a, b) = two(p)?
+            assert (try a.client.batch("last words")) is .Ok(_)
+            assert (try b.client.batch("last words")) is .Ok(_)
+            p.release(move a)
+            p.release(move b)
+            assert p.stats().idle == 2
+            std.sys.Clock.sleep(std.time.millis(50))
+            ping(p)?
+            assert seen(state) == 3 && p.stats().idle == 1 && p.stats().in_use == 0
+            assert p.permits.available_permits() == 2
+        }?
+    }
+}
+
+test "a pool keeps no connection that is in the middle of something" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{ max_size: 1 })?
+            defer p.close()
+            p.with<(), Error>() { mut c => c.begin(.ReadCommitted)? }?
+            assert p.stats().idle == 0
+            p.with<(), Error>() { mut c => c.start_batch("SELECT 1")? }?
+            assert p.stats().idle == 0
+            // A failure of the server leaves the connection as good as before.
+            asked(state.with { mut s => try s.script.on("fail", mssql_mock.Response.error(208, 16, "no such table")) })?
+            assert (try p.with<Results, Error>() { mut c => c.batch("fail")? }) is .Err(e) && e.number() == .Some(208)
+            assert p.stats().idle == 1 && seen(state) == 3
+        }?
+    }
+}
+
+test "a login that fails leaves its place free" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{ max_size: 1, wait_timeout: std.time.millis(50) })?
+            defer p.close()
+            state.with { mut s => s.script.settings.login_error = .Some(mssql_mock.error_message(18456, 14, "Login failed.")) }
+            for _i in 0..3 { assert (try ping(p)) is .Err(e) && e.number() == .Some(18456) }
+            state.with { mut s => s.script.settings.login_error = .None }
+            ping(p)?
+            assert p.stats().idle == 1 && p.stats().in_use == 0
+        }?
+    }
+}
+
+test "a pool lets go of old connections" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = pool_for(port, .{ idle_timeout: std.time.millis(20) })?
+            defer p.close()
+            ping(p)?
+            std.sys.Clock.sleep(std.time.millis(40))
+            assert p.evict_expired() == 1 && p.evict_expired() == 0
+            ping(p)?
+            std.sys.Clock.sleep(std.time.millis(40))
+            ping(p)?
+            assert seen(state) == 3 && p.stats().evicted_idle == 2
+            // The age counts from the login, not from the last use.
+            let q = pool_for(port, .{ max_lifetime: std.time.millis(20) })?
+            defer q.close()
+            ping(q)?
+            std.sys.Clock.sleep(std.time.millis(40))
+            ping(q)?
+            assert seen(state) == 5
+        }?
+    }
+}
+
+test "a pool asks for a token for each new connection" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let p = Pool.open(token_settings(port, .Never, .None), .{ max_size: 1, wait_timeout: std.time.millis(50) })?
+            defer p.close()
+            for _i in 0..2 {
+                let offline = try {
+                    let l = p.acquire_with_token<FetchError>() { _info => fail FetchError.Offline }?
+                    p.release(move l)
+                    false
+                } catch { FetchError.Offline => true, _ => false }
+                assert offline
+            }
+            let asked: u64 = 0
+            for _i in 0..3 {
+                let l = p.acquire_with_token<Error>() { _info => asked += 1; std.Redacted.new("token$asked") }?
+                p.release(move l)
+            }
+            assert asked == 1 && p.stats().hits == 2
+        }?
+    }
+}
+
+test "a cancelled task stops waiting for a connection" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { _state, port =>
+            let p = pool_for(port, .{ max_size: 1, wait_timeout: std.time.seconds(0) })?
+            defer p.close()
+            let only = p.acquire()?
+            let began = std.sys.Clock.now()
+            scope {
+                let work = fork { let _ = try ping(p) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                work.cancel()
+            }
+            assert std.sys.Clock.now() - began < 5_000_000_000
+            p.release(move only)
+            ping(p)?
+        }?
+    }
+}
+
+test "a cancelled task gives up on a connection that does not answer" {
+    let script = mssql_mock.Script.new()?
+    let slow = mssql_mock.Response.affected(0)
+    slow.delay = std.time.seconds(60)
+    script.on("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", slow)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut _c, state =>
+            let p = pool_for(mssql_mock.port_of(state) ?? 0, .{ max_size: 2 })?
+            defer p.close()
+            ping(p)?
+            let began = std.sys.Clock.now()
+            scope {
+                let work = fork { let _ = try ping(p) }
+                std.sys.Clock.sleep(std.time.millis(100))
+                work.cancel()
+            }
+            assert std.sys.Clock.now() - began < 3_000_000_000
+            let s = p.stats()
+            assert s.idle == 0 && s.in_use == 0 && s.invalidated == 1 && p.permits.available_permits() == 2
+        }?
+    }
+}
+
+test "pools that make no sense" {
+    for options in [PoolOptions { max_size: 0 }, PoolOptions { max_size: 1, min_idle: 2 }] {
+        match move (try Pool.open(settings(1433, .On), options)) {
+            .Ok(p) => { provide { Machine } { p.close() }; assert false }
+            .Err(e) => assert e is .Usage(_),
+        }
+    }
+}

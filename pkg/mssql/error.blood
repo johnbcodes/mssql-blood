@@ -25,6 +25,8 @@ pub enum Error {
     /// The last answer has not been read to its end, or a bulk copy has not been finished. Go on
     /// with it, or `cancel` it.
     Busy,
+    /// Every connection of the pool was in use, for as long as we were prepared to wait.
+    Exhausted,
 }
 
 /// A sentence for people. For server errors, the first message.
@@ -44,6 +46,7 @@ pub fn Error.text(e: Error) -> str {
         .Cancelled => "cancelled",
         .Closed => "the connection is closed",
         .Busy => "the last answer or bulk copy has not been finished",
+        .Exhausted => "every connection of the pool is in use",
     }
 }
 

@@ -17,6 +17,9 @@ priv enum Phase {
     Broken,
 }
 
+/// What the server chose when the login ended.
+priv struct Home { database: str = "", language: str = "", collation: tds.Collation = tds.Collation.latin1() }
+
 /// A connection to a SQL Server, which does one thing at a time.
 ///
 ///     let c = connect(Config { host: "db.example.com", user: "app", password: std.Redacted.new(move secret) })?
@@ -44,6 +47,10 @@ pub linear struct Client {
     priv takes_tokens: bool = false,
     /// The server confirmed that it uses the access token.
     priv token_used: bool = false,
+    /// What a reset goes back to.
+    priv home: Home = .{},
+    /// Differs for every connection, and after each reset. It tells whose a `Prepared` is.
+    priv session: u64 = 0,
     /// How long a request may keep us waiting for the server, all waits together. Zero is forever.
     /// A change applies from the next request on.
     pub timeout: std.time.Duration,
@@ -239,7 +246,7 @@ priv fn open_request(mut c: Client) fails { Error } {
 /// Sends all or some of a request, as `wire_send_part` does.
 priv fn send_part(mut c: Client, kind: tds.PacketType, body: [u8], first: u8, end: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let began = std.sys.Clock.now()
-    let sent: Result<u8, Error> = try wire_send_part(mut c.wire, kind, body, c.packet_size, first, end, c.due(began))
+    let sent: Result<u8, Error> = try wire_send_part(mut c.wire, kind, body, c.packet_size, .Keep, first, end, c.due(began))
     c.spend(began)
     match move sent { .Ok(next) => next, .Err(e) => fail c.settle(move e) }
 }
@@ -376,9 +383,58 @@ priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.
     c.request(.RpcRequest, body.view_of())?
 }
 
-/// A statement the server keeps ready. It belongs to the connection that prepared it.
+/// Starts the session afresh, as if just logged in: back to the login's database, language and
+/// options, and to `READ COMMITTED`. An open transaction is rolled back, and temporary tables and
+/// prepared statements are gone. The answer to the last request has to be read first. Any failure
+/// closes the connection, since nobody can tell what state it is in.
+pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_idle(c)?
+    reset_by(mut c, deadline_in(c.timeout))?
+}
+
+/// The same with a time limit of its own.
+priv fn reset_by(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let done: Result<(), Error> = try c.start_afresh(deadline)
+    if move done is .Err(e) { c.phase = .Broken; fail move e }
+}
+
+priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    open_request(mut c)?
+    // The server goes back to these without a word.
+    c.database = c.home.database.clone()
+    c.language = c.home.language.clone()
+    c.collation = c.home.collation
+    c.descriptor = 0
+    c.copied = 0
+    c.session = std.sync.next_unique_id()
+    // A reset leaves the isolation level as it was.
+    let body = std.bytes.Bytes.new()
+    tds.write_sql_batch(mut body, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", c.headers())
+    let _ = wire_send_part(mut c.wire, .SqlBatch, body.view_of(), c.packet_size, .Reset, 1, true, deadline)?
+    let confirmed = false
+    while !c.last_packet {
+        c.take_packet(deadline)?
+        while wire(try c.tokens.next())? is .Some(t) {
+            if t is .EnvChange(.ConnectionReset) { confirmed = true }
+            let _ = absorb(mut c, move t)?
+        }
+    }
+    wire(try c.tokens.finish())?
+    let errors = std.mem.take(mut c.errors)
+    c.finish()
+    if !errors.is_empty() { fail .Server(move errors) }
+    if !confirmed { fail .Protocol("the server did not confirm the reset") }
+}
+
+/// A statement the server keeps ready. It belongs to the connection that prepared it, until that
+/// is reset.
 @derive(Copy, Eq, Show)
-pub struct Prepared { priv handle: i32 }
+pub struct Prepared { priv handle: i32, priv session: u64 }
+
+/// Every connection counts its handles from 1, so one from elsewhere could run another statement.
+priv fn expect_own(c: Client, p: Prepared) fails { Error } {
+    if p.session != c.session { fail .Usage("the statement was prepared on another connection, or before a reset") }
+}
 
 /// Compiles a statement to run many times. Only the names and types of `params` matter here.
 pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
@@ -388,12 +444,13 @@ pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared need
         text_argument(sql),
         tds.Parameter { info: .int(4), value: .Int(1) },
     ] })?
-    for o in c.collect()?.outputs { if o.value is .Int(handle) { return Prepared { handle } } }
+    for o in c.collect()?.outputs { if o.value is .Int(handle) { return Prepared { handle, session: c.session } } }
     fail .Protocol("the server gave the prepared statement no handle")
 }
 
 /// Runs a prepared statement with the same parameters, in the same order, as `prepare` had.
 pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_own(c, p)?
     let all: Vec<tds.Parameter> = [tds.Parameter { info: .int(4), value: .Int(p.handle) }]
     for x in params { all.push(argument(x)?) }
     c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
@@ -402,6 +459,7 @@ pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs 
 
 /// Lets the server forget a prepared statement. Closing the connection does so too.
 pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_own(c, p)?
     c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(p.handle) }] })?
     let _ = c.collect()?
 }
