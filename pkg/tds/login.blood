@@ -41,6 +41,33 @@ priv const DEFAULT_FLAGS2: u8 = FLAGS2_INIT_LANGUAGE_FATAL | FLAGS2_ODBC
 @derive(Eq, Show)
 pub struct Feature { pub id: u8, pub data: Vec<u8> = [] }
 
+/// How a federated-auth login gives its access token: inside the login, or after the server has
+/// said in FEDAUTHINFO where to get one. The names are the protocol's own.
+pub const FED_AUTH_SECURITY_TOKEN: u8 = 1
+pub const FED_AUTH_ADAL: u8 = 2
+
+/// How a client without a token means to get one.
+pub const WORKFLOW_PASSWORD: u8 = 1
+pub const WORKFLOW_INTEGRATED: u8 = 2
+pub const WORKFLOW_INTERACTIVE: u8 = 3
+
+/// A login with this Microsoft Entra access token. `echo` repeats what the server's PRELOGIN said
+/// in `fed_auth_required`.
+pub fn Feature.access_token(token: std.Redacted<str>, echo: bool) -> Feature fails { Error } {
+    let text = Text.from_str(token.expose())
+    let data = std.bytes.Bytes.new()
+    data.push_byte((FED_AUTH_SECURITY_TOKEN << 1) | flag(echo))
+    data.push_u32_le(0)
+    data.push_bytes(text.bytes())
+    seal_u32(mut data, 1, "the access token")?
+    Feature { id: FEATURE_FED_AUTH, data: data.into_vec() }
+}
+
+/// A login whose access token comes later, in a message of its own.
+pub fn Feature.token_later(workflow: u8, echo: bool) -> Feature {
+    Feature { id: FEATURE_FED_AUTH, data: [(FED_AUTH_ADAL << 1) | flag(echo), workflow] }
+}
+
 /// A SQL login or federated-auth login record.
 pub struct Login {
     pub tds_version: u32 = TDS_7_4,

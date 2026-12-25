@@ -40,6 +40,10 @@ pub linear struct Client {
     priv descriptor: u64 = 0,
     priv packet_size: u64,
     priv load: Load = .{},
+    /// The server's PRELOGIN said that it takes access tokens.
+    priv takes_tokens: bool = false,
+    /// The server confirmed that it uses the access token.
+    priv token_used: bool = false,
     /// How long a request may keep us waiting for the server, all waits together. Zero is forever.
     /// A change applies from the next request on.
     pub timeout: std.time.Duration,

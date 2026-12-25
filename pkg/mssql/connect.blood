@@ -7,21 +7,97 @@ priv const MAX_REDIRECTS: u64 = 10
 /// Where a login goes.
 priv struct Target { host: str, port: u16, database: str }
 
+/// How far one server has let us in.
+priv enum Login {
+    In(Client),
+    /// This server sends us on to another.
+    Elsewhere(Target),
+    /// It wants an access token.
+    Asks(Client, tds.FedAuthInfo),
+}
+
+/// What an answer to a login says.
+priv enum Verdict { Welcome, Elsewhere(Target), Asks(tds.FedAuthInfo) }
+
 /// Connects and logs in, following the server's redirects.
 pub fn connect(config: Config) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
+    check_credentials(config, false)?
     let deadline = deadline_in(config.connect_timeout)
-    let to = Target { host: config.host.clone(), port: config.port, database: config.database.clone() }
+    let to = first_target(config)
     for _hop in 0..MAX_REDIRECTS + 1 {
-        let c = greet(config, to, deadline)?
-        match move (try log_in(mut c, config, to, deadline)) {
-            .Ok(.None) => return move c,
-            .Ok(.Some(next)) => { c.close(); to = move next }
-            .Err(e) => { c.close(); fail move e }
+        match move knock(config, to, false, deadline)? {
+            .In(c) => return move c,
+            .Elsewhere(next) => to = move next,
+            .Asks(c, _) => { c.close(); fail .Protocol("the server asked for a token that was not offered") }
         }
     }
-    fail .Protocol("the server redirected the login more than $MAX_REDIRECTS times")
+    fail lost()
+}
+
+/// Connects with a Microsoft Entra access token that `get` fetches when the server asks for one.
+/// The server says what the token has to be for, in `spn`, and where to get it, in `sts_url`.
+///
+///     let c = connect_with_token<MyError>(Config { host: "db.example.com" }) { info =>
+///         my_token_for(info.spn, info.sts_url)?
+///     }?
+///
+/// The connection waits meanwhile, and the time counts towards `connect_timeout`. After a redirect
+/// the next server asks again. Check that `sts_url` is one you know before sending it a secret:
+/// it is only as trustworthy as the server.
+@inline pub fn connect_with_token<E>(config: Config, get: |tds.FedAuthInfo| -> std.Redacted<str> fails E) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    check_config(config)?
+    check_credentials(config, true)?
+    let deadline = deadline_in(config.connect_timeout)
+    let to = first_target(config)
+    for _hop in 0..MAX_REDIRECTS + 1 {
+        match move knock(config, to, true, deadline)? {
+            .In(c) => return move c,
+            .Elsewhere(next) => to = move next,
+            .Asks(c, info) => {
+                errdefer c.close()
+                let token = get(info)?
+                match move hand_over(mut c, token, to, deadline)? {
+                    .Some(next) => { c.close(); to = move next }
+                    .None => return move c,
+                }
+            }
+        }
+    }
+    fail lost()
+}
+
+priv fn first_target(config: Config) -> Target { Target { host: config.host.clone(), port: config.port, database: config.database.clone() } }
+
+priv fn lost() -> Error { .Protocol("the server redirected the login more than $MAX_REDIRECTS times") }
+
+/// Connects to one server and logs in there.
+priv fn knock(config: Config, to: Target, later: bool, deadline: Option<u64>) -> Login
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let c = greet(config, to, later || config.access_token is .Some(_), deadline)?
+    errdefer c.close()
+    match move log_in(mut c, config, to, later, deadline)? {
+        .Welcome => .In(move c),
+        .Elsewhere(next) => { c.close(); .Elsewhere(move next) }
+        .Asks(info) => .Asks(move c, move info),
+    }
+}
+
+/// Sends the token that the server asked for. It lets us in, or says where to go instead.
+priv fn hand_over(mut c: Client, token: std.Redacted<str>, to: Target, deadline: Option<u64>) -> Option<Target>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    check_token(token)?
+    let body = std.bytes.Bytes.new()
+    let text = tds.Text.from_str(token.expose())
+    asked(try tds.write_fed_auth_token(mut body, text.bytes()))?
+    wire_send(mut c.wire, .FedAuthToken, body.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
+    match move read_verdict(mut c, to, true, deadline)? {
+        .Welcome => .None,
+        .Elsewhere(next) => .Some(move next),
+        .Asks(_) => fail .Protocol("the server asked for a token twice"),
+    }
 }
 
 /// Tries the host's addresses in turn, sharing the time left between them.
@@ -66,7 +142,7 @@ priv fn open_wire(config: Config, to: Target, deadline: Option<u64>) -> Wire
 }
 
 /// Connects and agrees on encryption. The login comes next.
-priv fn greet(config: Config, to: Target, deadline: Option<u64>) -> Client
+priv fn greet(config: Config, to: Target, with_token: bool, deadline: Option<u64>) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let w = open_wire(config, to, deadline)?
     errdefer wire_close(move w)
@@ -75,6 +151,7 @@ priv fn greet(config: Config, to: Target, deadline: Option<u64>) -> Client
     asked(try tds.Prelogin {
         encryption: .Some(match config.encrypt { .Strict | .On => .On, .LoginOnly => .Off, .Never => .NotSupported }),
         mars: .Some(false),
+        fed_auth_required: if with_token { .Some(true) } else { .None },
     }.write(mut hello))?
     wire_send(mut w, .Prelogin, hello.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
     let answer = wire(try tds.Prelogin.read(wire_message(mut w, deadline)?))?
@@ -83,6 +160,7 @@ priv fn greet(config: Config, to: Target, deadline: Option<u64>) -> Client
     Client {
         wire: move w, tokens: .new(), timeout: config.timeout, encrypted: whole,
         server_version: answer.version, packet_size: tds.DEFAULT_PACKET_SIZE,
+        takes_tokens: answer.fed_auth_required ?? false,
     }
 }
 
@@ -96,9 +174,16 @@ priv fn agree(wanted: Encrypt, answer: tds.Encryption) -> bool fails { Error } {
     }
 }
 
-/// Logs in, or says where to go instead.
-priv fn log_in(mut c: Client, config: Config, to: Target, deadline: Option<u64>) -> Option<Target>
+priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, deadline: Option<u64>) -> Verdict
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let features: Vec<tds.Feature> = [
+        tds.Feature { id: tds.FEATURE_UTF8 },
+        tds.Feature { id: tds.FEATURE_JSON, data: [1] },
+        tds.Feature { id: tds.FEATURE_VECTOR, data: [1] },
+        tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING },
+    ]
+    if config.access_token is .Some(t) { features.push(asked(try tds.Feature.access_token(t, c.takes_tokens))?) }
+    if later { features.push(tds.Feature.token_later(tds.WORKFLOW_INTERACTIVE, c.takes_tokens)) }
     let body = std.bytes.Bytes.new()
     asked(try tds.Login {
         tds_version: if config.encrypt is .Strict { tds.TDS_8_0 } else { tds.TDS_7_4 },
@@ -112,16 +197,18 @@ priv fn log_in(mut c: Client, config: Config, to: Target, deadline: Option<u64>)
         library_name: "mssql-blood",
         language: config.language.clone(),
         database: to.database.clone(),
-        features: [
-            tds.Feature { id: tds.FEATURE_UTF8 },
-            tds.Feature { id: tds.FEATURE_JSON, data: [1] },
-            tds.Feature { id: tds.FEATURE_VECTOR, data: [1] },
-            tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING },
-        ],
+        features: move features,
     }.write(mut body))?
     wire_send(mut c.wire, .Login7, body.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
     if !c.encrypted { c.wire.secure = false }
+    read_verdict(mut c, to, later || config.access_token is .Some(_), deadline)?
+}
+
+/// Reads the answer to a login, or to a token sent after it.
+priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Option<u64>) -> Verdict
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let route: Option<Target> = .None
+    let asks: Option<tds.FedAuthInfo> = .None
     let accepted = false
     let last = false
     while !last {
@@ -134,6 +221,8 @@ priv fn log_in(mut c: Client, config: Config, to: Target, deadline: Option<u64>)
                 .EnvChange(.Routing { server, port, database }) => if route is .None {
                     route = .Some(Target { host: server.clone(), port, database: (database ?? to.database).clone() })
                 },
+                .FeatureExtAck(all) => for f in all { if f.id == tds.FEATURE_FED_AUTH { c.token_used = true } },
+                .FedAuthInfo(info) => asks = .Some(info.clone()),
                 _ => { let _ = absorb(mut c, move t)? }
             }
         }
@@ -141,10 +230,13 @@ priv fn log_in(mut c: Client, config: Config, to: Target, deadline: Option<u64>)
     wire(try c.tokens.finish())?
     let errors = std.mem.take(mut c.errors)
     if !errors.is_empty() { fail .Server(move errors) }
-    if route is .Some(_) { return move route }
+    if move route is .Some(next) { return .Elsewhere(move next) }
+    if move asks is .Some(info) { return .Asks(move info) }
     if !accepted { fail .Protocol("the server did not answer the login") }
+    // Otherwise it let us in as someone else.
+    if with_token && !c.token_used { fail .Protocol("the server ignored the access token") }
     c.phase = .Idle
-    .None
+    .Welcome
 }
 
 /// Results of servers before 2005 are laid out differently.

@@ -1,0 +1,195 @@
+/// Logins with Microsoft Entra access tokens, against `mssql_mock`.
+namespace mssql
+
+priv const TOKEN: str = "eyJ0eXAi.eyJhdWQi.c2ln-_"
+
+priv fn token_settings(port: u16, encrypt: Encrypt, token: Option<str>) -> Config {
+    let c = settings(port, encrypt)
+    c.user = ""
+    c.password = std.Redacted.new("")
+    if token is .Some(t) { c.access_token = .Some(std.Redacted.new(t.clone())) }
+    c
+}
+
+/// Runs `body` with a mock server and the port it listens on.
+@inline priv fn with_mock<E>(security: mssql_mock.Security, body: |std.sync.Mutex<mssql_mock.State>, u16| -> () fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, E } {
+    let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move state)
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), security, state)? }
+        defer mock.cancel()
+        body(state, mssql_mock.port_of(state)?)?
+    }
+}
+
+@derive(Show)
+priv enum FetchError { Offline }
+
+test "a token goes along with the login" {
+    provide { Machine } {
+        with_mock<Error>(.Tls(identity())) { state, port =>
+            for encrypt in [Encrypt.On, Encrypt.LoginOnly] {
+                let c = connect(token_settings(port, encrypt, .Some(TOKEN)))?
+                defer c.close()
+                assert c.batch("SELECT 1")?.sets.len() == 1
+            }
+            state.with { mut s => for c in s.connections {
+                assert c.token_text() == .Some(TOKEN) && c.login.user_name == "" && c.login.password.expose() == ""
+                // The kind of token, next to the echo of what PRELOGIN said.
+                assert c.login.feature(tds.FEATURE_FED_AUTH) is .Some(f) && f.data[0] == 3
+                assert c.prelogin.fed_auth_required == .Some(true)
+            } }
+        }?
+        with_mock<Error>(.Strict(identity())) { state, port =>
+            let c = connect(token_settings(port, .Strict, .Some(TOKEN)))?
+            defer c.close()
+            assert state.with { mut s => s.connections[0].token_text() } == .Some(TOKEN)
+        }?
+    }
+}
+
+test "a token of many packets" {
+    let long = std.text.repeat("x", 20000)
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let c = connect(token_settings(port, .Never, .Some(long.clone())))?
+            c.close()
+            let d = connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new(long.clone()) }?
+            d.close()
+            for i in 0..2u64 { assert state.with { mut s => s.connections[i].token_text() } == .Some(long.clone()) }
+            // LOGIN7 has a limit, which a message of its own does not.
+            let huge = std.text.repeat("x", 70000)
+            assert refusal(token_settings(port, .Never, .Some(huge.clone()))) is .Some(.Usage(_))
+            let e = connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new(huge.clone()) }?
+            e.close()
+        }?
+    }
+}
+
+test "a token when the server asks" {
+    provide { Machine } {
+        for security in [mssql_mock.Security.Tls(identity()), mssql_mock.Security.Strict(identity())] {
+            let encrypt: Encrypt = if security is .Strict(_) { .Strict } else { .On }
+            with_mock<Error>(security) { state, port =>
+                let asked: u64 = 0
+                let c = connect_with_token<Error>(token_settings(port, encrypt, .None)) { info =>
+                    asked += 1
+                    assert info.spn == mssql_mock.FED_AUTH_SPN && info.sts_url == mssql_mock.FED_AUTH_STS_URL
+                    std.Redacted.new(TOKEN.clone())
+                }?
+                defer c.close()
+                assert asked == 1 && c.batch("SELECT 1")?.sets.len() == 1
+                state.with { mut s =>
+                    assert s.connections[0].token_text() == .Some(TOKEN) && s.connections[0].fed_auth_workflow() == .Some(3)
+                    assert s.connections[0].login.feature(tds.FEATURE_FED_AUTH) is .Some(f) && f.data[0] == 5
+                }
+            }?
+        }
+    }
+}
+
+test "a token that cannot be had" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let offline = try {
+                let c = connect_with_token<FetchError>(token_settings(port, .Never, .None)) { _info => fail FetchError.Offline }?
+                c.close()
+                false
+            } catch { FetchError.Offline => true, _ => false }
+            assert offline
+            let bad = try connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new("") }
+            match move bad { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Usage(_) }
+            // Nobody got in.
+            state.with { mut s => for c in s.connections { assert !c.authenticated && c.token is .None } }
+        }?
+    }
+}
+
+test "a token the server refuses" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            state.with { mut s => s.script.settings.login_error = .Some(mssql_mock.error_message(18456, 14, "Login failed for user '<token-identified principal>'.")) }
+            assert refusal(token_settings(port, .Never, .Some(TOKEN))) is .Some(e) && e.number() == .Some(18456)
+            let r = try connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new(TOKEN.clone()) }
+            match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e.number() == .Some(18456) }
+        }?
+    }
+}
+
+test "a server that ignores tokens" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            // It still answers about other features.
+            state.with { mut s => s.script.settings.fed_auth = false; s.script.settings.json = .Some([1]) }
+            assert refusal(token_settings(port, .Never, .Some(TOKEN))) is .Some(.Protocol(why)) && std.text.contains(why, "ignored")
+            let r = try connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new(TOKEN.clone()) }
+            match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Protocol(why) && std.text.contains(why, "ignored") }
+            state.with { mut s => for c in s.connections { assert c.login.feature(tds.FEATURE_FED_AUTH) is .Some(f) && f.data[0] & 1 == 0 } }
+            // A password works all the same.
+            assert refusal(settings(port, .Never)) is .None
+            assert state.with { mut s => s.connections[2].prelogin.fed_auth_required } is .None
+        }?
+    }
+}
+
+test "tokens follow redirects" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { last, end =>
+            with_mock<Error>(.Plain) { first, port =>
+                first.with { mut s => s.script.settings.redirect = .Some(mssql_mock.Redirect { host: "127.0.0.1", port: end, login_ack: false }) }
+                let c = connect(token_settings(port, .Never, .Some(TOKEN)))?
+                c.close()
+                let d = connect_with_token<Error>(token_settings(port, .Never, .None)) { _info => std.Redacted.new(TOKEN.clone()) }?
+                d.close()
+                for i in 0..2u64 { assert last.with { mut s => s.connections[i].token_text() } == .Some(TOKEN) }
+            }?
+        }?
+    }
+}
+
+test "a slow token runs out of time" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { _state, port =>
+            let config = token_settings(port, .Never, .None)
+            config.connect_timeout = std.time.millis(100)
+            let r = try connect_with_token<Error>(config) { _info => std.sys.Clock.sleep(std.time.millis(200)); std.Redacted.new(TOKEN.clone()) }
+            match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Timeout }
+        }?
+    }
+}
+
+test "nothing is sent with settings that make no sense" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let both = settings(port, .Never)
+            both.access_token = .Some(std.Redacted.new(TOKEN.clone()))
+            assert refusal(both) is .Some(.Usage(_))
+            assert refusal(token_settings(port, .Never, .Some("abc\n"))) is .Some(.Usage(_))
+            let r = try connect_with_token<Error>(settings(port, .Never)) { _info => std.Redacted.new(TOKEN.clone()) }
+            match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Usage(_) }
+            assert state.with { mut s => s.connections.len() } == 0
+        }?
+    }
+}
+
+test "one way to log in, and a token that looks like one" {
+    let fine = token_settings(1433, .On, .Some(TOKEN))
+    check_credentials(fine, false)?
+    check_credentials(token_settings(1433, .Strict, .None), true)?
+    check_credentials(settings(1433, .On), false)?
+    // Two ways at once, or none.
+    let both = settings(1433, .On)
+    both.access_token = .Some(std.Redacted.new(TOKEN.clone()))
+    assert (try check_credentials(both, false)) is .Err(.Usage(_))
+    assert (try check_credentials(token_settings(1433, .On, .None), false)) is .Err(.Usage(_))
+    let half = token_settings(1433, .On, .Some(TOKEN))
+    half.password = std.Redacted.new("secret")
+    assert (try check_credentials(half, false)) is .Err(.Usage(_))
+    assert (try check_credentials(fine, true)) is .Err(.Usage(_)) && (try check_credentials(settings(1433, .On), true)) is .Err(.Usage(_))
+    // The token would go out after TLS has ended.
+    assert (try check_credentials(token_settings(1433, .LoginOnly, .None), true)) is .Err(.Usage(_))
+    for bad in ["", "abc\n", "Bearer abc", "é", "a\tb"] {
+        assert (try check_token(std.Redacted.new(bad.clone()))) is .Err(.Usage(why)) && (bad == "" || !std.text.contains(why, bad))
+    }
+}

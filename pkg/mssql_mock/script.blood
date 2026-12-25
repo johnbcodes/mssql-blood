@@ -101,6 +101,11 @@ pub struct Settings {
     pub json: Option<Vec<u8>> = .None,
     pub collation: tds.Collation = tds.Collation.latin1(),
     pub redirect: Option<Redirect> = .None,
+    /// Say in PRELOGIN that access tokens are welcome, and confirm their use. Without it, a login
+    /// with one gets in all the same, as if on a server that knows nothing of tokens.
+    pub fed_auth: bool = true,
+    /// Refuse every login with this error, after asking for its token if need be.
+    pub login_error: Option<tds.ServerMessage> = .None,
 }
 
 /// A response in wire form.

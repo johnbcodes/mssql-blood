@@ -168,3 +168,11 @@ test "empty login fields have real offsets" {
     // The host name, the user name and the password.
     assert out.view_of()[36..48].to_vec() == [94, 0, 0, 0, 94, 0, 2, 0, 98, 0, 0, 0]
 }
+
+test "the bytes of an access token feature" {
+    let inside = Feature.access_token(std.Redacted.new("ab"), true)?
+    assert inside == Feature { id: FEATURE_FED_AUTH, data: [3, 4, 0, 0, 0, 97, 0, 98, 0] }
+    assert Feature.access_token(std.Redacted.new("a"), false)?.data == [2, 2, 0, 0, 0, 97, 0]
+    assert Feature.token_later(WORKFLOW_INTERACTIVE, true) == Feature { id: FEATURE_FED_AUTH, data: [5, 3] }
+    assert Feature.token_later(WORKFLOW_PASSWORD, false).data == [4, 1]
+}

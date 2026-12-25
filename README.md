@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -35,6 +35,25 @@ let ids = c.table("dbo.id_list", [])?
 ids.add([.Int(7)])?
 let found = c.query("SELECT p.name FROM people p JOIN @ids i ON i.id = p.id", [mssql.Param.table("ids", ids)])?
 ```
+
+### Microsoft Entra tokens
+
+> [!NOTE]
+> Logins with access tokens have only been tested against this project's mock server, which accepts any token. They have not been tried on a live Azure SQL database yet.
+
+Pass a token for `https://database.windows.net/` that you already have, for example from `az account get-access-token --resource https://database.windows.net/`:
+
+```blood
+let c = mssql.connect(mssql.Config { host: "example.database.windows.net", database: "app", access_token: .Some(std.Redacted.new(move token)) })?
+```
+
+Or fetch one when the server asks. It says what the token is for (`info.spn`) and who issues it (`info.sts_url`):
+
+```blood
+let c = mssql.connect_with_token<MyError>(mssql.Config { host: "example.database.windows.net", database: "app" }) { info => fetch_token(info.spn, info.sts_url)? }?
+```
+
+The client does not get tokens from Entra by itself.
 
 ## Develop
 
@@ -56,7 +75,8 @@ dev/sql-server.sh stop
 - [x] Collations and code pages
 - [x] Bulk copy
 - [x] Table-valued parameters
-- [ ] Microsoft Entra tokens
+- [x] Microsoft Entra access tokens (tested only against the mock server)
+- [ ] Getting Entra tokens without outside help, for service principals and managed identities
 - [ ] Always Encrypted
 - [ ] Kerberos
 - [ ] MARS (several active queries on one connection)
@@ -69,6 +89,7 @@ dev/sql-server.sh stop
 
 **Testing**
 
+- [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [ ] Fuzz testing: extend the existing seeded property tests to every parser, and run them for longer
 - [ ] Fault-injection testing with [crip](https://github.com/drj613/crip)
 - [ ] Mutation testing with [pathogen](https://github.com/drj613/pathogen)

@@ -12,7 +12,7 @@ pub enum Encrypt {
     /// Only the login, so queries and their results can be read and changed on the way. A server
     /// may insist on `On`.
     LoginOnly,
-    /// Nothing. The password can be read on the way.
+    /// Nothing. The password or access token can be read on the way.
     Never,
 }
 
@@ -20,8 +20,13 @@ pub struct Config {
     /// A name or an address.
     pub host: str,
     pub port: u16 = 1433,
-    pub user: str,
-    pub password: std.Redacted<str>,
+    /// A SQL login. Empty when an access token takes its place.
+    pub user: str = "",
+    pub password: std.Redacted<str> = std.Redacted.new(""),
+    /// A Microsoft Entra access token for `https://database.windows.net/`, instead of a user and
+    /// password. It counts only while logging in, so the connection outlives it.
+    /// `connect_with_token` gets one when the server asks.
+    pub access_token: Option<std.Redacted<str>> = .None,
     /// The login's own default if empty.
     pub database: str = "",
     pub encrypt: Encrypt = .On,
@@ -48,9 +53,35 @@ pub struct Config {
 priv fn check_config(c: Config) fails { Error } {
     if c.host.len == 0 { fail .Usage("the host is empty") }
     if c.port == 0 { fail .Usage("the port is 0") }
-    if c.user.len == 0 { fail .Usage("the user is empty") }
     let size = c.packet_size.to_u64()
     if size < tds.MIN_PACKET_SIZE || size > tds.MAX_PACKET_SIZE {
         fail .Usage("the packet size must be from ${tds.MIN_PACKET_SIZE} to ${tds.MAX_PACKET_SIZE}")
+    }
+}
+
+/// Exactly one way to log in. `later` is a token that comes when the server asks.
+priv fn check_credentials(c: Config, later: bool) fails { Error } {
+    let sql_login = c.user.len > 0 || c.password.expose().len > 0
+    if later {
+        if sql_login || c.access_token is .Some(_) { fail .Usage("a token on request leaves no use for a user, password or access_token") }
+        // TLS would be over by the time the token is sent.
+        if c.encrypt is .LoginOnly { fail .Usage("LoginOnly does not protect a token on request; use On or Strict") }
+        return
+    }
+    match c.access_token {
+        .Some(t) => {
+            if sql_login { fail .Usage("the login has both an access token and a user or password") }
+            check_token(t)?
+        }
+        .None => if c.user.len == 0 { fail .Usage("the login has neither a user nor an access token") },
+    }
+}
+
+/// Catches a token with a line break from a file, or with "Bearer" before it. The server would
+/// only say that the login failed.
+priv fn check_token(t: std.Redacted<str>) fails { Error } {
+    if t.expose().len == 0 { fail .Usage("the access token is empty") }
+    for b in std.bytes.of_str(t.expose()) {
+        if b <= 0x20 || b >= 0x7F { fail .Usage("the access token has a space, line break or other character that tokens do not have") }
     }
 }

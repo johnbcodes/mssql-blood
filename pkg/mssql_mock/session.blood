@@ -13,7 +13,8 @@ pub const FED_AUTH_SPN: str = "https://database.windows.net/"
 pub struct Connection {
     /// Counts connections from 0 in the order they were accepted.
     pub id: u64,
-    /// Any user, password or token is let in.
+    pub prelogin: tds.Prelogin = .{},
+    /// Any user, password or token is let in, unless `Settings.login_error` is set.
     pub login: tds.Login,
     pub authenticated: bool = false,
     /// The access token's bytes, usually UTF-16. See `token_text`.
@@ -55,18 +56,15 @@ pub fn Connection.classification(c: Connection) -> Option<u8> {
 /// How a client without a token means to get one, from its federated-auth feature.
 pub fn Connection.fed_auth_workflow(c: Connection) -> Option<u8> {
     let .Some(f) = c.login.feature(tds.FEATURE_FED_AUTH) else { return .None }
-    if f.data.len() >= 2 && fed_auth_library(f.data) == LIBRARY_ADAL { .Some(f.data[1]) } else { .None }
+    if f.data.len() >= 2 && fed_auth_library(f.data) == tds.FED_AUTH_ADAL { .Some(f.data[1]) } else { .None }
 }
-
-priv const LIBRARY_SECURITY_TOKEN: u8 = 1
-priv const LIBRARY_ADAL: u8 = 2
 
 priv fn fed_auth_library(data: [u8]) -> u8 { if data.is_empty() { 0 } else { (data[0] >> 1) & 3 } }
 
 /// The token inside the login, if the client already had one.
 priv fn inline_token(login: tds.Login) -> Option<Vec<u8>> {
     let .Some(f) = login.feature(tds.FEATURE_FED_AUTH) else { return .None }
-    if fed_auth_library(f.data) != LIBRARY_SECURITY_TOKEN || f.data.len() < 5 { return .None }
+    if fed_auth_library(f.data) != tds.FED_AUTH_SECURITY_TOKEN || f.data.len() < 5 { return .None }
     let len: u64 = 0
     for i in 1..5 { len = len | (f.data[i].to_u64() << ((i - 1) * 8)) }
     if len > f.data.len() - 5 { return .None }
@@ -163,7 +161,7 @@ priv fn refusal(message: str) -> Vec<Stage> fails { tds.Error } { [Stage { token
 priv fn answer(mut s: Session, script: Script, m: tds.Message) -> Vec<Stage> fails { tds.Error } {
     s.running = false
     if !s.greeted {
-        if m.kind is .Prelogin { return greet(mut s, m.body)? }
+        if m.kind is .Prelogin { return greet(mut s, script.settings, m.body)? }
         fail .Protocol("the client opened with ${m.kind} instead of PRELOGIN")
     }
     if m.withdrawn { return [Stage { tokens: tokens_of([done(tds.DONE_ERROR, 0)])? }] }
@@ -203,15 +201,15 @@ priv fn answer(mut s: Session, script: Script, m: tds.Message) -> Vec<Stage> fai
     }
 }
 
-priv fn greet(mut s: Session, body: [u8]) -> Vec<Stage> fails { tds.Error } {
-    let _ = tds.Prelogin.read(body)?
+priv fn greet(mut s: Session, settings: Settings, body: [u8]) -> Vec<Stage> fails { tds.Error } {
+    s.record.prelogin = tds.Prelogin.read(body)?
     s.greeted = true
     let out = std.bytes.Bytes.new()
     tds.Prelogin {
         version: .{ major: 16 },
         encryption: .Some(if s.encrypts { .On } else { .NotSupported }),
         mars: .Some(false),
-        fed_auth_required: .Some(true),
+        fed_auth_required: .Some(settings.fed_auth),
     }.write(mut out)?
     [Stage { tokens: out.into_vec() }]
 }
@@ -263,7 +261,7 @@ priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Sta
     if script.settings.redirect is .Some(r) {
         return [Stage { delay, tokens: redirect_tokens(r, s.record.login)? }]
     }
-    if fed_auth && s.record.token is .None {
+    if fed_auth && script.settings.fed_auth && s.record.token is .None {
         s.awaits_token = true
         s.record.authenticated = false
         return [Stage { delay, tokens: tokens_of([
@@ -271,7 +269,16 @@ priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Sta
             .FedAuthInfo(tds.FedAuthInfo { sts_url: FED_AUTH_STS_URL, spn: FED_AUTH_SPN }),
         ])? }]
     }
-    [Stage { delay, tokens: welcome_tokens(script.settings, s.record)? }]
+    let_in(mut s, script.settings, delay)?
+}
+
+/// Ends the login one way or the other.
+priv fn let_in(mut s: Session, settings: Settings, delay: u64) -> Vec<Stage> fails { tds.Error } {
+    if settings.login_error is .Some(e) {
+        s.record.authenticated = false
+        return [Stage { delay, tokens: tokens_of([.Error(e.clone()), done(tds.DONE_ERROR, 0)])?, close: true }]
+    }
+    [Stage { delay, tokens: welcome_tokens(settings, s.record)? }]
 }
 
 priv fn take_token(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fails { tds.Error } {
@@ -280,7 +287,7 @@ priv fn take_token(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fai
     s.record.token = .Some(tds.read_fed_auth_token(body)?)
     s.record.authenticated = true
     s.changed = true
-    [Stage { tokens: welcome_tokens(script.settings, s.record)? }]
+    let_in(mut s, script.settings, 0)?
 }
 
 priv fn welcome(settings: Settings) -> Vec<tds.Token> {
@@ -294,7 +301,7 @@ priv fn welcome(settings: Settings) -> Vec<tds.Token> {
 
 priv fn welcome_tokens(settings: Settings, c: Connection) -> Vec<u8> fails { tds.Error } {
     let tokens = welcome(settings)
-    if c.login.feature(tds.FEATURE_FED_AUTH) is .Some(_) {
+    if settings.fed_auth && c.login.feature(tds.FEATURE_FED_AUTH) is .Some(_) {
         tokens.push(.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }]))
     }
     let acks: Vec<tds.Feature> = []
