@@ -130,6 +130,12 @@ pathogen pkg/tds/rpc.blood:67 --accept "REASON"   # the change does no harm, so 
 
 What was accepted, and why, is in `pathogen-accepted.json`.
 
+### Fault injection
+
+[crip](https://github.com/drj613/crip) makes calls to the network, the name service, the poller and the clock go wrong: connections are refused or cut, reads and writes come up short, an hour goes missing. `pkg/mssql/fault_tests.blood` has scenes for connecting, sessions, time limits, the pool, bulk copy and TLS. Each runs once undisturbed, then once for every failure that crip knows and for every send that never arrives, and all but the TLS scene also for every two failures in a row. The servers are those of `mssql_mock`, but in memory, and note what they really did. The scenes compare that with what the client said: nothing is done twice, what was reported as done is done, `Error.Lost` means not sent, no answer goes to the wrong request, and nothing is left open.
+
+These are ordinary tests, so `blood test` runs them. After a failure, `only: "..."` in the options of `crip.assault` runs just the attack that the report names. OpenSSL itself is not made to fail.
+
 ## TODO
 
 **Client**
@@ -158,7 +164,7 @@ What was accepted, and why, is in `pathogen-accepted.json`.
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
 - [ ] A fuzz target for DER keys, once there is Always Encrypted
-- [ ] Fault-injection testing with [crip](https://github.com/drj613/crip)
+- [x] Fault-injection testing with [crip](https://github.com/drj613/crip)
 - [x] Mutation testing of `tds` with [pathogen](https://github.com/drj613/pathogen)
 - [ ] Mutation testing of the other packages
 

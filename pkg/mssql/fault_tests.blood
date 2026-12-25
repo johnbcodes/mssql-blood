@@ -1,0 +1,409 @@
+/// What the client makes of a network that fails. crip first runs each scene untouched, then once
+/// for every way that a call to the network, the name service, the poller or the clock can go wrong,
+/// and with `depth: 2` for every two of them. The scene checks what was promised against what the
+/// servers in memory really did.
+namespace mssql
+
+@derive(crip.NetRival, crip.DnsRival, crip.PollRival, crip.ClockRival)
+priv struct Foe {}
+
+/// How a piece of work ended, as far as the client can tell.
+@derive(Copy, Eq)
+priv enum Said { Done, NotDone, Unknown }
+
+/// `Lost` promises that a request was not sent, and so do the errors for those that make no sense.
+priv fn said<T>(r: Result<T, Error>) -> Said {
+    match r { .Ok(_) => .Done, .Err(.Lost(_) | .Usage(_) | .Busy | .Exhausted) => .NotDone, .Err(_) => .Unknown }
+}
+
+/// Whether nothing happened that the client should not take in its stride.
+priv fn harmless() -> bool needs { crip.Plot } {
+    for c in crip.Plot.past([]) {
+        if c.hit is .Some(s) && !(s.fault == "short" || s.fault == "early" || s.fault == "dead_first") { return false }
+    }
+    true
+}
+
+/// A server whose procedure `work_n` answers `n`. "bye" makes it hang up, once it has answered.
+priv fn workshop() -> mssql_mock.Script fails { tds.Error } {
+    let s = mssql_mock.Script.new()?
+    s.settings.session_recovery = true
+    for n in 1i32..9 { s.on("work_$n", mssql_mock.Response.rows([int_column("n")], [[.Int(n)]]))? }
+    let bye = mssql_mock.Response.affected(0)
+    bye.close = true
+    s.on("bye", bye)?
+    let moved = mssql_mock.Response.affected(0)
+    moved.database = .Some("elsewhere")
+    s.on("move", moved)?
+    s
+}
+
+priv fn world(move scripts: Vec<mssql_mock.Script>) -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(World { scripts: move scripts })
+}
+
+/// Has the server do piece `n` of the work, and checks that the answer is the one to that.
+priv fn work(mut c: Client, n: i32, mut wrong: Option<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let r = c.call("work_$n", [])?
+    if r.sets.len() != 1 || r.sets[0].rows != [[tds.Value.Int(n)]] { wrong = .Some("piece $n got another answer") }
+}
+
+/// Compares what was said about the work with what was done.
+priv fn compare(shore: std.sync.Shared<std.sync.Mutex<World>>, all: [(i32, Said)]) -> Option<str> {
+    let done = std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.done.clone() }
+    for (n, s) in all {
+        let times = 0u64
+        for x in done { if x == "work_$n" { times += 1 } }
+        if times > 1 { return .Some("piece $n was done $times times") }
+        if s == .Done && times == 0 { return .Some("piece $n was not done, but reported as done") }
+        if s == .NotDone && times == 1 { return .Some("piece $n was done, but reported as not sent") }
+    }
+    .None
+}
+
+/// Whether everything was put away, once the work is over.
+priv fn untidy(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str> {
+    std.sync.Shared.with_mutex<World, Option<str>>(shore) { mut w =>
+        if w.trouble is .Some(t) { return .Some(t.clone()) }
+        let (sockets, pollers) = left_open(w)
+        if sockets + pollers > 0 { .Some("$sockets sockets and $pollers pollers were left open") } else { .None }
+    }
+}
+
+priv fn first(all: [Option<str>]) -> Option<str> {
+    for x in all { if x is .Some(_) { return x.clone() } }
+    .None
+}
+
+priv fn attacked_settings() -> Config {
+    let config = settings(FIRST_PORT, .Never)
+    config.reconnects = 1
+    config.reconnect_wait = std.time.seconds(1)
+    config
+}
+
+/// Logs in on a server that sends the client on to another, which does piece 1.
+priv fn follow_a_redirect(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let r: Result<(), Error> = try {
+        let c = connect(attacked_settings())?
+        defer c.close()
+        work(mut c, 1, mut wrong)?
+    }
+    crip.Plot.truce()
+    if r is .Err(e) && harmless() { return .Some("failed for no reason: ${e.text()}") }
+    first([move wrong, compare(shore, [(1, said(r))]), untidy(shore)])
+}
+
+test "connecting, whatever fails" {
+    let here = workshop()?
+    here.settings.redirect = .Some(mssql_mock.Redirect { host: "other", port: FIRST_PORT + 1 })
+    let there = workshop()?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move here, move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("connect", .{ depth: 2 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { follow_a_redirect(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
+/// A session that is lost twice, once with a transaction open.
+priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let all: Vec<(i32, Said)> = []
+    let r: Result<(), Error> = try {
+        let c = connect(attacked_settings())?
+        defer c.close()
+        all.push((1, said(try work(mut c, 1, mut wrong))))
+        let moved = (try c.batch("move")) is .Ok(_)
+        let _ = try c.call("bye", [])
+        // The next request finds the line dead, and has to continue the session on another.
+        let two = said(try work(mut c, 2, mut wrong))
+        all.push((2, two))
+        if two == .Done && moved && c.database != "elsewhere" { wrong = .Some("the session went on in ${c.database}") }
+
+        // A transaction is done once its end is confirmed, and never in part.
+        let three = Said.NotDone
+        let whole: Result<(), Error> = try {
+            c.begin(.ReadCommitted)?
+            work(mut c, 3, mut wrong)?
+            three = .Unknown
+            let end = try c.commit()
+            three = said(end)
+            end?
+        }
+        all.push((3, three))
+        if whole is .Err(_) && c.in_transaction() { let _ = try c.rollback() }
+
+        // This one is lost half way.
+        let begun = (try c.begin(.ReadCommitted)) is .Ok(_)
+        if begun {
+            let _ = try work(mut c, 4, mut wrong)
+            let _ = try c.call("bye", [])
+            all.push((4, .NotDone))
+            let five = try work(mut c, 5, mut wrong)
+            if five is .Ok(_) { wrong = .Some("a transaction went on after its connection was lost") }
+            all.push((5, .NotDone))
+            if c.is_open() { wrong = .Some("a client that lost its transaction is still open") }
+        }
+    }
+    crip.Plot.truce()
+    if harmless() {
+        if r is .Err(e) { return .Some("failed for no reason: ${e.text()}") }
+        for (n, s) in all { if n <= 3 && s != .Done { return .Some("piece $n failed for no reason") } }
+        if all.len() != 5 { return .Some("the transaction did not begin") }
+    }
+    first([move wrong, compare(shore, all), untidy(shore)])
+}
+
+test "a session goes on, whatever fails" {
+    let there = workshop()?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("session", .{ depth: 2, max_runs: 50_000 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { carry_on(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
+/// Requests that are given up half way or take too long, with others after them.
+priv fn lose_patience(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let all: Vec<(i32, Said)> = []
+    let late = false
+    let r: Result<(), Error> = try {
+        let c = connect(attacked_settings())?
+        defer c.close()
+        let given_up: Result<(), Error> = try {
+            c.start_call("work_1", [])?
+            let _ = c.next()?
+            c.cancel()?
+        }
+        if given_up is .Err(_) && harmless() { wrong = .Some("cancelling failed for no reason") }
+        all.push((2, said(try work(mut c, 2, mut wrong))))
+        late = (try c.call("slow", [])) is .Err(.Timeout)
+        all.push((3, said(try work(mut c, 3, mut wrong))))
+        let cut_off: Result<(), Error> = try { c.start_call("slow", [])?; c.cancel()? }
+        if cut_off is .Err(_) && harmless() { wrong = .Some("cancelling failed for no reason") }
+        all.push((4, said(try work(mut c, 4, mut wrong))))
+        let fresh = try c.reset()
+        if fresh is .Err(_) && c.is_open() { wrong = .Some("a reset failed, yet the client is open") }
+        all.push((5, said(try work(mut c, 5, mut wrong))))
+    }
+    crip.Plot.truce()
+    if harmless() {
+        if r is .Err(e) { return .Some("failed for no reason: ${e.text()}") }
+        if !late { return .Some("a slow answer did not time out") }
+        for (n, s) in all { if s != .Done { return .Some("piece $n failed for no reason") } }
+    }
+    first([move wrong, compare(shore, all), untidy(shore)])
+}
+
+test "time runs out, whatever fails" {
+    let there = workshop()?
+    let slow = mssql_mock.Response.affected(0)
+    slow.delay = std.time.seconds(20)
+    there.on("slow", slow)?
+    there.settings.attention_delay = std.time.millis(100)
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("patience", .{ depth: 2, max_runs: 50_000 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { lose_patience(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
+/// Does piece `n` on a connection of the pool, which must be as good as new. `last` is what its
+/// user does before giving it back.
+priv fn borrow(p: Pool, n: i32, last: str, mut wrong: Option<str>) -> Said needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    // Waiting for a turn that never comes would take for ever.
+    if p.permits.available_permits() != 2 { wrong = .Some("the pool has lost a place"); return .NotDone }
+    match move (try p.acquire()) {
+        .Err(e) => said<()>(.Err(move e)),
+        .Ok(l) => {
+            if l.client.in_transaction() || l.client.database != "master" { wrong = .Some("the pool gave out a used session") }
+            let s = said(try work(mut l.client, n, mut wrong))
+            if last.len > 0 { let _ = try l.client.call(last, []) }
+            p.release(move l)
+            s
+        }
+    }
+}
+
+/// Users of a pool who leave their connections in all kinds of states.
+priv fn share(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let all: Vec<(i32, Said)> = []
+    match move (try two(p)) {
+        .Err(_) => {}
+        .Ok((a, b)) => {
+            // Gives its connection back in the middle of a transaction, which nobody may finish.
+            if (try a.client.begin(.ReadCommitted)) is .Ok(_) {
+                let _ = try work(mut a.client, 1, mut wrong)
+                all.push((1, .NotDone))
+            }
+            all.push((2, said(try work(mut b.client, 2, mut wrong))))
+            let _ = try b.client.batch("move")
+            p.release(move a)
+            p.release(move b)
+            let holds = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>
+                for l in w.lines { if l.in_transaction && !l.closed && !l.ended { return true } }
+                false
+            }
+            if holds { wrong = .Some("an idle connection holds on to a transaction") }
+        }
+    }
+    all.push((3, borrow(p, 3, "bye", mut wrong)))
+    all.push((4, borrow(p, 4, "", mut wrong)))
+    all.push((5, borrow(p, 5, "", mut wrong)))
+    crip.Plot.truce()
+    if harmless() {
+        if all.len() != 5 { return .Some("a transaction did not begin") }
+        for (n, s) in all { if n > 1 && s != .Done { return .Some("piece $n failed for no reason") } }
+    }
+    // With the trouble over, every place can be used again.
+    if p.permits.available_permits() != 2 { return .Some("the pool has lost a place") }
+    match move (try two(p)) {
+        .Err(e) => return .Some("the pool did not recover: ${e.text()}"),
+        .Ok((a, b)) => {
+            all.push((6, said(try work(mut a.client, 6, mut wrong))))
+            all.push((7, said(try work(mut b.client, 7, mut wrong))))
+            p.release(move a)
+            p.release(move b)
+        }
+    }
+    for (n, s) in all { if n >= 6 && s != .Done { return .Some("piece $n failed after the trouble was over") } }
+    let s = p.stats()
+    if s.in_use != 0 || s.idle != 2 || p.permits.available_permits() != 2 { return .Some("the pool has ${s.idle} connections idle and ${s.in_use} in use") }
+    first([move wrong, compare(shore, all)])
+}
+
+test "a pool, whatever fails" {
+    let there = workshop()?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("pool", .{ depth: 2, max_runs: 50_000 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } {
+                    match move (try Pool.open(attacked_settings(), .{ max_size: 2, wait_timeout: std.time.seconds(0) })) {
+                        .Err(e) => .Some(e.text()),
+                        .Ok(p) => {
+                            let broke = share(p, shore)
+                            // Traps if a lease was not given back.
+                            p.close()
+                            first([move broke, untidy(shore)])
+                        }
+                    }
+                }
+            }.assert_survived()
+        }
+    }
+}
+
+/// Five rows, two at a time.
+priv fn copy_rows(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let copied = 0u64
+    let six = Said.NotDone
+    let r: Result<u64, Error> = try {
+        let c = connect(attacked_settings())?
+        defer c.close()
+        let rows: Vec<Vec<tds.Value>> = [[.Int(1)], [.Int(2)], [.Int(3)], [.Int(4)], [.Int(5)]]
+        let n = try c.bulk_copy("t", .{ batch_rows: 2 }, rows)
+        copied = c.copied
+        six = said(try work(mut c, 6, mut wrong))
+        n?
+    }
+    crip.Plot.truce()
+    if r is .Err(e) && harmless() { return .Some("failed for no reason: ${e.text()}") }
+    if six != .Done && harmless() { return .Some("piece 6 failed for no reason") }
+    let done = std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.done.clone() }
+    let stored = 0u64
+    for x in done {
+        if !std.text.starts_with(x, "row ") { continue }
+        stored += 1
+        if x != "row $stored" { return .Some("$x was stored in the place of row $stored") }
+    }
+    match r {
+        .Ok(n) => if n != stored || copied != n { return .Some("$n rows were reported and $stored stored") },
+        // Nobody can tell about a batch that was sent without an answer.
+        .Err(e) => {
+            if copied > stored || stored - copied > 2 { return .Some("$copied rows were reported and $stored stored") }
+            if said(r) == .NotDone && stored > 0 { return .Some("$stored rows were stored, but it reported: ${e.text()}") }
+        }
+    }
+    first([move wrong, compare(shore, [(6, six)]), untidy(shore)])
+}
+
+test "a bulk copy, whatever fails" {
+    let there = workshop()?
+    there.on("SELECT TOP (0) * FROM [t]", mssql_mock.Response.rows([tds.Column { name: "n", info: .int(4), flags: 9 }], []))?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("bulk copy", .{ depth: 2, max_runs: 50_000 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { copy_rows(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
+/// A session behind TLS that is lost once.
+priv fn keep_secrets(shore: std.sync.Shared<std.sync.Mutex<World>>, encrypt: Encrypt) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let all: Vec<(i32, Said)> = []
+    let r: Result<(), Error> = try {
+        let config = attacked_settings()
+        config.encrypt = encrypt
+        let c = connect(config)?
+        defer c.close()
+        all.push((1, said(try work(mut c, 1, mut wrong))))
+        let _ = try c.call("bye", [])
+        all.push((2, said(try work(mut c, 2, mut wrong))))
+        if c.is_open() && c.tls_version() is .None { wrong = .Some("the session went on without TLS") }
+    }
+    crip.Plot.truce()
+    if harmless() {
+        if r is .Err(e) { return .Some("failed for no reason: ${e.text()}") }
+        for (n, s) in all { if s != .Done { return .Some("piece $n failed for no reason") } }
+    }
+    first([move wrong, compare(shore, all), untidy(shore)])
+}
+
+test "TLS, whatever fails" {
+    provide { crip.Plot.Live, ossl.Native } {
+        for (encrypt, veil) in [(Encrypt.On, Veil.WrappedHandshake), (.Strict, .Handshake)] {
+            let limits = if veil == .Handshake { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits { tls12_only: true } }
+            let shore = std.sync.Shared.new_mutex<World>(World { scripts: [workshop()?], tls: .Some(ossl.Config.server(identity(), limits)?), veil })
+            defer sink(move shore)
+            provide { Sea(shore), Lookout(shore), Hours(shore) } {
+                crip.assault("$encrypt", .{}) {
+                    start_over(shore)
+                    provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { keep_secrets(shore, encrypt) }
+                }.assert_survived()
+            }
+        }
+    }
+}

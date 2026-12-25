@@ -48,7 +48,8 @@ priv struct Load {
 /// Copies rows into a table and returns how many it stored. Values must have the column's type,
 /// or one that turns into it without loss: text of any encoding, integers of any width, and
 /// decimals of any scale. If a row does not fit, this fails with `Usage`, and the batches before it
-/// stay. `copied` has their rows.
+/// stay. `copied` has their rows. So it does after any other failure but `Lost`, which means that
+/// nothing was stored.
 ///
 ///     c.bulk_copy("dbo.people", .{ columns: ["id", "name"] }, [[.Int(1), .Text(.from_str("Ada"))]])?
 pub fn Client.bulk_copy(mut c: Client, table: str, options: BulkOptions, rows: [Vec<tds.Value>]) -> u64
@@ -150,6 +151,8 @@ priv fn expect_loading(c: Client) fails { Error } {
 priv fn flush_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if (try send_load(mut c, end)) is .Err(e) {
         c.load = .{}
+        // `Lost` would invite the caller to repeat it all, and with it the batches that were stored.
+        if e is .Lost(_) && c.copied > 0 && !c.in_transaction() { fail .Closed }
         fail e.clone()
     }
     c.phase = .Loading

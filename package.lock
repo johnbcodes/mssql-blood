@@ -1,6 +1,16 @@
 Lock {
   deps: [
     LockedDep {
+      name: "crip"
+      url: "https://github.com/drj613/crip.git"
+      version: "0.7.0"
+      ref: "refs/tags/v0.7.0"
+      commit: "6229600355a13311dd50e619bf30e9d9867ef7ae"
+      hash: "blake3:e93d02cf79b0eddb2a5473c1f3166fb597aa6c46d0481bb16abdebff2232cfd8"
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "pool"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
