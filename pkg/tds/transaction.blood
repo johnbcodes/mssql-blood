@@ -1,0 +1,120 @@
+/// Transaction manager requests: beginning, ending and saving transactions without SQL.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum Isolation { NoChange, ReadUncommitted, ReadCommitted, RepeatableRead, Serializable, Snapshot }
+
+pub fn Isolation.to_u8(i: Isolation) -> u8 {
+    match i {
+        .NoChange => 0,
+        .ReadUncommitted => 1,
+        .ReadCommitted => 2,
+        .RepeatableRead => 3,
+        .Serializable => 4,
+        .Snapshot => 5,
+    }
+}
+
+pub fn Isolation.from_u8(b: u8) -> Option<Isolation> {
+    match b {
+        0 => .Some(.NoChange),
+        1 => .Some(.ReadUncommitted),
+        2 => .Some(.ReadCommitted),
+        3 => .Some(.RepeatableRead),
+        4 => .Some(.Serializable),
+        5 => .Some(.Snapshot),
+        _ => .None,
+    }
+}
+
+/// The transaction a Begin starts, or that a Commit or Rollback starts right after.
+@derive(Eq, Show)
+pub struct NewTransaction { pub isolation: Isolation = .NoChange, pub name: str = "" }
+
+@derive(Eq, Show)
+pub enum TransactionCommand {
+    Begin(NewTransaction),
+    Commit { name: str, next: Option<NewTransaction> },
+    Rollback { name: str, next: Option<NewTransaction> },
+    Save(str),
+    /// Any other request type, such as the distributed ones, with its bytes.
+    Other { kind: u16, data: Vec<u8> },
+}
+
+@derive(Eq, Show)
+pub struct TransactionRequest { pub headers: Option<RequestHeaders>, pub command: TransactionCommand }
+
+priv const TM_BEGIN: u16 = 5
+priv const TM_COMMIT: u16 = 7
+priv const TM_ROLLBACK: u16 = 8
+priv const TM_SAVE: u16 = 9
+
+/// A name behind a one-byte length in bytes, unlike the counts of UTF-16 units elsewhere.
+priv fn put_name(mut out: std.bytes.Bytes, name: str) fails { Error } {
+    let units = std.utf16.utf8_to_utf16(name)
+    if units.len() > 32 { fail .TooLong("transaction names have at most 32 characters") }
+    out.push_byte((units.len() * 2).to_u8())
+    for u in units { out.push_u16_le(u) }
+}
+
+priv fn get_name(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = get_u8(mut r)?.to_u64()
+    utf16_strict(get_bytes(mut r, n)?, "a transaction name")?
+}
+
+priv fn put_new(mut out: std.bytes.Bytes, t: NewTransaction) fails { Error } {
+    out.push_byte(t.isolation.to_u8())
+    put_name(mut out, t.name)?
+}
+
+priv fn get_new(mut r: std.bytes.Reader) -> NewTransaction fails { Error } {
+    let raw = get_u8(mut r)?
+    let .Some(isolation) = Isolation.from_u8(raw) else { fail .Protocol("unknown isolation level $raw") }
+    NewTransaction { isolation, name: get_name(mut r)? }
+}
+
+priv fn put_end(mut out: std.bytes.Bytes, kind: u16, name: str, next: Option<NewTransaction>) fails { Error } {
+    out.push_u16_le(kind)
+    put_name(mut out, name)?
+    if next is .Some(t) {
+        out.push_byte(1)
+        put_new(mut out, t)?
+    } else {
+        out.push_byte(0)
+    }
+}
+
+/// Appends a transaction manager message body.
+pub fn write_transaction(mut out: std.bytes.Bytes, command: TransactionCommand, headers: RequestHeaders) fails { Error } {
+    headers.write(mut out)
+    match command {
+        .Begin(t) => { out.push_u16_le(TM_BEGIN); put_new(mut out, t)? }
+        .Commit { name, next } => put_end(mut out, TM_COMMIT, name, next)?,
+        .Rollback { name, next } => put_end(mut out, TM_ROLLBACK, name, next)?,
+        .Save(name) => { out.push_u16_le(TM_SAVE); put_name(mut out, name)? }
+        .Other { kind, data } => { out.push_u16_le(kind); out.push_bytes(data) }
+    }
+}
+
+/// Reads a whole transaction manager message body.
+pub fn read_transaction(body: [u8]) -> TransactionRequest fails { Error } {
+    try { read_command(body)? } catch { e => fail sealed(e, "the transaction request") }
+}
+
+priv fn read_command(body: [u8]) -> TransactionRequest fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let headers = RequestHeaders.read(mut r)?
+    let kind = get_u16(mut r)?
+    let command: TransactionCommand = match kind {
+        TM_BEGIN => .Begin(get_new(mut r)?),
+        TM_COMMIT | TM_ROLLBACK => {
+            let name = get_name(mut r)?
+            let next: Option<NewTransaction> = if get_u8(mut r)? & 1 == 1 { .Some(get_new(mut r)?) } else { .None }
+            if kind == TM_COMMIT { .Commit { name: move name, next: move next } }
+            else { .Rollback { name: move name, next: move next } }
+        }
+        TM_SAVE => .Save(get_name(mut r)?),
+        _ => .Other { kind, data: rest_of(r).to_vec() },
+    }
+    TransactionRequest { headers, command: move command }
+}

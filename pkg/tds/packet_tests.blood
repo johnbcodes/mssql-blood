@@ -1,0 +1,97 @@
+namespace tds
+
+priv fn bytes_from(n: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..n] }
+
+/// Feeds `wire` in pieces of `step` bytes and returns every message.
+priv fn reassemble(wire: [u8], step: u64) -> Vec<Message> fails { Error } {
+    let m = MessageReader.new(1 << 20)
+    let got: Vec<Message> = []
+    let at = 0u64
+    while at < wire.len() {
+        let end = std.num.min(at + step, wire.len())
+        m.push(wire[at..end])
+        at = end
+        while m.next()? is .Some(msg) { got.push(move msg) }
+    }
+    assert m.is_idle()
+    got
+}
+
+test "a message splits at the packet size and ends once" {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .SqlBatch, bytes_from(1100), 512, .Reset)
+    let wire = out.view_of()
+    assert wire.len() == 1100 + 3 * 8
+    // 504 body bytes per packet: 504 + 504 + 92.
+    assert wire[0..8].to_vec() == [0x01, 0x08, 0x02, 0x00, 0, 0, 1, 0]
+    assert wire[512..520].to_vec() == [0x01, 0x00, 0x02, 0x00, 0, 0, 2, 0]
+    assert wire[1024..1032].to_vec() == [0x01, 0x01, 0x00, 0x64, 0, 0, 3, 0]
+}
+
+test "a body that fills its last packet gets no empty packet after it" {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .RpcRequest, bytes_from(504), 512, .Keep)
+    assert out.len() == 512
+    assert out.view_of()[1] == STATUS_END
+}
+
+test "attention is one bare header" {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .Attention, [], 4096, .Keep)
+    assert out.view_of().to_vec() == [0x06, 0x01, 0x00, 0x08, 0, 0, 1, 0]
+    assert reassemble(out.view_of(), 3)? == [Message { kind: .Attention, reset: .Keep, body: [] }]
+}
+
+test "packet ids wrap past 255" {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .BulkLoad, bytes_from(504 * 257), 512, .Keep)
+    assert out.view_of()[254 * 512 + 6] == 255
+    assert out.view_of()[255 * 512 + 6] == 0
+    assert out.view_of()[256 * 512 + 6] == 1
+}
+
+test "messages survive any size and any split" (seed: u64, mut t: std.Tape) {
+    let sizes = [t.pick(3000), t.pick(3000)]
+    let packet = t.uint_span(512, 1200)
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .SqlBatch, bytes_from(sizes[0]), packet, .ResetKeepTransaction)
+    write_message(mut out, .TabularResult, bytes_from(sizes[1]), packet, .Keep)
+    let got = reassemble(out.view_of(), t.uint_span(1, 700))?
+    assert got == [
+        Message { kind: .SqlBatch, reset: .ResetKeepTransaction, body: bytes_from(sizes[0]) },
+        Message { kind: .TabularResult, reset: .Keep, body: bytes_from(sizes[1]) },
+    ]
+}
+
+test "an ignored message arrives marked withdrawn" {
+    let wire: Vec<u8> = [0x01, 0x00, 0, 9, 0, 0, 1, 0, 7, 0x01, 0x03, 0, 8, 0, 0, 2, 0, 0x06, 0x01, 0, 8, 0, 0, 1, 0]
+    assert reassemble(wire, 100)? == [Message { kind: .SqlBatch, body: [7], withdrawn: true }, Message { kind: .Attention }]
+}
+
+test "a message can be sent in stages" {
+    let out = std.bytes.Bytes.new()
+    let next = write_packets(mut out, .TabularResult, [1, 2], 512, .Keep, 1, false)
+    assert next == 2
+    let m = MessageReader.new(100)
+    m.push(out.view_of())
+    assert m.next()? == .None
+    out.clear()
+    assert write_packets(mut out, .TabularResult, [3], 512, .Keep, next, true) == 3
+    m.push(out.view_of())
+    assert m.next()? == .Some(Message { kind: .TabularResult, body: [1, 2, 3] })
+}
+
+priv fn refusal(wire: [u8], limit: u64) -> Option<Error> {
+    let m = MessageReader.new(limit)
+    m.push(wire)
+    try { let _ = m.next()?; .None } catch { e => .Some(e) }
+}
+
+test "malformed framing is refused" {
+    assert refusal([0x55, 1, 0, 8, 0, 0, 1, 0], 100) is .Some(.Protocol(_))
+    assert refusal([0x01, 1, 0, 7, 0, 0, 1, 0], 100) is .Some(.Protocol(_))
+    assert refusal([0x01, 0x19, 0, 8, 0, 0, 1, 0], 100) is .Some(.Protocol(_))
+    // A batch continued by an RPC packet.
+    assert refusal([0x01, 0, 0, 8, 0, 0, 1, 0, 0x03, 1, 0, 8, 0, 0, 2, 0], 100) is .Some(.Protocol(_))
+    assert refusal([0x01, 1, 0, 10, 0, 0, 1, 0, 1, 2], 1) is .Some(.TooLong(_))
+}

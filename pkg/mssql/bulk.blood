@@ -1,0 +1,351 @@
+/// Bulk copy: many rows into one table, much faster than INSERT.
+namespace mssql
+
+/// How many bytes of rows to gather before sending them.
+priv const LOAD_CHUNK: u64 = 256 * 1024
+
+/// The user type of `rowversion`.
+priv const USER_TYPE_ROWVERSION: u32 = 80
+/// Either bit says that a column can be written to.
+priv const COLUMN_WRITABLE: u16 = 0x000C
+priv const COLUMN_WRITABLE_UNKNOWN: u16 = 0x0008
+
+@derive(Eq, Show)
+pub struct BulkOptions {
+    /// The columns that each row fills, in this order. Those left out get their defaults. An empty
+    /// list means every column that takes values, in the table's order.
+    pub columns: Vec<str> = [],
+    /// Store the rows for good after every so many, instead of all at the end. Each batch is
+    /// stored whole or not at all.
+    pub batch_rows: u64 = 0,
+    /// Take the identity column's values from the rows instead of having the server count.
+    pub keep_identity: bool = false,
+    /// Store NULL as it is instead of the column's default.
+    pub keep_nulls: bool = false,
+    /// Check CHECK and foreign key constraints, which a bulk copy otherwise passes by. The server
+    /// then stops trusting them until they are checked again.
+    pub check_constraints: bool = false,
+    pub fire_triggers: bool = false,
+    /// Lock the whole table, which can be faster.
+    pub lock_table: bool = false,
+}
+
+/// A bulk copy under way.
+priv struct Load {
+    command: str = "",
+    columns: Vec<tds.Column> = [],
+    batch_rows: u64 = 0,
+    /// What has not been sent yet.
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Rows in the current batch, and in all.
+    rows: u64 = 0,
+    seen: u64 = 0,
+    /// Part of the batch is on its way, and `packet` is the next packet's id.
+    sending: bool = false,
+    packet: u8 = 1,
+}
+
+/// Copies rows into a table and returns how many it stored. Values must have the column's type,
+/// or one that turns into it without loss: text of any encoding, integers of any width, and
+/// decimals of any scale. If a row does not fit, this fails with `Usage`, and the batches before it
+/// stay. `copied` has their rows.
+///
+///     c.bulk_copy("dbo.people", .{ columns: ["id", "name"] }, [[.Int(1), .Text(.from_str("Ada"))]])?
+pub fn Client.bulk_copy(mut c: Client, table: str, options: BulkOptions, rows: [Vec<tds.Value>]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let _ = c.start_bulk(table, options)?
+    for row in rows {
+        if (try c.bulk_row(row)) is .Err(e) {
+            c.cancel()?
+            fail e.clone()
+        }
+    }
+    c.finish_bulk()?
+}
+
+/// Starts a bulk copy whose rows come one at a time: pass each to `bulk_row`, then call
+/// `finish_bulk`. Returns the columns that a row has to fill.
+///
+/// `table` is a name as SQL writes it, such as `people`, `dbo.people` or `[my db].dbo.[odd.name]`.
+/// The client's `timeout` applies to each batch.
+pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec<tds.Column>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_idle(c)?
+    c.copied = 0
+    let target = quoted_name(table)?
+    let wanted = if options.columns.is_empty() { "*" } else { std.text.join([bracketed(n) for n in options.columns], ", ") }
+    let all = one_set(c.batch("SELECT TOP (0) $wanted FROM $target")?)?.columns.clone()
+    let columns: Vec<tds.Column> = []
+    for col in all {
+        // A graph table makes its own ids, as INSERT without a column list expects too.
+        let made = std.text.starts_with(col.name, "$$node_id_") || std.text.starts_with(col.name, "$$edge_id_")
+        if made && options.columns.is_empty() { continue }
+        let identity = col.flags & tds.COLUMN_IDENTITY != 0
+        let writable = col.flags & COLUMN_WRITABLE != 0 && col.user_type != USER_TYPE_ROWVERSION
+        if if identity { options.keep_identity } else { writable } { columns.push(col.clone()) }
+        else if !options.columns.is_empty() {
+            fail .Usage(if identity { "the identity column \"${col.name}\" needs `keep_identity`" } else { "the server fills the column \"${col.name}\" by itself" })
+        }
+    }
+    if columns.is_empty() { fail .Usage("$target has no columns to fill") }
+    let collations = collation_names(mut c, target, columns)?
+
+    let parts: Vec<str> = []
+    let sent: Vec<tds.Column> = []
+    for i in 0..columns.len() {
+        let col = columns[i]
+        let (sql, info) = bulk_type(col.info, c.collation)?
+        let collate = if collations[i].is_empty() { "" } else { " COLLATE ${collations[i]}" }
+        parts.push("${bracketed(col.name)} $sql$collate")
+        sent.push(tds.Column { name: col.name.clone(), info: move info, flags: (col.flags & (tds.COLUMN_NULLABLE | tds.COLUMN_IDENTITY)) | COLUMN_WRITABLE_UNKNOWN })
+    }
+    let hints: Vec<str> = []
+    if options.keep_nulls { hints.push("KEEP_NULLS") }
+    if options.check_constraints { hints.push("CHECK_CONSTRAINTS") }
+    if options.fire_triggers { hints.push("FIRE_TRIGGERS") }
+    if options.lock_table { hints.push("TABLOCK") }
+    let tail = if hints.is_empty() { "" } else { " WITH (${std.text.join(hints, ", ")})" }
+    c.load = Load { command: "INSERT BULK $target (${std.text.join(parts, ", ")})$tail", columns: move sent, batch_rows: options.batch_rows }
+    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns))?
+    c.phase = .Loading
+    columns
+}
+
+/// Adds a row to the bulk copy. A row that does not fit fails with `Usage` and is left out; the
+/// copy goes on, so skip it or `cancel`. After any other failure the copy is over.
+pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_loading(c)?
+    c.load.seen += 1
+    let at = c.load.body.len()
+    if put_row(mut c.load.body, row, c.load.columns) is .Some(why) {
+        c.load.body.truncate(at)
+        fail .Usage("row ${c.load.seen}: $why")
+    }
+    c.load.rows += 1
+    if c.load.rows == c.load.batch_rows { flush_load(mut c, true)? }
+    else if c.load.body.len() >= LOAD_CHUNK { flush_load(mut c, false)? }
+}
+
+/// Ends the bulk copy and returns how many rows it stored. The server counts them, so
+/// duplicates that the table ignores are not among them.
+pub fn Client.finish_bulk(mut c: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    expect_loading(c)?
+    if c.load.rows > 0 { flush_load(mut c, true)? }
+    c.load = .{}
+    c.phase = .Idle
+    c.copied
+}
+
+priv fn expect_loading(c: Client) fails { Error } {
+    match c.phase {
+        .Loading => {}
+        .Idle => fail .Usage("no bulk copy is under way"),
+        .Answering => fail .Busy,
+        .Opening | .Broken => fail .Closed,
+    }
+}
+
+/// Sends the rows gathered so far, and with `end` completes the batch. A failure ends the copy.
+priv fn flush_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if (try send_load(mut c, end)) is .Err(e) {
+        c.load = .{}
+        fail e.clone()
+    }
+    c.phase = .Loading
+}
+
+priv fn send_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if !c.load.sending {
+        c.phase = .Idle
+        let command = c.load.command.clone()
+        let _ = c.batch(command)?
+        open_request(mut c)?
+        c.load.sending = true
+        c.load.packet = 1
+    }
+    // The part that `settle` looks at when something goes wrong now.
+    c.phase = .Answering
+    if end { tds.end_bulk_load(mut c.load.body) }
+    // Only the last packet of a message may be short.
+    let room = c.packet_size - tds.HEADER_LEN
+    let n = if end { c.load.body.len() } else { c.load.body.len() / room * room }
+    let part = c.load.body.view_range(0, n).to_vec()
+    c.load.packet = send_part(mut c, .BulkLoad, part, c.load.packet, end)?
+    c.load.body.consume(n)
+    if !end { return }
+    let stored = c.load.rows
+    while c.next()? is .Some(item) { if item is .Done { rows: .Some(count), .. } { stored = count } }
+    c.copied += stored
+    c.load.sending = false
+    c.load.rows = 0
+    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns))?
+}
+
+/// Returns what is wrong with the row, if anything. Part of it may be in `out` then.
+priv fn put_row(mut out: std.bytes.Bytes, row: [tds.Value], columns: [tds.Column]) -> Option<str> {
+    if row.len() != columns.len() { return .Some("${row.len()} values for ${columns.len()} columns") }
+    tds.start_bulk_row(mut out)
+    for i in 0..row.len() {
+        let info = columns[i].info
+        let done: Result<(), tds.Error> = try {
+            if converted(row[i], info)? is .Some(v) { tds.write_bulk_value(mut out, v, info)? } else { tds.write_bulk_value(mut out, row[i], info)? }
+        }
+        if done is .Err(e) { return .Some("column \"${columns[i].name}\": ${wire_text(e)}") }
+    }
+    .None
+}
+
+/// The value as a column of type `t` takes it, or `None` if it can stay as it is.
+priv fn converted(v: tds.Value, t: tds.TypeInfo) -> Option<tds.Value> fails { tds.Error } {
+    match v {
+        .Text(x) => match t.id {
+            .NVarChar | .NChar | .NText => if x is .Utf16(_) { .None } else { .Some(.Text(.from_str(x.text()?))) },
+            .VarChar | .Char | .Text => {
+                let ready = match x { .Utf16(_) => false, .Utf8(_) => t.collation.is_utf8(), .CodePage { collation, .. } => collation == t.collation }
+                if ready { .None } else { .Some(.Text(tds.Text.encode(x.text()?, t.collation)?)) }
+            }
+            _ => .None,
+        },
+        .Xml(b) if t.id is .NVarChar => .Some(.Text(.Utf16(b.clone()))),
+        .Json(b) if t.id is .NVarChar => .Some(.Text(.from_str(tds.Text.Utf8(b.clone()).text()?))),
+        .TinyInt(n) => integer(n.to_i64(), 1, t)?,
+        .SmallInt(n) => integer(n.to_i64(), 2, t)?,
+        .Int(n) => integer(n.to_i64(), 4, t)?,
+        .BigInt(n) => integer(n, 8, t)?,
+        .Real(x) if t.id is .FloatN && t.len == 8 => .Some(.Float(x.to_f64())),
+        .Decimal(d) if t.id is .DecimalN | .NumericN => .Some(decimal(d, t)?),
+        _ => .None,
+    }
+}
+
+priv fn integer(n: i64, width: u32, t: tds.TypeInfo) -> Option<tds.Value> fails { tds.Error } {
+    if t.id is .DecimalN | .NumericN {
+        let size = if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+        return .Some(decimal(tds.Decimal { negative: n < 0, lo: size, precision: 19, scale: 0 }, t)?)
+    }
+    if !(t.id is .IntN) || t.len == width { return .None }
+    let (low, high): (i64, i64) = match t.len { 1 => (0, 255), 2 => (-32768, 32767), 4 => (-2147483648, 2147483647), _ => (n, n) }
+    if n < low || n > high { fail .TooLong("$n is not between $low and $high") }
+    .Some(match t.len { 1 => .TinyInt(n.to_u8()), 2 => .SmallInt(n.to_i16()), 4 => .Int(n.to_i32()), _ => .BigInt(n) })
+}
+
+priv fn decimal(d: tds.Decimal, t: tds.TypeInfo) -> tds.Value fails { tds.Error } {
+    let .Some(fitted) = d.fitted(t.precision, t.scale) else { fail .TooLong("${d.text()} does not fit decimal(${t.precision}, ${t.scale}) exactly") }
+    .Decimal(fitted)
+}
+
+/// How INSERT BULK names a column's type, and the type its values are sent as. Types with a
+/// nullable form always use it, so that NULL can ask for a default.
+priv fn bulk_type(t: tds.TypeInfo, collation: tds.Collation) -> (str, tds.TypeInfo) fails { Error } {
+    let wide = tds.TypeInfo.nvarchar_max()
+    wide.collation = collation
+    let sent: tds.TypeInfo = match t.id {
+        // The server takes neither of these as itself.
+        .Xml => return ("xml", move wide),
+        .Json => return ("nvarchar(max)", move wide),
+        .Udt => .varbinary_max(),
+        .Text => return ("text", t.clone()),
+        .NText => return ("ntext", t.clone()),
+        .Image => return ("image", t.clone()),
+        .Vector => {
+            let size: u32 = if t.element == 0 { 4 } else { 2 }
+            let kind = if t.element == 0 { "" } else { ", float16" }
+            return ("vector(${(t.len - 8) / size}$kind)", t.clone())
+        }
+        .Bit => .bit(),
+        .Int1 => .int(1),
+        .Int2 => .int(2),
+        .Int4 => .int(4),
+        .Int8 => .int(8),
+        .Float4 => .float(4),
+        .Float8 => .float(8),
+        .SmallMoney => .{ id: .MoneyN, len: 4 },
+        .Money => .{ id: .MoneyN, len: 8 },
+        .SmallDateTime => .{ id: .DateTimeN, len: 4 },
+        .DateTime => .{ id: .DateTimeN, len: 8 },
+        _ => t.clone(),
+    }
+    (sql_type(sent)?, move sent)
+}
+
+/// The collation of each `char`, `varchar` and `text` column, and "" for the others. INSERT BULK
+/// has to name it, or the server takes the bytes for another code page's.
+priv fn collation_names(mut c: Client, target: str, columns: [tds.Column]) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let out: Vec<str> = []
+    let narrow: Vec<str> = []
+    let asks: Vec<str> = []
+    for col in columns {
+        out.push("")
+        if !(col.info.id is .VarChar | .Char | .Text) { continue }
+        let name = bracketed(col.name)
+        narrow.push(name.clone())
+        asks.push("CAST(SQL_VARIANT_PROPERTY(ISNULL(CAST($name AS varchar(1)), ''), 'Collation') AS nvarchar(128))")
+    }
+    if asks.is_empty() { return move out }
+    // An empty string takes on the collation of the column it stands in for. Unlike the catalog,
+    // this works the same for views, temporary tables and other databases.
+    let sql = "SELECT ${std.text.join(asks, ", ")} FROM (SELECT 1 AS [one row]) AS a LEFT JOIN (SELECT TOP (0) ${std.text.join(narrow, ", ")} FROM $target) AS b ON 1 = 1"
+    let answer = one_set(c.batch(sql)?)?
+    if answer.rows.len() != 1 || answer.rows[0].len() != asks.len() { fail .Protocol("the server did not name the collations") }
+    let next: u64 = 0
+    for i in 0..columns.len() {
+        if !(columns[i].info.id is .VarChar | .Char | .Text) { continue }
+        let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { "" }
+        // The name goes into a statement.
+        for b in std.bytes.of_str(name) {
+            if !((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F) { fail .Protocol("\"$name\" is not a collation") }
+        }
+        if name.is_empty() { fail .Protocol("the server did not name the collation of \"${columns[i].name}\"") }
+        out[i] = move name
+        next += 1
+    }
+    out
+}
+
+priv fn one_set(r: Results) -> RowSet fails { Error } {
+    if r.sets.len() != 1 { fail .Protocol("the server described the table with ${r.sets.len()} result sets") }
+    r.sets[0].clone()
+}
+
+priv fn bracketed(name: str) -> str { "[${std.text.replace(name, "]", "]]")}]" }
+
+@derive(Copy, Eq)
+priv enum NamePart { Start, Plain, Quoted(u32), MaybeOver(u32), Over }
+
+/// A table's name with every part in brackets, so that nothing but a name gets into a statement.
+priv fn quoted_name(name: str) -> str fails { Error } {
+    let out = ""
+    let part = ""
+    let at: NamePart = .Start
+    for ch: u32 in name.chars() {
+        // The quote that closes a part, written twice, is part of the name.
+        if at is .MaybeOver(close) {
+            if ch == close { std.text.push_scalar(mut part, ch); at = .Quoted(close); continue }
+            at = .Over
+        }
+        match at {
+            .Quoted(close) => if ch == close { at = .MaybeOver(close) } else { std.text.push_scalar(mut part, ch) },
+            _ if ch == 0x2E => {
+                let whole = if at is .Plain { std.text.trim(part) } else { part.clone() }
+                if !whole.is_empty() { out.push(bracketed(whole)) }
+                out.push(".")
+                part = ""
+                at = .Start
+            }
+            .Start if ch == 0x20 => {}
+            .Start if ch == 0x5B => at = .Quoted(0x5D),
+            .Start if ch == 0x22 => at = .Quoted(0x22),
+            .Over if ch == 0x20 => {}
+            _ => {
+                if at is .Over || ch == 0x5B || ch == 0x5D || ch == 0x22 { fail .Usage("$name is not a table's name") }
+                std.text.push_scalar(mut part, ch)
+                at = .Plain
+            }
+        }
+    }
+    let whole = if at is .Plain { std.text.trim(part) } else { part.clone() }
+    if at is .Quoted(_) || whole.is_empty() { fail .Usage("$name is not a table's name") }
+    out.push(bracketed(whole))
+    out
+}

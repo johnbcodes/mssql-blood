@@ -1,0 +1,222 @@
+namespace mssql_mock
+
+// Made for these tests: signed by itself, for "localhost" and 127.0.0.1, valid until 2126.
+priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
+priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgabYisgaF3s8IDDXo\nPBMyvt0j1sjHl9DQ3VyiRGUg0huhRANCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFG\nWE77I3V8Kxl46qKjQPGpb1mff/c3TfptmeLxLY/qkmoN21FerYy5vARi\n-----END PRIVATE KEY-----\n"
+
+priv fn identity() -> ossl.Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
+
+/// A blocking client, just able to log in and ask.
+linear struct Probe { fd: std.os.Fd, tls: Option<ossl.Tls>, messages: tds.MessageReader }
+
+@derive(Show)
+struct Lost { why: str }
+
+priv fn drop_probe(move p: Probe) needs { std.sys.Net, ossl.Native } {
+    let Probe { fd, tls, .. } = move p
+    if move tls is .Some(t) { t.close() }
+    hang_up(move fd)
+}
+
+priv fn send(p: Probe, kind: tds.PacketType, body: [u8]) needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.write_message(mut out, kind, body, PACKET_SIZE, .Keep)
+    if p.tls is .Some(t) {
+        t.write(out.view_of())?
+        out.clear()
+        t.drain(mut out)
+    }
+    std.sys.Net.send(p.fd, out.view_of())?
+}
+
+/// The next message, or `None` once the server has hung up.
+priv fn read(mut p: Probe) -> Option<tds.Message> needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error } {
+    while true {
+        if p.messages.next()? is .Some(m) { return .Some(move m) }
+        let raw = std.bytes.Bytes.new()
+        if std.sys.Net.recv(p.fd, mut raw)? == 0 { return .None }
+        if p.tls is .Some(t) {
+            let data = std.bytes.Bytes.new()
+            t.feed(raw.view_of())?
+            let _ = t.read(mut data)?
+            p.messages.push(data.view_of())
+        } else {
+            p.messages.push(raw.view_of())
+        }
+    }
+    .None
+}
+
+/// Sends the client's side of the handshake and takes in the server's, until it is done.
+priv fn shake(fd: std.os.Fd, t: ossl.Tls, wrap: bool) needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error, Lost } {
+    let wrapped = tds.MessageReader.new(MAX_MESSAGE)
+    while true {
+        let ready = t.handshake()?
+        let records = std.bytes.Bytes.new()
+        t.drain(mut records)
+        if records.len() > 0 {
+            let out = std.bytes.Bytes.new()
+            if wrap { tds.write_message(mut out, .Prelogin, records.view_of(), PACKET_SIZE, .Keep) } else { out.push_bytes(records.view_of()) }
+            std.sys.Net.send(fd, out.view_of())?
+        }
+        if ready { return }
+        let raw = std.bytes.Bytes.new()
+        if std.sys.Net.recv(fd, mut raw)? == 0 { fail Lost { why: "hung up during the handshake" } }
+        if !wrap { t.feed(raw.view_of())?; continue }
+        wrapped.push(raw.view_of())
+        while wrapped.next()? is .Some(m) { t.feed(m.body)? }
+    }
+}
+
+priv fn secure(fd: std.os.Fd, config: ossl.Config, wrap: bool) -> ossl.Tls
+    needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error, Lost } {
+    let t = config.open("localhost")?
+    errdefer t.close()
+    shake(fd, t, wrap)?
+    move t
+}
+
+enum Mode { Plain, Tls, Strict }
+
+/// Connects and logs in, and says which TLS version was agreed.
+priv fn log_on(port: u16, mode: Mode) -> (Probe, str) needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error, Lost } {
+    let limits = ossl.Limits {}
+    if mode is .Strict { limits.alpn = [tds.TDS_8_ALPN] }
+    let config = ossl.Config.client(.Pem(std.bytes.of_str(CERT)), limits)?
+    defer config.close()
+    let p = Probe { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, tls: .None, messages: .new(MAX_MESSAGE) }
+    errdefer drop_probe(move p)
+    let version = "none"
+    if !(mode is .Strict) { hello(mut p)? }
+    if !(mode is .Plain) {
+        let t = secure(p.fd, config, mode is .Tls)?
+        version = t.version()
+        p = with_tls(move p, move t)
+    }
+    if mode is .Strict { hello(mut p)? }
+    let login = std.bytes.Bytes.new()
+    tds.Login { user_name: "sa" }.write(mut login)?
+    send(p, .Login7, login.view_of())?
+    if tokens_in(read(mut p)?)?[0] is .LoginAck(_) { return (move p, version) }
+    fail Lost { why: "no LOGINACK" }
+}
+
+priv fn with_tls(move p: Probe, move t: ossl.Tls) -> Probe needs { ossl.Native } {
+    let Probe { fd, tls, messages } = move p
+    if move tls is .Some(old) { old.close() }
+    Probe { fd: move fd, tls: .Some(move t), messages: move messages }
+}
+
+priv fn hello(mut p: Probe) needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.Prelogin { encryption: .Some(.On) }.write(mut out)?
+    send(p, .Prelogin, out.view_of())?
+    let _ = read(mut p)?
+}
+
+priv fn tokens_in(m: Option<tds.Message>) -> Vec<tds.Token> fails { tds.Error, Lost } {
+    let .Some(got) = m else { fail Lost { why: "hung up" } }
+    let r = tds.TokenReader.new()
+    r.push(got.body)
+    let out: Vec<tds.Token> = []
+    while r.next()? is .Some(t) { out.push(move t) }
+    out
+}
+
+priv fn query(mut p: Probe, sql: str) -> Vec<tds.Token> needs { std.sys.Net, ossl.Native } fails { std.sys.IoError, ossl.Error, tds.Error, Lost } {
+    let out = std.bytes.Bytes.new()
+    tds.write_sql_batch(mut out, sql, tds.RequestHeaders {})
+    send(p, .SqlBatch, out.view_of())?
+    tokens_in(read(mut p)?)?
+}
+
+/// Logs in twice at once and queries over both connections.
+priv fn converse(mode: Mode) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, ossl.Error, tds.Error, Lost, ServerError } {
+    let security: Security = match mode { .Plain => .Plain, .Tls => .Tls(identity()), .Strict => .Strict(identity()) }
+    let text = ""
+    for _i in 0..20000 { text.push("wide ") }
+    let script = Script.new()?
+    script.on("SELECT wide", Response.rows([tds.Column { info: .nvarchar_max() }], [[.Text(.from_str(text))]]))?
+    let state = std.sync.Mutex.new(State { script: move script })
+    defer let_go(move state)
+    scope {
+        let mock = fork { serve(.localhost(0), security, state)? }
+        // It stops with a client still connected.
+        defer mock.cancel()
+        let port = port_of(state)?
+        let (a, version) = log_on(port, mode)?
+        defer drop_probe(move a)
+        let (b, _) = log_on(port, mode)?
+        defer drop_probe(move b)
+        assert query(mut b, "SELECT 1")?[1] == .Row([.Int(1)])
+        assert query(mut a, "SELECT wide")?[1] == .Row([.Text(.from_str(text))])
+        let bye = Response.affected(3)
+        bye.close = true
+        state.with { mut s => s.script.on("bye", bye)? }
+        assert query(mut a, "bye")?.len() == 1
+        assert read(mut a)? is .None
+        assert query(mut b, "SELECT 1")?.len() == 3
+        let (count, first, second) = state.with { mut s => (s.connections.len(), s.connections[0].closed, s.connections[1].closed) }
+        assert count == 2 && first && !second
+        version
+    }
+}
+
+priv fn let_go(move state: std.sync.Mutex<State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+test "a mock serves plain connections" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } { assert converse(.Plain)? == "none" }
+}
+
+test "a mock serves TLS inside PRELOGIN" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } { assert converse(.Tls)? == "TLSv1.2" }
+}
+
+test "a mock serves strict TLS" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } { assert converse(.Strict)? == "TLSv1.3" }
+}
+
+/// Drops all but the oldest of several clients, some of them mid-message, and asks the oldest again.
+priv fn outlast() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, ossl.Error, tds.Error, Lost, ServerError } {
+    let state = std.sync.Mutex.new(State.new()?)
+    defer let_go(move state)
+    scope {
+        let mock = fork { serve(.localhost(0), .Plain, state)? }
+        defer mock.cancel()
+        let port = port_of(state)?
+        let (oldest, _) = log_on(port, .Plain)?
+        defer drop_probe(move oldest)
+        for _round in 0..5 {
+            let others = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move others) { move fd => hang_up(move fd) }
+            for i in 0..6 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                others.push_linear(move fd)
+                // A whole foreign request, half a packet, or nothing.
+                if i % 3 == 0 { std.sys.Net.send(others[i], "GET / HTTP/1.1\r\n\r\n")? }
+                if i % 3 == 1 { std.sys.Net.send(others[i], "\u{12}\u{1}")? }
+            }
+            assert query(mut oldest, "SELECT 1")?.len() == 3
+        }
+        assert query(mut oldest, "SELECT 1")?.len() == 3
+    }
+}
+
+test "a mock outlasts clients that leave in any order" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } { outlast()? }
+}
+
+test "a mock that cannot start says so" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
+        let state = std.sync.Mutex.new(State.new()?)
+        defer let_go(move state)
+        let why = scope {
+            let mock = fork { let _: Result<(), ServerError> = try serve(.localhost(0), .Tls(.Pem { cert: [], key: [] }), state); () }
+            defer mock.cancel()
+            try { let _ = port_of(state)?; "" } catch { ServerError.Tls(e) => e.message.clone(), ServerError.Io(_) => "io" }
+        }
+        assert why == "no start line"
+    }
+}

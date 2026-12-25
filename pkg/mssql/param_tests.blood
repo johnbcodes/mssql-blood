@@ -1,0 +1,26 @@
+namespace mssql
+
+test "declarations name every type" {
+    let params = [
+        Param.int("id", 1), Param.text("@s", "x"), Param.bytes("b", [1]), Param.bit("f", true).out(),
+        Param.decimal("d", tds.Decimal { lo: 1250, precision: 9, scale: 2 }), Param.null("t", .time(.DateTime2N, 3)),
+        Param.null("v", .varchar(10, .latin1())), Param.null("n", .nvarchar(7)),
+    ]
+    assert declarations(params)? == "@id int, @s nvarchar(4000), @b varbinary(8000), @f bit OUTPUT, @d decimal(9, 2), @t datetime2(3), @v varchar(10), @n nvarchar(7)"
+}
+
+test "long values become max types" {
+    let long = ""
+    for _i in 0..4000 { long.push("x") }
+    assert sql_type(Param.text("a", long).info)? == "nvarchar(4000)"
+    long.push("x")
+    assert sql_type(Param.text("a", long).info)? == "nvarchar(max)"
+    assert sql_type(Param.bytes("a", std.bytes.of_str("${long}${long}")).info)? == "varbinary(max)"
+}
+
+test "names cannot carry SQL" {
+    for bad in ["", "@", "a int; DROP TABLE t--", "a b", "a,b", "@a@b", "a'"] {
+        assert (try checked_name(bad)) is .Err(.Usage(_))
+    }
+    assert checked_name("Größe_1$#")? == "@Größe_1$#"
+}

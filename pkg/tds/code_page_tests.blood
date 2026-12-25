@@ -1,0 +1,76 @@
+namespace tds
+
+priv fn in_page(page: u16) -> Collation {
+    // A sort id is the shortest way to name most pages.
+    match page {
+        437 => .{ sort_id: 30 }, 850 => .{ sort_id: 40 }, 1250 => .{ sort_id: 81 }, 1251 => .{ sort_id: 105 }, 1252 => .{ sort_id: 52 },
+        1253 => .{ sort_id: 113 }, 1254 => .{ sort_id: 130 }, 1255 => .{ sort_id: 137 }, 1256 => .{ sort_id: 145 }, 1257 => .{ sort_id: 153 },
+        874 => .{ info: 0x041E }, 932 => .{ info: 0x0411 }, 936 => .{ info: 0x0804 }, 949 => .{ info: 0x0412 }, 950 => .{ info: 0x0404 },
+        1258 => .{ info: 0x042A }, _ => .{},
+    }
+}
+
+priv fn pages() -> Vec<u16> { [932, 936, 949, 950, 437, 850, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258] }
+
+test "text in every code page" {
+    let cases: Vec<(u16, str, Vec<u8>)> = [
+        (437, "é█", [0x82, 0xDB]), (850, "éÁ", [0x82, 0xB5]), (874, "ไทย", [0xE4, 0xB7, 0xC2]), (932, "日本ｱ", [0x93, 0xFA, 0x96, 0x7B, 0xB1]),
+        (936, "中文€", [0xD6, 0xD0, 0xCE, 0xC4, 0x80]), (949, "한글", [0xC7, 0xD1, 0xB1, 0xDB]), (950, "中文", [0xA4, 0xA4, 0xA4, 0xE5]),
+        (1250, "Łódź", [0xA3, 0xF3, 0x64, 0x9F]), (1251, "Привет", [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]), (1252, "ß€", [0xDF, 0x80]),
+        (1253, "Ωμέγα", [0xD9, 0xEC, 0xDD, 0xE3, 0xE1]), (1254, "ığş", [0xFD, 0xF0, 0xFE]), (1255, "שלום", [0xF9, 0xEC, 0xE5, 0xED]),
+        (1256, "سلام", [0xD3, 0xE1, 0xC7, 0xE3]), (1257, "ąžē", [0xE0, 0xFE, 0xE7]), (1258, "đ₫", [0xF0, 0xFE]),
+    ]
+    for (page, text, bytes) in cases {
+        let c = in_page(page)
+        assert c.code_page() == .Some(page)
+        assert Text.encode(text, c)? == .CodePage { bytes: bytes.clone(), collation: c }
+        assert Text.text(.CodePage { bytes: bytes.clone(), collation: c })? == text
+    }
+}
+
+test "every character survives its code page" {
+    for page in pages() {
+        let .Some(index) = page_index(page) else { fail Error.Unsupported("$page") }
+        let all = ""
+        for b in 0..128 { let c = SINGLES[index * 128 + b]; if c != 0 { std.text.push_scalar(mut all, c.to_u32()) } }
+        if index < 4 { for i in 0..PAIRS_PER_PAGE { let c = PAIRS[index * PAIRS_PER_PAGE + i]; if c != 0 { std.text.push_scalar(mut all, c.to_u32()) } } }
+        assert decode_page(encode_page(all, page)?, page, false)? == all
+    }
+}
+
+test "a sort id counts for more than the LCID" {
+    assert Collation.code_page(.{ info: 0x0409, sort_id: 113 }) == .Some(1253)
+    assert Collation.code_page(.{ info: 0x0409, sort_id: 0 }) == .Some(1252)
+    // UTF-8 counts for more than either, and Assamese has no code page.
+    assert Collation.code_page(.{ info: 0x0400_0409, sort_id: 113 }) == .Some(CODE_PAGE_UTF8)
+    assert Collation.code_page(.{ info: 0x044D }) is .None
+}
+
+test "text that does not fit is refused" {
+    assert (try Text.encode("a日", in_page(1252))) is .Err(.Unsupported(_))
+    assert (try Text.encode("🦀", in_page(932))) is .Err(.Unsupported(_))
+    assert (try Text.encode("a", .{ info: 0x044D })) is .Err(.Unsupported(_))
+    assert Text.encode("🦀", .{ info: 0x0400_0409 })? == .Utf8(std.bytes.of_str("🦀"))
+}
+
+test "bytes that mean nothing" {
+    // A first byte at the end, and pairs that no character has.
+    for bytes in [[0x41u8, 0x93].to_vec(), [0x81u8, 0x20].to_vec(), [0xFCu8, 0xFC, 0x42].to_vec()] {
+        let t = Text.CodePage { bytes: bytes.clone(), collation: in_page(932) }
+        assert (try t.text()) is .Err(.Protocol(_))
+        assert std.text.contains(t.text_lossy(), "\u{FFFD}")
+    }
+    assert Text.text_lossy(.CodePage { bytes: [0x41, 0x93], collation: in_page(932) }) == "A\u{FFFD}"
+    assert Text.text_lossy(.CodePage { bytes: [0x41, 0x93], collation: .{} }) == "A\u{FFFD}"
+    assert Text.text_lossy(.Utf8([0x41, 0xFF])) == "A\u{FFFD}"
+}
+
+test "any bytes can be read in any code page" (seed: u64, mut t: std.Tape) {
+    for page in pages() {
+        let bytes: Vec<u8> = []
+        for _i in 0..t.pick(40) { bytes.push(t.pick(256).to_u8()) }
+        let text = Text.CodePage { bytes: move bytes, collation: in_page(page) }
+        let lossy = text.text_lossy()
+        if (try text.text()) is .Ok(s) { assert s == lossy }
+    }
+}

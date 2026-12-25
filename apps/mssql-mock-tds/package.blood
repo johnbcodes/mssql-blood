@@ -1,0 +1,13 @@
+/// The `mssql-mock-tds` program: a mock SQL Server on the command line.
+Package {
+    name: "mssql_mock_tds"
+    version: "0.1.0"
+    entry: "mssql_mock_tds.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "tds" }
+        Dep { name: "ossl", allow_ffi: true }
+        Dep { name: "mssql_mock", allow_ffi: true }
+    ]
+    batches: [Batch { name: "main", include: ["apps/mssql-mock-tds/*.blood"] }]
+}

@@ -1,0 +1,475 @@
+/// The token stream a server answers with.
+namespace tds
+
+priv const TOK_RETURN_STATUS: u8 = 0x79
+priv const TOK_COL_METADATA: u8 = 0x81
+priv const TOK_DATA_CLASSIFICATION: u8 = 0xA3
+priv const TOK_TAB_NAME: u8 = 0xA4
+priv const TOK_COL_INFO: u8 = 0xA5
+priv const TOK_ORDER: u8 = 0xA9
+priv const TOK_ERROR: u8 = 0xAA
+priv const TOK_INFO: u8 = 0xAB
+priv const TOK_RETURN_VALUE: u8 = 0xAC
+priv const TOK_LOGIN_ACK: u8 = 0xAD
+priv const TOK_FEATURE_EXT_ACK: u8 = 0xAE
+priv const TOK_ROW: u8 = 0xD1
+priv const TOK_NBC_ROW: u8 = 0xD2
+priv const TOK_ENV_CHANGE: u8 = 0xE3
+priv const TOK_SESSION_STATE: u8 = 0xE4
+priv const TOK_SSPI: u8 = 0xED
+priv const TOK_FED_AUTH_INFO: u8 = 0xEE
+priv const TOK_DONE: u8 = 0xFD
+priv const TOK_DONE_PROC: u8 = 0xFE
+priv const TOK_DONE_IN_PROC: u8 = 0xFF
+
+pub const COLUMN_NULLABLE: u16 = 0x0001
+pub const COLUMN_IDENTITY: u16 = 0x0010
+pub const COLUMN_COMPUTED: u16 = 0x0020
+priv const COLUMN_ENCRYPTED: u16 = 0x0800
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str = "",
+    pub info: TypeInfo,
+    pub flags: u16 = COLUMN_NULLABLE,
+    pub user_type: u32 = 0,
+    /// The source table's name parts, sent only for `text`, `ntext` and `image`.
+    pub table: Vec<str> = [],
+}
+
+/// Which statement a DONE ends: a batch's, a procedure, or one inside a procedure.
+@derive(Copy, Eq, Show)
+pub enum DoneKind { Done, Proc, InProc }
+
+pub const DONE_MORE: u16 = 0x0001
+pub const DONE_ERROR: u16 = 0x0002
+pub const DONE_IN_TRANSACTION: u16 = 0x0004
+/// `rows` holds a count.
+pub const DONE_COUNT: u16 = 0x0010
+/// Answers an Attention.
+pub const DONE_ATTENTION: u16 = 0x0020
+pub const DONE_SERVER_ERROR: u16 = 0x0100
+
+@derive(Copy, Eq, Show)
+pub struct Done { pub kind: DoneKind = .Done, pub status: u16 = 0, pub command: u16 = 0, pub rows: u64 = 0 }
+
+/// An ERROR or INFO message.
+@derive(Eq, Show)
+pub struct ServerMessage {
+    pub number: u32,
+    pub state: u8 = 1,
+    pub severity: u8 = 0,
+    pub message: str,
+    pub server: str = "",
+    pub procedure: str = "",
+    pub line: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct LoginAck {
+    pub interface: u8 = 1,
+    pub tds_version: u32,
+    pub program: str = "Microsoft SQL Server",
+    pub major: u8 = 0,
+    pub minor: u8 = 0,
+    pub build: u16 = 0,
+}
+
+/// A change to the connection's state. Transaction variants carry the transaction descriptor.
+@derive(Eq, Show)
+pub enum EnvChange {
+    Database { new: str, old: str },
+    Language { new: str, old: str },
+    Charset { new: str, old: str },
+    PacketSize { new: u32, old: u32 },
+    Collation { new: Option<Collation>, old: Option<Collation> },
+    BeginTransaction(u64),
+    CommitTransaction(u64),
+    RollbackTransaction(u64),
+    EnlistTransaction(u64),
+    DefectTransaction(u64),
+    TransactionEnded(u64),
+    MirroringPartner(str),
+    UserInstance(str),
+    ConnectionReset,
+    /// Reconnect to this server; `database` is set only by enhanced routing.
+    Routing { server: str, port: u16, database: Option<str> },
+    /// Any other change, with the bytes after its type.
+    Other { kind: u8, data: Vec<u8> },
+}
+
+@derive(Eq, Show)
+pub struct ReturnValue {
+    pub ordinal: u16 = 0,
+    pub name: str = "",
+    /// 1 for an output parameter, 2 for a function's result.
+    pub status: u8 = 1,
+    pub user_type: u32 = 0,
+    pub flags: u16 = 0,
+    pub info: TypeInfo,
+    pub value: Value,
+}
+
+@derive(Eq, Show)
+pub struct FedAuthInfo { pub sts_url: str = "", pub spn: str = "" }
+
+@derive(Eq, Show)
+pub struct SessionState { pub sequence: u32, pub recoverable: bool, pub states: Vec<(u8, Vec<u8>)> = [] }
+
+/// A sensitivity label or information type.
+@derive(Eq, Show)
+pub struct ClassificationName { pub name: str, pub id: str }
+
+/// Indexes into the lists of `DataClassification`. `rank` is 0 when none was sent.
+@derive(Copy, Eq, Show)
+pub struct Sensitivity { pub label: Option<u16> = .None, pub info_type: Option<u16> = .None, pub rank: i32 = 0 }
+
+@derive(Eq, Show)
+pub struct DataClassification {
+    pub labels: Vec<ClassificationName> = [],
+    pub info_types: Vec<ClassificationName> = [],
+    pub rank: i32 = 0,
+    /// One entry per column.
+    pub columns: Vec<Vec<Sensitivity>> = [],
+}
+
+@derive(Eq, Show)
+pub enum Token {
+    /// The shape of the rows that follow.
+    Columns(Vec<Column>),
+    /// A COLMETADATA that repeats no columns, because the client asked for none.
+    NoColumns,
+    Row(Vec<Value>),
+    Done(Done),
+    Error(ServerMessage),
+    Info(ServerMessage),
+    LoginAck(LoginAck),
+    EnvChange(EnvChange),
+    FeatureExtAck(Vec<Feature>),
+    /// Column numbers of the ORDER BY.
+    Order(Vec<u16>),
+    ReturnStatus(i32),
+    ReturnValue(ReturnValue),
+    SessionState(SessionState),
+    FedAuthInfo(FedAuthInfo),
+    Sspi(Vec<u8>),
+    DataClassification(DataClassification),
+    /// Browse-mode table names, unread.
+    TabName(Vec<u8>),
+    /// Browse-mode column details, unread.
+    ColInfo(Vec<u8>),
+}
+
+/// Cuts a server's answer into tokens. Push packet payloads as they arrive; `next` returns `None`
+/// when the next token is not all here yet. It remembers the columns that rows need.
+pub struct TokenReader {
+    priv buf: std.bytes.Bytes,
+    priv need: u64,
+    priv columns: Vec<Column>,
+    /// The data classification version from the login's feature answer, or 0.
+    pub classification: u8,
+}
+
+pub fn TokenReader.new() -> TokenReader {
+    TokenReader { buf: std.bytes.Bytes.new(), need: 1, columns: [], classification: 0 }
+}
+
+pub fn TokenReader.push(mut t: TokenReader, bytes: [u8]) { t.buf.push_bytes(bytes) }
+
+/// The columns of the current result set.
+pub fn TokenReader.columns(t: TokenReader) -> [Column] { t.columns.view_of() }
+
+/// Reads rows with these columns, for results sent without their own.
+pub fn TokenReader.set_columns(mut t: TokenReader, move columns: Vec<Column>) { t.columns = move columns }
+
+pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
+    // A cut-off token is not tried again until enough bytes for it could be here.
+    if t.buf.len() < t.need { return .None }
+    let r = std.bytes.Reader.new(t.buf.view_of())
+    let token = try { read_token(mut r, t.columns, t.classification)? } catch {
+        Error.Incomplete { need } => { t.need = need; return .None }
+        _ => ?
+    }
+    let used = r.pos()
+    t.buf.consume(used)
+    t.need = 1
+    if token is .Columns(cs) { t.columns = cs.clone() }
+    if token is .NoColumns { t.columns = [] }
+    .Some(move token)
+}
+
+/// Call when the message has ended: fails `Protocol` if it stopped inside a token.
+pub fn TokenReader.finish(t: TokenReader) fails { Error } {
+    if t.buf.len() > 0 { fail .Protocol("the answer ends inside a token, with ${t.buf.len()} bytes left") }
+}
+
+/// Reads one token. `columns` describes any row; `classification` is the negotiated data
+/// classification version, or 0.
+pub fn read_token(mut r: std.bytes.Reader, columns: [Column], classification: u8) -> Token fails { Error } {
+    let kind = get_u8(mut r)?
+    match kind {
+        TOK_COL_METADATA => read_columns(mut r)?,
+        TOK_ROW => {
+            if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
+            let row: Vec<Value> = []
+            for i in 0..columns.len() { row.push(Value.read(mut r, columns[i].info)?) }
+            .Row(move row)
+        }
+        TOK_NBC_ROW => {
+            if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
+            let nulls = get_bytes(mut r, (columns.len() + 7) / 8)?.to_vec()
+            let row: Vec<Value> = []
+            for i in 0..columns.len() {
+                let is_null = (nulls[i / 8] >> (i % 8).to_u8()) & 1 == 1
+                row.push(if is_null { .Null } else { Value.read(mut r, columns[i].info)? })
+            }
+            .Row(move row)
+        }
+        TOK_DONE | TOK_DONE_PROC | TOK_DONE_IN_PROC => {
+            let k: DoneKind = match kind { TOK_DONE => .Done, TOK_DONE_PROC => .Proc, _ => .InProc }
+            .Done(Done { kind: k, status: get_u16(mut r)?, command: get_u16(mut r)?, rows: get_u64(mut r)? })
+        }
+        TOK_RETURN_STATUS => .ReturnStatus(get_u32(mut r)?.to_i32()),
+        TOK_RETURN_VALUE => read_return_value(mut r)?,
+        TOK_FEATURE_EXT_ACK => {
+            let features = read_features(mut r)?
+            for f in features {
+                if f.data.len() > 1024 { fail .Protocol("feature ${f.id} was answered with over 1024 bytes") }
+            }
+            .FeatureExtAck(move features)
+        }
+        TOK_DATA_CLASSIFICATION => {
+            if classification == 0 { fail .Protocol("data classification arrived without being asked for") }
+            .DataClassification(read_classification(mut r, classification)?)
+        }
+        TOK_SESSION_STATE | TOK_FED_AUTH_INFO => {
+            let n = get_u32(mut r)?.to_u64()
+            let body = get_bytes(mut r, n)?
+            if kind == TOK_SESSION_STATE {
+                try { read_session_state(body)? } catch { e => fail sealed(e, "SESSIONSTATE") }
+            } else {
+                try { read_fed_auth_info(body)? } catch { e => fail sealed(e, "FEDAUTHINFO") }
+            }
+        }
+        TOK_ERROR | TOK_INFO | TOK_LOGIN_ACK | TOK_ENV_CHANGE | TOK_ORDER | TOK_SSPI | TOK_TAB_NAME | TOK_COL_INFO => {
+            let n = get_u16(mut r)?.to_u64()
+            let body = get_bytes(mut r, n)?
+            try { read_short_token(kind, body)? } catch { e => fail sealed(e, "token $kind") }
+        }
+        _ => fail .Unsupported("token $kind"),
+    }
+}
+
+/// The tokens whose body follows a two-byte length.
+priv fn read_short_token(kind: u8, body: [u8]) -> Token fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    match kind {
+        TOK_ERROR | TOK_INFO => {
+            let m = ServerMessage {
+                number: get_u32(mut r)?,
+                state: get_u8(mut r)?,
+                severity: get_u8(mut r)?,
+                message: get_us_varchar(mut r)?,
+                server: get_b_varchar(mut r)?,
+                procedure: get_b_varchar(mut r)?,
+                line: get_u32(mut r)?,
+            }
+            if kind == TOK_ERROR { .Error(move m) } else { .Info(move m) }
+        }
+        TOK_LOGIN_ACK => .LoginAck(LoginAck {
+            interface: get_u8(mut r)?,
+            tds_version: get_u32_be(mut r)?,
+            program: get_b_varchar(mut r)?,
+            major: get_u8(mut r)?,
+            minor: get_u8(mut r)?,
+            build: get_u16_be(mut r)?,
+        }),
+        TOK_ENV_CHANGE => .EnvChange(read_env_change(mut r)?),
+        TOK_ORDER => {
+            if body.len() % 2 != 0 { fail .Protocol("ORDER has an odd byte length") }
+            .Order(units_of(body))
+        }
+        TOK_SSPI => .Sspi(body.to_vec()),
+        TOK_TAB_NAME => .TabName(body.to_vec()),
+        _ => .ColInfo(body.to_vec()),
+    }
+}
+
+priv fn read_columns(mut r: std.bytes.Reader) -> Token fails { Error } {
+    let count = get_u16(mut r)?
+    if count == 0xFFFF { return .NoColumns }
+    let out: Vec<Column> = []
+    for _i in 0..count.to_u64() {
+        let user_type = get_u32(mut r)?
+        let flags = get_u16(mut r)?
+        if flags & COLUMN_ENCRYPTED != 0 { fail .Unsupported("an encrypted column") }
+        let info = TypeInfo.read(mut r)?
+        let table: Vec<str> = []
+        if info.id is .Text | .NText | .Image {
+            for _part in 0..get_u8(mut r)?.to_u64() { table.push(get_us_varchar(mut r)?) }
+        }
+        out.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table })
+    }
+    .Columns(move out)
+}
+
+priv fn read_return_value(mut r: std.bytes.Reader) -> Token fails { Error } {
+    let ordinal = get_u16(mut r)?
+    let name = get_b_varchar(mut r)?
+    let status = get_u8(mut r)?
+    let user_type = get_u32(mut r)?
+    let flags = get_u16(mut r)?
+    if flags & COLUMN_ENCRYPTED != 0 { fail .Unsupported("an encrypted return value") }
+    let info = TypeInfo.read(mut r)?
+    let value = Value.read(mut r, info)?
+    .ReturnValue(ReturnValue { ordinal, name: move name, status, user_type, flags, info: move info, value: move value })
+}
+
+priv fn get_packet_size(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let s = get_b_varchar(mut r)?
+    if s.is_empty() { return 0 }
+    std.num.parse_u32(s) ?? { fail .Protocol("packet size '$s' is not a number") }
+}
+
+priv fn get_opt_collation(mut r: std.bytes.Reader) -> Option<Collation> fails { Error } {
+    match get_u8(mut r)? {
+        0 => .None,
+        5 => .Some(get_collation(mut r)?),
+        n => fail .Protocol("a collation cannot be $n bytes"),
+    }
+}
+
+/// A transaction descriptor, with 0 for an empty one.
+priv fn get_descriptor(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    match get_u8(mut r)? {
+        0 => 0,
+        8 => get_u64(mut r)?,
+        n => fail .Protocol("a transaction descriptor cannot be $n bytes"),
+    }
+}
+
+priv fn read_env_change(mut r: std.bytes.Reader) -> EnvChange fails { Error } {
+    let kind = get_u8(mut r)?
+    let change: EnvChange = match kind {
+        1 => .Database { new: get_b_varchar(mut r)?, old: get_b_varchar(mut r)? },
+        2 => .Language { new: get_b_varchar(mut r)?, old: get_b_varchar(mut r)? },
+        3 => .Charset { new: get_b_varchar(mut r)?, old: get_b_varchar(mut r)? },
+        4 => .PacketSize { new: get_packet_size(mut r)?, old: get_packet_size(mut r)? },
+        7 => .Collation { new: get_opt_collation(mut r)?, old: get_opt_collation(mut r)? },
+        8 | 9 | 10 | 11 | 12 | 17 => {
+            let new = get_descriptor(mut r)?
+            let old = get_descriptor(mut r)?
+            let d = if new != 0 { new } else { old }
+            match kind {
+                8 => .BeginTransaction(d),
+                9 => .CommitTransaction(d),
+                10 => .RollbackTransaction(d),
+                11 => .EnlistTransaction(d),
+                12 => .DefectTransaction(d),
+                _ => .TransactionEnded(d),
+            }
+        }
+        13 | 19 => {
+            let name = get_b_varchar(mut r)?
+            let _ = get_b_varchar(mut r)?
+            if kind == 13 { .MirroringPartner(move name) } else { .UserInstance(move name) }
+        }
+        18 => { let _ = get_u16(mut r)?; .ConnectionReset }
+        20 | 21 => read_routing(mut r, kind == 21)?,
+        _ => {
+            let data = get_bytes(mut r, r.remaining())?.to_vec()
+            .Other { kind, data: move data }
+        }
+    }
+    expect_end(r, "ENVCHANGE $kind")?
+    change
+}
+
+priv fn check_units(s: str, max: u64, what: str) fails { Error } {
+    let n = std.utf16.utf8_to_utf16(s).len()
+    if n == 0 || n > max { fail .Protocol("a $what name of $n characters; it must have 1 to $max") }
+}
+
+priv fn read_routing(mut r: std.bytes.Reader, enhanced: bool) -> EnvChange fails { Error } {
+    let n = get_u16(mut r)?.to_u64()
+    let d = std.bytes.Reader.new(get_bytes(mut r, n)?)
+    let protocol = get_u8(mut d)?
+    if protocol != 0 { fail .Protocol("routing to protocol $protocol, which is not TCP") }
+    let port = get_u16(mut d)?
+    if port == 0 { fail .Protocol("routing to port 0") }
+    let server = get_us_varchar(mut d)?
+    check_units(server, 1024, "routing server")?
+    let database: Option<str> = .None
+    if enhanced {
+        let name = get_us_varchar(mut d)?
+        check_units(name, 128, "routing database")?
+        database = .Some(move name)
+    }
+    expect_end(d, "the routing data")?
+    if get_u16(mut r)? != 0 { fail .Protocol("routing data has an old value") }
+    .Routing { server: move server, port, database: move database }
+}
+
+priv fn read_session_state(body: [u8]) -> Token fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let s = SessionState { sequence: get_u32(mut r)?, recoverable: get_u8(mut r)? & 1 == 1 }
+    while !r.is_empty() {
+        let id = get_u8(mut r)?
+        let short_len = get_u8(mut r)?
+        let n = if short_len == 0xFF { get_u32(mut r)?.to_u64() } else { short_len.to_u64() }
+        s.states.push((id, get_bytes(mut r, n)?.to_vec()))
+    }
+    .SessionState(move s)
+}
+
+priv fn read_fed_auth_info(body: [u8]) -> Token fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let info = FedAuthInfo {}
+    let count = get_u32(mut r)?
+    for _i in 0..count.to_u64() {
+        let id = get_u8(mut r)?
+        let len = get_u32(mut r)?.to_u64()
+        let at = get_u32(mut r)?.to_u64()
+        // Offsets count from the start of the body.
+        if at + len > body.len() { fail .Protocol("a FEDAUTHINFO option points outside the token") }
+        let text = utf16_strict(body[at..at + len], "a FEDAUTHINFO option")?
+        match id {
+            1 => info.sts_url = move text,
+            2 => info.spn = move text,
+            _ => {}
+        }
+    }
+    .FedAuthInfo(move info)
+}
+
+priv const NO_INDEX: u16 = 0xFFFF
+
+priv fn get_index(mut r: std.bytes.Reader, len: u64) -> Option<u16> fails { Error } {
+    let i = get_u16(mut r)?
+    if i == NO_INDEX { return .None }
+    if i.to_u64() >= len { fail .Protocol("data classification index $i is outside its list of $len") }
+    .Some(i)
+}
+
+priv fn get_names(mut r: std.bytes.Reader) -> Vec<ClassificationName> fails { Error } {
+    let out: Vec<ClassificationName> = []
+    for _i in 0..get_u16(mut r)?.to_u64() {
+        out.push(ClassificationName { name: get_b_varchar(mut r)?, id: get_b_varchar(mut r)? })
+    }
+    out
+}
+
+priv fn read_classification(mut r: std.bytes.Reader, version: u8) -> DataClassification fails { Error } {
+    let d = DataClassification { labels: get_names(mut r)?, info_types: get_names(mut r)? }
+    if version >= 2 { d.rank = get_u32(mut r)?.to_i32() }
+    for _c in 0..get_u16(mut r)?.to_u64() {
+        let props: Vec<Sensitivity> = []
+        for _p in 0..get_u16(mut r)?.to_u64() {
+            let label = get_index(mut r, d.labels.len())?
+            let info_type = get_index(mut r, d.info_types.len())?
+            props.push(Sensitivity { label, info_type, rank: if version >= 2 { get_u32(mut r)?.to_i32() } else { 0 } })
+        }
+        d.columns.push(move props)
+    }
+    d
+}

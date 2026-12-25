@@ -1,0 +1,57 @@
+/// What starts a client request: the ALL_HEADERS block, and the SQL batch that follows it.
+namespace tds
+
+priv const HEADER_TRANSACTION: u16 = 2
+
+/// The transaction a request runs in. `descriptor` is 0 in autocommit mode.
+@derive(Copy, Eq, Show)
+pub struct RequestHeaders { pub descriptor: u64 = 0, pub outstanding: u32 = 1 }
+
+/// Appends an ALL_HEADERS block holding the transaction header.
+pub fn RequestHeaders.write(h: RequestHeaders, mut out: std.bytes.Bytes) {
+    out.push_u32_le(22)
+    out.push_u32_le(18)
+    out.push_u16_le(HEADER_TRANSACTION)
+    out.push_u64_le(h.descriptor)
+    out.push_u32_le(h.outstanding)
+}
+
+/// Reads an ALL_HEADERS block, leaving `r` after it. `None` means it held no transaction header;
+/// other headers are skipped.
+pub fn RequestHeaders.read(mut r: std.bytes.Reader) -> Option<RequestHeaders> fails { Error } {
+    let total = get_u32(mut r)?.to_u64()
+    if total < 4 { fail .Protocol("ALL_HEADERS length $total is too short") }
+    let block = get_bytes(mut r, total - 4)?
+    try { read_headers(block)? } catch { e => fail sealed(e, "ALL_HEADERS") }
+}
+
+priv fn read_headers(block: [u8]) -> Option<RequestHeaders> fails { Error } {
+    let r = std.bytes.Reader.new(block)
+    let found: Option<RequestHeaders> = .None
+    while !r.is_empty() {
+        let n = get_u32(mut r)?.to_u64()
+        if n < 6 { fail .Protocol("a request header of $n bytes is too short") }
+        let kind = get_u16(mut r)?
+        let d = std.bytes.Reader.new(get_bytes(mut r, n - 6)?)
+        if kind == HEADER_TRANSACTION {
+            found = .Some(RequestHeaders { descriptor: get_u64(mut d)?, outstanding: get_u32(mut d)? })
+        }
+    }
+    found
+}
+
+@derive(Eq, Show)
+pub struct SqlBatch { pub headers: Option<RequestHeaders>, pub sql: str }
+
+/// Appends a SQL batch message body.
+pub fn write_sql_batch(mut out: std.bytes.Bytes, sql: str, headers: RequestHeaders) {
+    headers.write(mut out)
+    let _ = put_utf16(mut out, sql)
+}
+
+/// Reads a whole SQL batch message body.
+pub fn read_sql_batch(body: [u8]) -> SqlBatch fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let headers = try { RequestHeaders.read(mut r)? } catch { e => fail sealed(e, "the SQL batch") }
+    SqlBatch { headers, sql: utf16_strict(rest_of(r), "the SQL batch")? }
+}

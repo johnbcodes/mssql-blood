@@ -1,0 +1,297 @@
+/// The client against `mssql_mock`, over real sockets.
+namespace mssql
+
+// Made for these tests: signed by itself, for "localhost" and 127.0.0.1, valid until 2126.
+priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
+priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgabYisgaF3s8IDDXo\nPBMyvt0j1sjHl9DQ3VyiRGUg0huhRANCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFG\nWE77I3V8Kxl46qKjQPGpb1mff/c3TfptmeLxLY/qkmoN21FerYy5vARi\n-----END PRIVATE KEY-----\n"
+
+priv fn identity() -> ossl.Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
+
+bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native }
+
+priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn settings(port: u16, encrypt: Encrypt) -> Config {
+    Config { host: "localhost", port, user: "sa", password: std.Redacted.new("pässword"), encrypt, trust: .Pem(std.bytes.of_str(CERT)), timeout: std.time.millis(5000) }
+}
+
+priv fn int_column(name: str) -> tds.Column { tds.Column { info: .int(4), name: name.clone() } }
+
+priv fn converse(security: mssql_mock.Security, encrypt: Encrypt) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
+    let script = mssql_mock.Script.new()?
+    script.on("SELECT n, s", mssql_mock.Response.rows([int_column("n"), tds.Column { info: .nvarchar(20), name: "S" }],
+        [[.Int(1), .Text(.from_str("één"))], [.Null, .Null]]))?
+    script.on("UPDATE", mssql_mock.Response.affected(3))?
+    let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
+    defer let_go(move state)
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), security, state)? }
+        defer mock.cancel()
+        let c = connect(settings(mssql_mock.port_of(state)?, encrypt))?
+        defer c.close()
+        let r = c.batch("SELECT n, s")?
+        assert r.sets.len() == 1 && r.affected.is_empty()
+        assert r.sets[0].rows == [[.Int(1), .Text(.from_str("één"))], [.Null, .Null]]
+        assert r.sets[0].column("s") == .Some(1) && r.sets[0].column("t") is .None
+        assert c.batch("UPDATE")?.affected == [3]
+        // The mock finds the query among the arguments of sp_executesql.
+        assert c.query("SELECT n, s", [Param.int("a", 1), Param.text("b", "x")])?.sets[0].rows.len() == 2
+        assert c.server_version.major == 16
+        c.tls_version()
+    }
+}
+
+test "a client talks in the clear" { provide { Machine } { assert converse(.Plain, .Never)? is .None } }
+test "a client talks through TLS inside PRELOGIN" { provide { Machine } { assert converse(.Tls(identity()), .On)? == .Some("TLSv1.2") } }
+test "a client talks TDS 8.0" { provide { Machine } { assert converse(.Strict(identity()), .Strict)? == .Some("TLSv1.3") } }
+
+/// Runs `body` with a client of a plain mock.
+@inline priv fn with_client<E>(move script: mssql_mock.Script, body: |mut Client, std.sync.Mutex<mssql_mock.State>| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, mssql_mock.ServerError, E } {
+    let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
+    defer let_go(move state)
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+        defer mock.cancel()
+        let c = connect(settings(mssql_mock.port_of(state)?, .Never))?
+        defer c.close()
+        body(mut c, state)?
+    }
+}
+
+test "a client refuses servers it should not trust" {
+    provide { Machine } {
+        let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+        defer let_go(move state)
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Tls(identity()), state)? }
+            defer mock.cancel()
+            let port = mssql_mock.port_of(state)?
+            let unknown = settings(port, .On)
+            unknown.trust = .System
+            assert refusal(unknown) is .Some(.Tls(_))
+            let renamed = settings(port, .On)
+            renamed.certificate_host = .Some("db.example.com")
+            assert refusal(renamed) is .Some(.Tls(_))
+            assert refusal(settings(port, .Never)) is .Some(.Protocol(_))
+            // None of them got as far as sending a password.
+            assert state.with { mut s => s.connections.len() } == 0
+            renamed.trust = .Anyone
+            assert refusal(renamed) is .None
+        }
+    }
+}
+
+test "a client that needs TLS refuses a server without" {
+    provide { Machine } {
+        let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+        defer let_go(move state)
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let port = mssql_mock.port_of(state)?
+            assert refusal(settings(port, .On)) is .Some(.Protocol(_))
+            assert refusal(settings(port, .LoginOnly)) is .Some(.Protocol(_))
+            assert refusal(settings(port, .Strict)) is .Some(_)
+            assert state.with { mut s => s.connections.len() } == 0
+        }
+    }
+}
+
+/// Why this connection fails, if it does.
+priv fn refusal(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    match move (try connect(config)) { .Ok(c) => { c.close(); .None }, .Err(e) => .Some(move e) }
+}
+
+test "errors come after the results of the other statements" {
+    let script = mssql_mock.Script.new()?
+    let r = mssql_mock.Response.rows([int_column("n")], [[.Int(5)]])
+    r.leading_error = .Some(mssql_mock.error_message(208, 16, "no such table"))
+    r.trailing = [mssql_mock.error_message(0, 0, "printed")]
+    script.on("mixed", r)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, _s =>
+            c.start_batch("mixed")?
+            assert c.next()? == .Some(.Done { rows: .None, failed: true })
+            assert c.next()? is .Some(.Columns(_))
+            assert (try c.batch("SELECT 1")) is .Err(.Busy)
+            assert c.next()? == .Some(.Row([.Int(5)]))
+            while (try c.next()) is .Ok(.Some(_)) {}
+            // The error was the last thing the answer had to say.
+            assert c.next()? is .None
+            let e = try c.batch("mixed")
+            assert e is .Err(why) && why.number() == .Some(208)
+            assert c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}
+
+test "a request that takes too long is called back" {
+    let script = mssql_mock.Script.new()?
+    let slow = mssql_mock.Response.affected(1)
+    slow.delay = std.time.seconds(60)
+    script.on("slow", slow)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, _s =>
+            c.timeout = std.time.millis(100)
+            assert (try c.batch("slow")) is .Err(.Timeout)
+            assert c.is_open()
+            assert c.batch("SELECT 1")?.sets.len() == 1
+            c.timeout = std.time.nanos(0)
+            c.start_batch("slow")?
+            c.cancel()?
+            assert c.next()? is .None
+            // An answer that has already arrived in full is dropped without asking.
+            c.start_batch("SELECT 1")?
+            assert c.next()? is .Some(.Columns(_))
+            c.cancel()?
+            c.cancel()?
+            assert c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}
+
+test "a client gives up on a server that ignores it" {
+    let script = mssql_mock.Script.new()?
+    let slow = mssql_mock.Response.affected(1)
+    slow.delay = std.time.seconds(60)
+    script.on("slow", slow)?
+    script.settings.attention_delay = std.time.seconds(60)
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, _s =>
+            c.timeout = std.time.millis(50)
+            assert (try c.batch("slow")) is .Err(.Timeout)
+            assert !c.is_open()
+            assert (try c.batch("SELECT 1")) is .Err(.Closed)
+        }?
+    }
+}
+
+test "a client notices that the server hung up" {
+    let script = mssql_mock.Script.new()?
+    let fatal = mssql_mock.Response.error(596, 21, "killed")
+    fatal.close = true
+    script.on("die", fatal)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut c, _s =>
+            assert (try c.batch("die")) is .Err(.Server(_))
+            assert (try c.batch("SELECT 1")) is .Err(_)
+            assert !c.is_open()
+            assert (try c.batch("SELECT 1")) is .Err(.Closed)
+        }?
+    }
+}
+
+test "requests name their transaction" {
+    provide { Machine } {
+        with_client<Error>(mssql_mock.Script.new()?) { mut c, state =>
+            assert !c.in_transaction()
+            c.begin(.Serializable)?
+            assert c.in_transaction()
+            let _ = c.batch("SELECT 1")?
+            c.save("point")?
+            c.rollback_to("point")?
+            c.commit()?
+            assert !c.in_transaction()
+            let _ = c.batch("SELECT 1")?
+            assert (try c.rollback_to("")) is .Err(.Usage(_))
+            let seen = state.with { mut s => s.connections[0].requests.clone() }
+            assert seen.len() == 2 && seen[0].descriptor != 0 && seen[1].descriptor == 0
+        }?
+    }
+}
+
+/// Logs in through a redirect, and says which server name and database reached its end.
+priv fn follow(database: Option<str>) -> (str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
+    let last = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move last)
+    let first = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move first)
+    scope {
+        let a = fork { mssql_mock.serve(.localhost(0), .Plain, last)? }
+        defer a.cancel()
+        let b = fork { mssql_mock.serve(.localhost(0), .Plain, first)? }
+        defer b.cancel()
+        let end = mssql_mock.port_of(last)?
+        let route = match database {
+            .Some(d) => mssql_mock.Redirect.enhanced("127.0.0.1", end, d.clone()),
+            .None => mssql_mock.Redirect { host: "127.0.0.1", port: end },
+        }
+        first.with { mut s => s.script.settings.redirect = .Some(route.clone()) }
+        let config = settings(mssql_mock.port_of(first)?, .Never)
+        config.database = "home"
+        let c = connect(config)?
+        defer c.close()
+        assert c.batch("SELECT 1")?.sets.len() == 1
+        last.with { mut s => (s.connections[0].login.server_name.clone(), s.connections[0].login.database.clone()) }
+    }
+}
+
+test "a client follows redirects" {
+    provide { Machine } {
+        assert follow(.None)? == ("127.0.0.1", "home")
+        assert follow(.Some("elsewhere"))? == ("127.0.0.1", "elsewhere")
+    }
+}
+
+test "a client gives up on servers that send it in circles" {
+    let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move state)
+    provide { Machine } {
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let port = mssql_mock.port_of(state)?
+            state.with { mut s => s.script.settings.redirect = .Some(mssql_mock.Redirect { host: "localhost", port }) }
+            assert refusal(settings(port, .Never)) is .Some(.Protocol(_))
+            assert state.with { mut s => s.connections.len() } == 11
+        }
+    }
+}
+
+test "a login that takes too long fails" {
+    let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move state)
+    provide { Machine } {
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let config = settings(mssql_mock.port_of(state)?, .Never)
+            config.connect_timeout = std.time.millis(100)
+            state.with { mut s => s.script.settings.login_delay = std.time.seconds(60) }
+            assert refusal(config) is .Some(.Timeout)
+        }
+    }
+}
+
+test "a cancelled task stops waiting" {
+    let script = mssql_mock.Script.new()?
+    let slow = mssql_mock.Response.affected(1)
+    slow.delay = std.time.seconds(60)
+    script.on("slow", slow)?
+    let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
+    defer let_go(move state)
+    provide { Machine } {
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let port = mssql_mock.port_of(state)?
+            let began = std.sys.Clock.now()
+            let work = fork { ask_slowly(port) }
+            std.sys.Clock.sleep(std.time.millis(200))
+            work.cancel()
+            assert std.sys.Clock.now() - began < 5_000_000_000
+        }
+    }
+}
+
+priv fn ask_slowly(port: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    let config = settings(port, .Never)
+    config.timeout = std.time.nanos(0)
+    match move (try connect(config)) {
+        .Ok(c) => { let _: Result<Results, Error> = try c.batch("slow"); c.close() }
+        .Err(_) => {}
+    }
+}

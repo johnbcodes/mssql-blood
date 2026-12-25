@@ -1,0 +1,343 @@
+/// The client against a real SQL Server on Linux, 2022 or later. `dev/sql-server.sh` starts one and runs
+/// these tests on it. Without MSSQL_TEST_PORT they do nothing, and pass.
+///
+/// MSSQL_TEST_PORT is a port on this machine, MSSQL_TEST_PASSWORD the password of `sa` there and
+/// MSSQL_TEST_CERT the server's certificate as PEM text. Nothing is left behind on the server.
+namespace mssql
+
+bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, ossl.Native }
+
+/// Settings for the server, or `None` without one.
+priv fn real(encrypt: Encrypt) -> Option<Config> needs { std.sys.Env } {
+    let .Some(port) = std.sys.Env.var("MSSQL_TEST_PORT") else { return .None }
+    let password = std.sys.Env.var("MSSQL_TEST_PASSWORD") ?? ""
+    .Some(Config {
+        host: "localhost", port: (std.text.parse_u64(port) ?? 0).to_u16(), user: "sa", password: std.Redacted.new(move password),
+        encrypt, trust: .Pem(std.bytes.of_str(std.sys.Env.var("MSSQL_TEST_CERT") ?? "")), app_name: "live tests",
+    })
+}
+
+priv fn one(r: Results) -> tds.Value { r.sets[0].rows[0][0].clone() }
+
+priv fn text_of(v: tds.Value) -> str { if v is .Text(t) { t.text() ?? "?" } else { "?" } }
+
+@tag("live") test "live: every encryption setting" {
+    provide { Real } {
+        for encrypt in [Encrypt.On, Encrypt.LoginOnly, Encrypt.Never, Encrypt.Strict] {
+            let .Some(config) = real(encrypt) else { return }
+            if encrypt is .Strict && major()? < 17 { return }
+            let c = connect(config)?
+            defer c.close()
+            let r = c.batch("SELECT encrypt_option, protocol_type, protocol_version FROM sys.dm_exec_connections WHERE session_id = @@SPID")?
+            let whole = encrypt is .Strict | .On
+            assert text_of(r.sets[0].rows[0][0]) == (if whole { "TRUE" } else { "FALSE" })
+            assert c.encrypted == whole && c.tls_version() is .Some(_) == whole
+            assert r.sets[0].rows[0][2] == .Int((if encrypt is .Strict { tds.TDS_8_0 } else { tds.TDS_7_4 }).to_i32())
+        }
+    }
+}
+
+/// The server's version: 16 for SQL Server 2022, which knows TDS 8.0 only on Windows, 17 for 2025.
+priv fn major() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error } {
+    let .Some(config) = real(.On) else { return 0 }
+    let c = connect(config)?
+    defer c.close()
+    c.server_version.major
+}
+
+@tag("live") test "live: certificates are checked" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        config.certificate_host = .Some("elsewhere")
+        assert refusal(config) is .Some(.Tls(_))
+        config.certificate_host = .None
+        config.trust = .System
+        assert refusal(config) is .Some(.Tls(_))
+    }
+}
+
+@tag("live") test "live: failed logins say why" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        config.password = std.Redacted.new("wrong")
+        assert refusal(config) is .Some(e) && e.number() == .Some(18456)
+        let .Some(lost) = real(.On) else { return }
+        lost.database = "no such database"
+        assert refusal(lost) is .Some(e) && e.number() == .Some(4060)
+    }
+}
+
+/// Each value next to what the server itself calls it.
+priv fn spelled() -> Vec<(str, str)> { [
+    ("CAST(1 AS bit)", "1"), ("CAST(255 AS tinyint)", "255"), ("CAST(-32768 AS smallint)", "-32768"),
+    ("CAST(-2147483648 AS int)", "-2147483648"), ("CAST(-9223372036854775808 AS bigint)", "-9223372036854775808"),
+    ("CAST('-99999999999999999999999999999999999.999' AS decimal(38, 3))", "-99999999999999999999999999999999999.999"),
+    ("CAST(0.05 AS numeric(5, 2))", "0.05"), ("CAST(N'żółć 🦀' AS nvarchar(20))", "żółć 🦀"), ("CAST('plain' AS varchar(20))", "plain"),
+    ("CAST('pad' AS char(5))", "pad  "), ("CAST(N'' AS nvarchar(max))", ""), ("CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier)", "6f9619ff-8b86-d011-b42d-00c04fc964ff"),
+    ("N'ß' COLLATE Latin1_General_100_CI_AS_SC_UTF8", "ß"), ("CAST('ß' AS varchar(9)) COLLATE Latin1_General_100_CI_AS_SC_UTF8", "ß"),
+] }
+
+priv fn spell(v: tds.Value) -> str {
+    match v {
+        .Bit(b) => if b { "1" } else { "0" },
+        .TinyInt(n) => "$n", .SmallInt(n) => "$n", .Int(n) => "$n", .BigInt(n) => "$n",
+        .Decimal(d) => d.text(),
+        .Text(t) => t.text() ?? "?",
+        .Guid(g) => g.text(),
+        _ => "?",
+    }
+}
+
+@tag("live") test "live: values arrive as they are" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        for (sql, want) in spelled() {
+            assert spell(one(c.batch("SELECT $sql")?)) == want
+        }
+        let r = c.batch("SELECT CAST(1.5 AS real), CAST(-0.1 AS float), CAST('2024-02-29' AS date), CAST('23:59:59.1234567' AS time), CAST('1753-01-01 00:00:00.003' AS datetime), CAST(-12.3456 AS money), CAST(0x00FF AS varbinary(9)), CAST(NULL AS int), CAST('<a/>' AS xml), CAST(7 AS sql_variant)")?
+        let row = r.sets[0].rows[0].clone()
+        assert row[0] == .Real(1.5f32) && row[1] == .Float(-0.1)
+        assert row[2] == .Date(738944) && row[3] == .Time(863991234567)
+        assert row[4] == .DateTime { days: -53690, ticks: 1 }
+        assert row[5] == .Money(-123456) && row[6] == .Binary([0, 255]) && row[7] == .Null
+        assert row[8] is .Xml(_) && row[9] is .Variant(_)
+    }
+}
+
+@tag("live") test "live: parameters arrive as they are" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let long = ""
+        for i in 0..30000 { long.push("$i ") }
+        let bytes: Vec<u8> = []
+        for i in 0..100000 { bytes.push((i % 251).to_u8()) }
+        let id = std.Uuid.parse("6f9619ff-8b86-d011-b42d-00c04fc964ff")?
+        let d = tds.Decimal { negative: true, lo: 1250, precision: 9, scale: 2 }
+        let params = [
+            Param.int("a", -7), Param.bigint("b", std.i64.MIN), Param.text("c", "'; żółć 🦀"), Param.text("d", long), Param.bytes("e", bytes),
+            Param.bit("f", true), Param.float("g", 0.1), Param.guid("h", id), Param.decimal("i", d), Param.null("j", .int(4)),
+            Param { name: "k", info: .time(.DateTime2N, 7), value: .DateTime2 { days: 738944, ticks: 863991234567 } },
+        ]
+        let r = c.query("SELECT @a, @b, @c, @d, @e, @f, @g, @h, @i, @j, @k", params)?
+        for i in 0..params.len() { assert r.sets[0].rows[0][i] == params[i].value }
+        let seen = c.query("SELECT CONCAT(@a, '|', @c, '|', DATALENGTH(@d), '|', @i, '|', CONVERT(char(32), HASHBYTES('MD5', @e), 2), '|', CONVERT(varchar(30), @k, 126))", params)?
+        assert spell(one(seen)) == "-7|'; żółć 🦀|${long.len * 2}|-12.50|28CB595C158E9B74E34AE9E8DA710FFF|2024-02-29T23:59:59.1234567"
+    }
+}
+
+@tag("live") test "live: procedures, prepared statements and messages" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE PROCEDURE #double @in int, @out int OUTPUT, @note nvarchar(50) OUTPUT AS BEGIN SELECT @in AS n; SET @out = @in * 2; SET @note = @note + N'!'; PRINT N'done'; RETURN 42 END")?
+        let r = c.call("#double", [Param.int("in", 21), Param.null("out", .int(4)).out(), Param.text("note", "hé").out()])?
+        assert r.status == .Some(42) && r.output("OUT") == .Some(.Int(42)) && r.sets[0].rows == [[.Int(21)]]
+        assert spell(r.output("note") ?? .Null) == "hé!"
+        assert r.messages.len() == 1 && r.messages[0].message == "done"
+        let p = c.prepare("SELECT @n * 2", [Param.int("n", 0)])?
+        for n in 0i32..3 { assert one(c.run(p, [Param.int("n", n)])?) == .Int(n * 2) }
+        c.unprepare(p)?
+        assert (try c.run(p, [Param.int("n", 1)])) is .Err(.Server(_))
+        assert c.query("SELECT 1", [])?.sets.len() == 1
+    }
+}
+
+@tag("live") test "live: errors leave the connection usable" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE TABLE #t (id int PRIMARY KEY); INSERT #t VALUES (1), (2)")?
+        let e = try c.batch("INSERT #t VALUES (1); SELECT COUNT(*) FROM #t")
+        assert e is .Err(why) && why.number() == .Some(2627)
+        assert (try c.batch("SELECT 1 +")) is .Err(why) && why.number() == .Some(102)
+        assert c.query("UPDATE #t SET id = id + @by", [Param.int("by", 10)])?.affected == [2]
+        let two = c.batch("SELECT 1; SELECT 2, 3 WHERE 1 = 0; DELETE #t WHERE id = 11")?
+        assert two.sets.len() == 2 && two.sets[1].rows.is_empty() && two.affected == [1]
+        // This one ends the session, and says so first.
+        assert (try c.batch("RAISERROR('the end', 20, 1) WITH LOG")) is .Err(.Server(_))
+        assert (try c.batch("SELECT 1")) is .Err(_)
+        assert !c.is_open()
+    }
+}
+
+@tag("live") test "live: transactions" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE TABLE #t (id int)")?
+        c.begin(.Serializable)?
+        assert c.in_transaction()
+        assert one(c.batch("SELECT CAST(transaction_isolation_level AS int) FROM sys.dm_exec_sessions WHERE session_id = @@SPID")?) == .Int(4)
+        let _ = c.query("INSERT #t VALUES (@n)", [Param.int("n", 1)])?
+        c.save("here")?
+        let _ = c.batch("INSERT #t VALUES (2)")?
+        c.rollback_to("here")?
+        assert c.in_transaction()
+        c.commit()?
+        assert !c.in_transaction() && one(c.batch("SELECT COUNT(*) FROM #t")?) == .Int(1)
+        c.begin(.ReadCommitted)?
+        let _ = c.batch("DELETE #t")?
+        c.rollback()?
+        assert one(c.batch("SELECT COUNT(*) FROM #t")?) == .Int(1)
+        assert (try c.commit()) is .Err(why) && why.number() == .Some(3902)
+        // SQL text moves the client's idea of the transaction too, and an error can end one.
+        let _ = c.batch("BEGIN TRAN")?
+        assert c.in_transaction()
+        assert (try c.batch("SET XACT_ABORT ON; SELECT 1 / 0")) is .Err(_)
+        assert !c.in_transaction()
+    }
+}
+
+@tag("live") test "live: slow requests are called back" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        c.timeout = std.time.millis(300)
+        let began = std.sys.Clock.now()
+        assert (try c.batch("WAITFOR DELAY '00:00:20'")) is .Err(.Timeout)
+        assert std.sys.Clock.now() - began < 4_000_000_000
+        assert one(c.batch("SELECT 5")?) == .Int(5)
+        c.timeout = std.time.seconds(30)
+        // Far more rows than anyone will read.
+        c.start_batch("SELECT a.object_id, REPLICATE(N'x', 200) FROM sys.all_columns a CROSS JOIN sys.all_columns b")?
+        for _i in 0..1000 { let _ = c.next()? }
+        c.cancel()?
+        assert one(c.batch("SELECT 6")?) == .Int(6)
+    }
+}
+
+@tag("live") test "live: large requests and answers at any packet size" {
+    provide { Real } {
+        for size in [512u32, 4096, 32767] {
+            let .Some(config) = real(.On) else { return }
+            config.packet_size = size
+            let c = connect(config)?
+            defer c.close()
+            let r = c.batch("SELECT REPLICATE(CAST(N'ab' AS nvarchar(max)), 1000000); SELECT TOP 20000 CAST(ROW_NUMBER() OVER (ORDER BY a.object_id) AS int) FROM sys.all_columns a CROSS JOIN sys.all_columns b")?
+            assert spell(one(r)).len == 2000000
+            assert r.sets[1].rows.len() == 20000 && r.sets[1].rows[19999] == [.Int(20000)]
+            let long = ""
+            for _i in 0..200000 { long.push("abc") }
+            assert one(c.query("SELECT DATALENGTH(@s)", [Param.text("s", long)])?) == .BigInt(1200000)
+            assert one(c.batch("SELECT 7 --$long")?) == .Int(7)
+        }
+    }
+}
+
+@tag("live") test "live: json and vector columns" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        if major()? < 17 { return }
+        let c = connect(config)?
+        defer c.close()
+        let row = c.batch("SELECT CAST('{\"a\":[1,2]}' AS json), CAST('[1.5, -2, 0]' AS vector(3))")?.sets[0].rows[0].clone()
+        assert row[0] == .Json(std.bytes.of_str("{\"a\":[1,2]}"))
+        assert row[1] is .Vector(v) && v.to_f32s() == [1.5f32, -2.0f32, 0.0f32]
+        // And back.
+        let info = tds.TypeInfo { id: .Json, len: tds.MAX_LEN }
+        let r = c.query("SELECT JSON_VALUE(@j, '$.a[1]')", [Param { name: "j", info, value: row[0].clone() }])?
+        assert spell(one(r)) == "2"
+    }
+}
+
+@tag("live") test "live: the code page of every collation" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let all = c.batch("SELECT name, CAST(COLLATIONPROPERTY(name, 'CodePage') AS int) FROM fn_helpcollations()")?.sets[0].rows.clone()
+        assert all.len() > 5000
+        // A column in each collation shows how the server describes it.
+        for start in 0..(all.len() + 999) / 1000 {
+            let some = all[start * 1000..std.num.min(start * 1000 + 1000, all.len())]
+            let sql = "SELECT "
+            for i in 0..some.len() {
+                if i > 0 { sql.push(", ") }
+                // Those without a code page have no varchar.
+                sql.push("CAST('' AS ${if some[i][1] == .Int(0) { "n" } else { "" }}varchar(1)) COLLATE ${text_of(some[i][0])}")
+            }
+            let columns = c.batch(sql)?.sets[0].columns.clone()
+            for i in 0..some.len() {
+                assert tds.Value.Int((columns[i].info.collation.code_page() ?? 0).to_i32()) == some[i][1]
+            }
+        }
+    }
+}
+
+priv fn some_text(v: tds.Value) -> tds.Text fails { Error } { if v is .Text(t) { t.clone() } else { fail .Protocol("not text") } }
+
+priv const NUMBERS: str = "WITH d AS (SELECT TOP 65536 CAST(ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS int) - 1 n FROM sys.all_columns a CROSS JOIN sys.all_columns b) "
+
+@tag("live") test "live: every byte and character of every code page" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let pages = c.batch("SELECT MIN(name), CAST(COLLATIONPROPERTY(name, 'CodePage') AS int) FROM fn_helpcollations() WHERE COLLATIONPROPERTY(name, 'CodePage') NOT IN (0, 65001) GROUP BY COLLATIONPROPERTY(name, 'CodePage')")?
+        assert pages.sets[0].rows.len() == 16
+        for page in pages.sets[0].rows {
+            let name = text_of(page[0])
+            // One byte each, then every pair, and what the server reads in them.
+            let _ = c.batch("DROP TABLE IF EXISTS #t; CREATE TABLE #t (c varchar(4) COLLATE $name)")?
+            let _ = c.batch("${NUMBERS}INSERT #t SELECT CAST(n AS binary(1)) FROM d WHERE n < 256")?
+            let _ = c.batch("${NUMBERS}INSERT #t SELECT CAST(n AS binary(2)) FROM d WHERE n >= 0x8000")?
+            let read = c.batch("SELECT c, CAST(c AS nvarchar(4)) FROM #t")?
+            assert read.sets[0].rows.len() == 256 + 32768
+            let understood: u64 = 0
+            for row in read.sets[0].rows {
+                let wide = spell(row[1])
+                match try some_text(row[0])?.text() {
+                    .Ok(s) => { assert s == wide; understood += 1 }
+                    // The server has its own signs for bytes that mean nothing.
+                    .Err(_) => assert std.text.contains(wide, "?") || std.text.contains(wide, "・"),
+                }
+            }
+            assert understood > 12000
+            // Every character, and the bytes the server chooses for it.
+            let sql = "${NUMBERS}SELECT NCHAR(n), CAST(CAST(NCHAR(n) COLLATE $name AS varchar(4)) AS varbinary(4)), CAST(NCHAR(n) COLLATE $name AS varchar(4)) FROM d WHERE n NOT BETWEEN 0xD800 AND 0xDFFF"
+            let written = c.batch(sql)?
+            assert written.sets[0].rows.len() == 65536 - 2048
+            let collation = written.sets[0].columns[2].info.collation
+            let fitting: u64 = 0
+            for row in written.sets[0].rows {
+                let wide = spell(row[0])
+                match try tds.Text.encode(wide, collation) {
+                    .Ok(t) => { assert tds.Value.Binary(t.bytes().to_vec()) == row[1]; fitting += 1 }
+                    // It had to settle for something else.
+                    .Err(_) => assert spell(row[2]) != wide,
+                }
+            }
+            assert fitting >= 256
+        }
+    }
+}
+
+@tag("live") test "live: a database with a code page of its own" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("DROP DATABASE IF EXISTS mssql_blood_932")?
+        let _ = c.batch("CREATE DATABASE mssql_blood_932 COLLATE Japanese_90_CI_AS")?
+        let _ = c.batch("USE mssql_blood_932")?
+        assert c.database == "mssql_blood_932" && c.collation.code_page() == .Some(932)
+        let _ = c.batch("CREATE TABLE people (name varchar(50) PRIMARY KEY, note text)")?
+        let long = ""
+        for _i in 0..5000 { long.push("日本") }
+        let _ = c.query("INSERT people VALUES (@name, @note)", [Param.varchar("name", "山田ﾀﾛｳ", c.collation)?, Param.varchar("note", long, c.collation)?])?
+        let r = c.query("SELECT name, note, CAST(name AS nvarchar(50)) FROM people WHERE name = @name", [Param.varchar("name", "山田ﾀﾛｳ", c.collation)?])?
+        let row = r.sets[0].rows[0].clone()
+        assert text_of(row[0]) == "山田ﾀﾛｳ" && text_of(row[1]) == long && text_of(row[2]) == "山田ﾀﾛｳ"
+        assert (try Param.varchar("name", "🦀", c.collation)) is .Err(.Usage(_))
+        let _ = c.batch("USE master")?
+        let _ = c.batch("DROP DATABASE mssql_blood_932")?
+    }
+}

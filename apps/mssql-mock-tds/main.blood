@@ -1,0 +1,125 @@
+namespace mssql_mock_tds
+
+priv const USAGE: str = "A mock SQL Server for testing clients. It accepts any login and answers SELECT 1.
+
+Usage: mssql-mock-tds [OPTIONS]
+
+  -H, --host ADDRESS        Address to listen on [default: 127.0.0.1]
+  -p, --port PORT           Port to listen on, 0 for any free one [default: 1433]
+  -m, --tls-mode MODE       none, optional (TDS 7.4) or strict (TDS 8.0) [default: none]
+  -c, --cert FILE           PEM certificate, with --key
+  -k, --key FILE            PEM private key, with --cert
+      --pfx FILE            PKCS#12 file, instead of --cert and --key
+      --pfx-password TEXT   Its password [default: empty]
+      --redirect-host HOST  Send every login on to this server
+      --redirect-port PORT  Its port [default: 1433]
+  -h, --help                Show this help
+"
+
+@derive(Show)
+struct Misuse { why: str }
+
+struct Options {
+    host: str = "127.0.0.1",
+    port: u16 = 1433,
+    tls_mode: str = "none",
+    cert: str = "",
+    key: str = "",
+    pfx: str = "",
+    pfx_password: str = "",
+    redirect_host: str = "",
+    redirect_port: u16 = 1433,
+    help: bool = false,
+}
+
+priv fn port_in(s: str, flag: str) -> u16 fails { Misuse } {
+    let n = try { std.text.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 65536 }
+    if n > 65535 { fail Misuse { why: "$flag needs a port number, not '$s'" } }
+    n.to_u16()
+}
+
+priv fn parse(args: [str]) -> Options fails { Misuse } {
+    let o = Options {}
+    loop (i: u64 = 0) {
+        if i >= args.len() { break o }
+        // Both `--port 1` and `--port=1` work.
+        let flag = args[i].clone()
+        let inline: Option<str> = .None
+        if std.text.starts_with(flag, "--") && std.text.contains(flag, "=") {
+            let at = std.text.find(flag, "=") ?? 0
+            inline = .Some(flag[at + 1..].clone())
+            flag = flag[..at].clone()
+        }
+        if flag == "-h" || flag == "--help" { o.help = true; break o }
+        let used: u64 = if inline is .Some(_) { 1 } else { 2 }
+        let value = match inline {
+            .Some(v) => v.clone(),
+            .None => if i + 1 < args.len() { args[i + 1].clone() } else { fail Misuse { why: "$flag needs a value" } },
+        }
+        match flag {
+            "-H" | "--host" => o.host = value,
+            "-p" | "--port" => o.port = port_in(value, flag)?,
+            "-m" | "--tls-mode" => o.tls_mode = value,
+            "-c" | "--cert" => o.cert = value,
+            "-k" | "--key" => o.key = value,
+            "--pfx" => o.pfx = value,
+            "--pfx-password" => o.pfx_password = value,
+            "--redirect-host" => o.redirect_host = value,
+            "--redirect-port" => o.redirect_port = port_in(value, flag)?,
+            _ => fail Misuse { why: "unknown option $flag" },
+        }
+        continue(i + used)
+    }
+}
+
+priv fn identity(o: Options) -> ossl.Identity needs { std.sys.Fs } fails { Misuse, std.sys.IoError } {
+    if o.pfx.len > 0 { return .Pfx { data: std.sys.Fs.read(o.pfx)?, password: std.Redacted.new(o.pfx_password.clone()) } }
+    if o.cert.len == 0 || o.key.len == 0 { fail Misuse { why: "--tls-mode ${o.tls_mode} needs --cert and --key, or --pfx" } }
+    .Pem { cert: std.sys.Fs.read(o.cert)?, key: std.sys.Fs.read(o.key)? }
+}
+
+priv fn security(o: Options) -> mssql_mock.Security needs { std.sys.Fs } fails { Misuse, std.sys.IoError } {
+    match o.tls_mode {
+        "none" => .Plain,
+        "optional" => .Tls(identity(o)?),
+        "strict" => .Strict(identity(o)?),
+        other => fail Misuse { why: "unknown TLS mode '$other'" },
+    }
+}
+
+priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, ossl.Native }
+    fails { Misuse, std.sys.IoError, tds.Error, mssql_mock.ServerError } {
+    let host: str = if o.host == "localhost" { "127.0.0.1" } else { o.host.clone() }
+    let addr = try { std.sys.SocketAddr.parse_ip(host, o.port)? } catch { _ => fail Misuse { why: "--host needs an IP address, not '${o.host}'" } }
+    let state = mssql_mock.State.new()?
+    if o.redirect_host.len > 0 {
+        state.script.settings.redirect = .Some(mssql_mock.Redirect { host: o.redirect_host.clone(), port: o.redirect_port })
+    }
+    let shared = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move shared) }
+    let server = mssql_mock.Server.open(addr, security(o)?)?
+    defer server.close()
+    std.sys.Stdio.write_out("Mock TDS Server listening on ${addr.with_port(server.port).text()}\n")?
+    if o.redirect_host.len > 0 { std.sys.Stdio.write_out("Sending logins on to ${o.redirect_host}:${o.redirect_port}\n")? }
+    std.sys.Stdio.write_out("Press Ctrl+C to stop the server.\n")?
+    server.run(shared)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { ossl.Native } {
+        let why: str = try {
+            let o = parse(std.os.args())?
+            if o.help { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            serve(o)?
+            return 0
+        } catch {
+            Misuse { why } => { std.sys.Stdio.eprintln("error: $why\nTry --help."); return 2 }
+            std.sys.IoError { kind, path } => "${std.sys.IoError { kind, path: path.clone() }}",
+            mssql_mock.ServerError.Io(e) => "could not listen: $e",
+            mssql_mock.ServerError.Tls(e) => "TLS: ${e.message}",
+            tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) | tds.Error.Incomplete { .. } => "the built-in answers are broken",
+        }
+        std.sys.Stdio.eprintln("error: $why")
+        1
+    }
+}

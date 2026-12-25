@@ -1,0 +1,327 @@
+/// The mock on a socket. One loop owns every connection, so a delay is a timer and not a thread.
+namespace mssql_mock
+
+/// Which encryption the mock offers.
+pub enum Security {
+    /// None. Clients that insist on it give up.
+    Plain,
+    /// TDS 7.4: TLS 1.2 negotiated inside PRELOGIN, always used.
+    Tls(ossl.Identity),
+    /// TDS 8.0: TLS before anything else.
+    Strict(ossl.Identity),
+}
+
+/// What the running mock shares with the test that drives it.
+pub struct State {
+    pub script: Script,
+    /// Clients that have logged in, oldest first.
+    pub connections: Vec<Connection> = [],
+    priv port: Option<u16> = .None,
+    priv failure: Option<ServerError> = .None,
+}
+
+pub fn State.connection(s: State, id: u64) -> Option<Connection> {
+    for c in s.connections { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn State.new() -> State fails { tds.Error } { State { script: Script.new()? } }
+
+/// Starts with this script instead of a fresh one.
+pub fn State.from_script(move script: Script) -> State { State { script: move script } }
+
+/// A listening mock, for a program that is one. Tests want `serve`.
+pub linear struct Server {
+    pub port: u16,
+    priv listener: std.os.Fd,
+    priv tls: Option<ossl.Config>,
+    priv strict: bool,
+}
+
+@derive(Show)
+pub enum ServerError { Io(std.sys.IoError), Tls(ossl.Error) }
+
+priv fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close_quiet(move fd) }
+
+priv fn tls_config(security: Security) -> Option<ossl.Config> needs { ossl.Native } fails { ossl.Error } {
+    match security {
+        .Plain => .None,
+        // SQL Server speaks TLS 1.3 only with TDS 8.0.
+        .Tls(id) => .Some(ossl.Config.server(id, ossl.Limits { tls12_only: true })?),
+        .Strict(id) => .Some(ossl.Config.server(id, ossl.Limits { alpn: [tds.TDS_8_ALPN] })?),
+    }
+}
+
+priv fn drop_config(move tls: Option<ossl.Config>) needs { ossl.Native } {
+    if move tls is .Some(c) { c.close() }
+}
+
+/// Starts listening. Port 0 picks a free one, found in `port`. Clients can connect at once but
+/// are answered only while `run` is going.
+pub fn Server.open(addr: std.sys.SocketAddr, security: Security) -> Server needs { std.sys.Net, ossl.Native } fails { ServerError } {
+    let tls = try { tls_config(security)? } catch { e => fail .Tls(e) }
+    errdefer drop_config(move tls)
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => fail .Io(e) }
+    errdefer hang_up(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => fail .Io(e) }
+    Server { port, listener: move listener, tls: move tls, strict: security is .Strict(_) }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, ossl.Native } {
+    let Server { listener, tls, .. } = move s
+    hang_up(move listener)
+    drop_config(move tls)
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// PRELOGIN in the clear, with TLS to follow.
+    Greeting,
+    /// The TLS handshake, inside PRELOGIN packets.
+    WrappedHandshake,
+    Handshake,
+    Open,
+}
+
+priv linear struct Client {
+    fd: std.os.Fd,
+    tls: Option<ossl.Tls>,
+    phase: Phase,
+    /// Unwraps the handshake.
+    wrapped: tds.MessageReader,
+    session: Session,
+    tx: std.bytes.Bytes,
+    /// What the poller watches for: `READS`, `WRITES` or both.
+    watched: u8,
+    /// The client will send no more, but what it sent still counts.
+    half_closed: bool = false,
+    /// Hang up once `tx` is sent.
+    finished: bool = false,
+    /// Nothing can be sent any more.
+    gone: bool = false,
+}
+
+priv const READS: u8 = 1
+priv const WRITES: u8 = 2
+
+priv fn drop_client(move c: Client) needs { std.sys.Net, ossl.Native } {
+    let Client { fd, tls, .. } = move c
+    if move tls is .Some(t) { t.close() }
+    hang_up(move fd)
+}
+
+/// Passes on what arrived, through TLS where it is on.
+priv fn take_bytes(mut c: Client, bytes: [u8]) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+    if c.phase == .Greeting || c.tls is .None { c.session.push(bytes); return }
+    if c.phase != .WrappedHandshake { feed(mut c, bytes)?; return }
+    c.wrapped.push(bytes)
+    while c.wrapped.next()? is .Some(m) {
+        if m.kind is .Prelogin { feed(mut c, m.body)? }
+        else { fail tds.Error.Protocol("a ${m.kind} message interrupts the TLS handshake") }
+    }
+}
+
+priv fn feed(mut c: Client, records: [u8]) needs { ossl.Native } fails { ossl.Error } {
+    let wrap = c.phase == .WrappedHandshake
+    if c.tls is .Some(t) {
+        t.feed(records)?
+        if c.phase != .Open {
+            let out = std.bytes.Bytes.new()
+            let shaken: Result<bool, ossl.Error> = try t.handshake()
+            // A failed handshake leaves an alert that tells the client why.
+            t.drain(mut out)
+            if out.len() > 0 && wrap { tds.write_message(mut c.tx, .Prelogin, out.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }
+            else { c.tx.push_bytes(out.view_of()) }
+            if !shaken? { return }
+            c.phase = .Open
+        }
+        let data = std.bytes.Bytes.new()
+        if !t.read(mut data)? { c.half_closed = true }
+        c.session.push(data.view_of())
+    }
+}
+
+/// Queues the answers that are due, and records what the client sent before it can see them.
+priv fn advance(mut c: Client, mut state: State, now: u64) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+    let out = std.bytes.Bytes.new()
+    let stepped: Result<(), tds.Error> = try c.session.step(state.script, now, mut out)
+    if c.session.changed {
+        c.session.changed = false
+        remember(mut state, c.session.record)
+    }
+    if c.phase == .Open && c.tls is .Some(t) {
+        t.write(out.view_of())?
+        if c.session.ended { t.shutdown() }
+        t.drain(mut c.tx)
+    } else {
+        c.tx.push_bytes(out.view_of())
+        if c.phase == .Greeting && c.session.greeted { c.phase = .WrappedHandshake }
+    }
+    if c.session.ended || c.half_closed { c.finished = true }
+    stepped?
+}
+
+priv fn remember(mut state: State, record: Connection) {
+    for i in 0..state.connections.len() {
+        if state.connections[i].id == record.id { state.connections[i] = record.clone(); return }
+    }
+    state.connections.push(record.clone())
+}
+
+/// Sends what the socket takes for now.
+priv fn flush(mut c: Client) needs { std.sys.Net } {
+    while c.tx.len() > 0 && !c.gone {
+        let n = try { std.sys.Net.send_from(c.fd, c.tx, 0)? } catch {
+            std.sys.IoError { kind, .. } => { if kind is .WouldBlock { return }; c.gone = true; 0 }
+        }
+        c.tx.consume(n)
+    }
+}
+
+/// Reads what has arrived.
+priv fn receive(mut c: Client, mut buf: std.bytes.Bytes) needs { std.sys.Net, ossl.Native } {
+    buf.clear()
+    let n = try { std.sys.Net.recv_upto(c.fd, mut buf, 65536)? } catch {
+        std.sys.IoError { kind, .. } => { if kind is .WouldBlock { return }; 0 }
+    }
+    if n == 0 { c.gone = true; return }
+    let fed = try { take_bytes(mut c, buf.view_of())?; true } catch {
+        ossl.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
+    }
+    if !fed { c.finished = true }
+}
+
+priv const LISTENER: u64 = 0xFFFF_FFFF
+
+priv fn interest_in(watched: u8) -> std.sys.Interest {
+    match watched {
+        READS => .of(.Readable),
+        WRITES => .of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+}
+
+priv fn open_tls(s: Server) -> Option<ossl.Tls> needs { ossl.Native } fails { std.sys.IoError } {
+    let .Some(config) = s.tls else { return .None }
+    try { .Some(config.open("")?) } catch { ossl.Error { message } => fail std.sys.IoError { kind: .Invalid, path: message.clone() } }
+}
+
+priv fn accept_client(s: Server, mut poll: std.sys.Poller, id: u64) -> Option<Client>
+    needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { std.sys.IoError } {
+    let fd = try { std.sys.Net.accept_nonblocking(s.listener)? } catch {
+        std.sys.IoError { kind, path } => {
+            // The client left again before it was accepted.
+            if kind is .WouldBlock || kind == (std.sys.IoKind.Other { code: std.os.ECONNABORTED }) { return .None }
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    errdefer hang_up(move fd)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: id }, interest_in(READS))?
+    let tls = open_tls(s)?
+    let phase: Phase = if s.tls is .None { .Open } else if s.strict { .Handshake } else { .Greeting }
+    .Some(Client {
+        fd: move fd, tls: move tls, phase, wrapped: .new(1024 * 1024), session: .new(id, s.tls is .Some(_)),
+        tx: std.bytes.Bytes.new(), watched: READS,
+    })
+}
+
+/// How long the poller may sleep before an answer is due.
+priv fn time_to_next(clients: Vec<Client>, now: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..clients.len_linear() {
+        if clients[i].session.due() is .Some(due) {
+            let wait = due.saturating_sub(now)
+            if next is .None || (next is .Some(n) && wait < n) { next = .Some(wait) }
+        }
+    }
+    next
+}
+
+/// Runs a mock until its task is cancelled, so a test can use it from another task. Port 0 picks
+/// a free one:
+///
+///     let state = std.sync.Mutex.new(State.new()?)
+///     state.with { mut s => s.script.on("SELECT 2", Response.affected(2))? }
+///     scope {
+///         let mock = fork { serve(.localhost(0), .Plain, state)? }
+///         defer mock.cancel()
+///         let port = port_of(state)?
+///         // Connect to `port`, then see what the client sent:
+///         state.with { mut s => s.connections.len() }
+///     }
+///     let _ = std.sync.Mutex.into_inner(move state)
+pub fn serve(addr: std.sys.SocketAddr, security: Security, state: std.sync.Mutex<State>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { ServerError } {
+    let server = try { Server.open(addr, security)? } catch {
+        e => { state.with { mut s => s.failure = .Some(e.clone()) }; fail e }
+    }
+    defer server.close()
+    state.with { mut s => s.port = .Some(server.port) }
+    try { server.run(state)? } catch { e => fail .Io(e) }
+}
+
+/// Waits for `serve` to listen, and says where. Fails if it could not.
+pub fn port_of(state: std.sync.Mutex<State>) -> u16 needs { std.sys.Clock } fails { ServerError } {
+    loop () {
+        let (port, failure) = state.with { mut s => (s.port, s.failure.clone()) }
+        if failure is .Some(e) { fail e.clone() }
+        if port is .Some(p) { break p }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue()
+    }
+}
+
+/// Serves clients until its task is cancelled or the listener breaks. Clients still connected
+/// are then cut off.
+pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, s.listener.borrow(), .{ raw: LISTENER }, interest_in(READS))?
+    let clients = Vec.new_linear<Client>()
+    defer Vec.drain_with(move clients) { move c => drop_client(move c) }
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    let next_id: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll, mut events, time_to_next(clients, std.sys.Clock.now()))?
+        for e in events {
+            if e.token.raw == LISTENER {
+                if accept_client(s, mut poll, next_id)? is .Some(c) { clients.push_linear(move c) }
+                next_id += 1
+                continue
+            }
+            for i in 0..clients.len_linear() {
+                if clients[i].session.record.id != e.token.raw { continue }
+                if !clients[i].finished { receive(mut clients[i], mut buf) }
+                else if e.hangup || e.error { clients[i].gone = true }
+                break
+            }
+        }
+        let now = std.sys.Clock.now()
+        // Backwards, since dropping a client moves the last one, already seen to, into its place.
+        // The list shrinks on the way, so the count is taken once.
+        let count = clients.len_linear()
+        for back in 0..count {
+            let i = count - 1 - back
+            if !clients[i].finished && !clients[i].gone {
+                let ok = try { state.with { mut state => advance(mut clients[i], mut state, now)? }; true } catch {
+                    ossl.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
+                }
+                if !ok { clients[i].finished = true }
+            }
+            flush(mut clients[i])
+            if clients[i].gone || (clients[i].finished && clients[i].tx.len() == 0) {
+                let id = clients[i].session.record.id
+                std.sys.Poll.deregister_fd(mut poll, clients[i].fd.borrow())?
+                match move (try clients.swap_remove(i)) { .Ok(c) => drop_client(move c), .Err(_) => {} }
+                state.with { mut state => { for k in 0..state.connections.len() { if state.connections[k].id == id { state.connections[k].closed = true } } } }
+                continue
+            }
+            let wanted = if clients[i].finished { WRITES } else if clients[i].tx.len() > 0 { READS | WRITES } else { READS }
+            if wanted != clients[i].watched {
+                std.sys.Poll.modify_fd(mut poll, clients[i].fd.borrow(), .{ raw: clients[i].session.record.id }, interest_in(wanted))?
+                clients[i].watched = wanted
+            }
+        }
+    }
+}

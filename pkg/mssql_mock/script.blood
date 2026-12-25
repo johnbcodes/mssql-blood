@@ -1,0 +1,196 @@
+/// What the mock answers.
+namespace mssql_mock
+
+/// The command numbers DONE carries for a SELECT, an UPDATE and a bulk load.
+priv const COMMAND_SELECT: u16 = 0x00C1
+priv const COMMAND_UPDATE: u16 = 0x00C5
+priv const COMMAND_BULK: u16 = 0x00F0
+
+/// One statement's outcome.
+pub struct ResultSet {
+    pub columns: Vec<tds.Column> = [],
+    pub rows: Vec<Vec<tds.Value>> = [],
+    /// Sent before the rows, as PRINT and low-severity RAISERROR do.
+    pub messages: Vec<tds.ServerMessage> = [],
+    /// Raw token bytes sent right after the columns, such as a data classification. They need
+    /// not be valid, so a test can see how a client takes damage.
+    pub after_columns: Vec<u8> = [],
+    /// Fails the statement: sent in place of the columns and rows, and ends the response.
+    pub error: Option<tds.ServerMessage> = .None,
+}
+
+/// The answer to one query. The default is a bare DONE, as for a statement with no result.
+pub struct Response {
+    pub sets: Vec<ResultSet> = [],
+    /// A statement that fails first, while the batch carries on to `sets`.
+    pub leading_error: Option<tds.ServerMessage> = .None,
+    /// Sent after the last row.
+    pub trailing: Vec<tds.ServerMessage> = [],
+    /// The count reported by a response without sets.
+    pub rows_affected: Option<u64> = .None,
+    /// Reports a move to this database, as USE does.
+    pub database: Option<str> = .None,
+    /// Reports a change to this language, as SET LANGUAGE does.
+    pub language: Option<str> = .None,
+    /// How long the query runs. An Attention cuts it short.
+    pub delay: std.time.Duration = std.time.nanos(0),
+    /// Hang up once the answer is sent.
+    pub close: bool = false,
+}
+
+pub fn Response.rows(move columns: Vec<tds.Column>, move rows: Vec<Vec<tds.Value>>) -> Response {
+    Response { sets: [ResultSet { columns: move columns, rows: move rows }] }
+}
+
+pub fn Response.affected(rows: u64) -> Response { Response { rows_affected: .Some(rows) } }
+
+pub fn Response.error(number: u32, severity: u8, move message: str) -> Response {
+    Response { sets: [ResultSet { error: .Some(error_message(number, severity, move message)) }] }
+}
+
+/// An error on line 1 with state 1.
+pub fn error_message(number: u32, severity: u8, move message: str) -> tds.ServerMessage {
+    tds.ServerMessage { number, severity, message: move message, line: 1 }
+}
+
+/// How the login acknowledges data classification to a client that asks for it.
+@derive(Copy, Eq, Show)
+pub enum ClassificationAck { AsRequested, Version(u8), Omitted }
+
+/// Sends every login on to another server.
+pub struct Redirect {
+    pub host: str,
+    pub port: u16,
+    /// Routes to this database, if the client says it supports enhanced routing.
+    pub database: Option<str> = .None,
+    /// The enabled byte answering that support. `None` leaves the answer out.
+    pub enhanced_ack: Option<u8> = .None,
+    /// Puts that answer before the route instead of after it.
+    pub ack_first: bool = false,
+    pub login_ack: bool = true,
+    /// Further routes, which a real server never sends: enhanced ones for `Some`.
+    pub extra: Vec<Option<str>> = [],
+}
+
+/// Enhanced routing the way a real server does it.
+pub fn Redirect.enhanced(move host: str, port: u16, move database: str) -> Redirect {
+    Redirect { host: move host, port, database: .Some(move database), enhanced_ack: .Some(1) }
+}
+
+/// How the mock behaves apart from queries.
+pub struct Settings {
+    pub login_delay: std.time.Duration = std.time.nanos(0),
+    /// Applies to every Attention, also one that cuts a delay short.
+    pub attention_delay: std.time.Duration = std.time.nanos(0),
+    /// Applies to procedure calls that match no query.
+    pub rpc_delay: std.time.Duration = std.time.nanos(0),
+    pub begin_delay: std.time.Duration = std.time.nanos(0),
+    /// Holds back the DONE of a begin after its transaction has been announced.
+    pub begin_done_delay: std.time.Duration = std.time.nanos(0),
+    pub commit_delay: std.time.Duration = std.time.nanos(0),
+    pub rollback_delay: std.time.Duration = std.time.nanos(0),
+    /// Fails commits with error 3902, as if no transaction were open.
+    pub fail_commit: bool = false,
+    /// Sent before the answer to any transaction request.
+    pub transaction_messages: Vec<tds.ServerMessage> = [],
+    pub session_recovery: bool = false,
+    /// Confirm a connection reset that a request asks for.
+    pub reset_ack: bool = true,
+    pub classification: ClassificationAck = .AsRequested,
+    /// The answer to a client that offers the JSON type.
+    pub json: Option<Vec<u8>> = .None,
+    pub collation: tds.Collation = tds.Collation.latin1(),
+    pub redirect: Option<Redirect> = .None,
+}
+
+/// A response in wire form.
+priv struct Answer { tokens: Vec<u8>, delay: u64, close: bool }
+
+/// The queries the mock knows, and its settings. Queries match without regard to case or
+/// surrounding space. Any other query gets a bare DONE.
+pub struct Script { pub settings: Settings, priv answers: Map<str, Answer> }
+
+/// Knows `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3`, which clients use as probes.
+pub fn Script.new() -> Script fails { tds.Error } {
+    let s = Script { settings: Settings {}, answers: Map.new<str, Answer>() }
+    let int = tds.Column { info: .int(4) }
+    s.on("SELECT 1", Response.rows([int.clone()], [[.Int(1)]]))?
+    s.on("SELECT CAST(1 AS BIGINT), 2, 3",
+        Response.rows([tds.Column { info: .int(8) }, int.clone(), int], [[.BigInt(1), .Int(2), .Int(3)]]))?
+    s
+}
+
+priv fn key_of(sql: str) -> str { std.text.upper(std.text.trim(sql)) }
+
+/// Sets the answer to a query, replacing any before it. Fails if a value does not fit its column.
+pub fn Script.on(mut s: Script, sql: str, response: Response) fails { tds.Error } {
+    let answer = Answer { tokens: response_tokens(response)?, delay: nanos_of(response.delay), close: response.close }
+    s.answers.insert(key_of(sql), move answer)
+}
+
+/// Forgets a query, which then gets a bare DONE.
+pub fn Script.forget(mut s: Script, sql: str) { let _ = s.answers.remove(key_of(sql)) }
+
+/// The answer to the longest known query that appears in the text, as in a statement that a
+/// procedure call carries.
+priv fn answer_within(s: Script, text: str) -> Option<Answer> {
+    let best = ""
+    for key in s.answers.keys_view() {
+        let longer = key.len > best.len || (key.len == best.len && key > best)
+        if key.len > 0 && longer && std.text.contains(text, key) { best = key.clone() }
+    }
+    s.answers.get_cloned(best)
+}
+
+priv fn nanos_of(d: std.time.Duration) -> u64 {
+    if d.ns > 0 { d.ns.to_u64() } else { 0 }
+}
+
+priv fn done(status: u16, rows: u64) -> tds.Token {
+    .Done(tds.Done { status, command: COMMAND_SELECT, rows })
+}
+
+/// The tokens alone, for answers made of tokens that always fit.
+priv fn tokens_of(tokens: [tds.Token]) -> Vec<u8> fails { tds.Error } {
+    let w = tds.TokenWriter.new()
+    for t in tokens { w.push(t)? }
+    w.into_vec()
+}
+
+priv fn error_tokens(number: u32, message: str) -> Vec<u8> fails { tds.Error } {
+    tokens_of([.Error(error_message(number, 16, message.clone())), done(tds.DONE_ERROR, 0)])?
+}
+
+priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
+    let w = tds.TokenWriter.new()
+    if r.database is .Some(d) { w.push(.EnvChange(.Database { new: d.clone(), old: "" }))? }
+    if r.language is .Some(l) { w.push(.EnvChange(.Language { new: l.clone(), old: "" }))? }
+    if r.sets.is_empty() {
+        for m in r.trailing { w.push(.Info(m.clone()))? }
+        w.push(match r.rows_affected {
+            .Some(rows) => .Done(tds.Done { status: tds.DONE_COUNT, command: COMMAND_UPDATE, rows }),
+            .None => done(0, 0),
+        })?
+        return w.into_vec()
+    }
+    if r.leading_error is .Some(e) {
+        w.push(.Error(e.clone()))?
+        w.push(done(tds.DONE_MORE | tds.DONE_ERROR, 0))?
+    }
+    for i in 0..r.sets.len() {
+        let set = r.sets[i]
+        let last = i + 1 == r.sets.len() || set.error is .Some(_)
+        let more: u16 = if last { 0 } else { tds.DONE_MORE }
+        if set.error is .None {
+            w.push(.Columns(set.columns.clone()))?
+            w.push_raw(set.after_columns)
+        }
+        for m in set.messages { w.push(.Info(m.clone()))? }
+        if set.error is .Some(e) { w.push(.Error(e.clone()))? }
+        else { for row in set.rows { w.push(.Row(row.clone()))? } }
+        if last { for m in r.trailing { w.push(.Info(m.clone()))? } }
+        w.push(if set.error is .Some(_) { done(tds.DONE_ERROR, 0) } else { done(more, set.rows.len()) })?
+        if last { break }
+    }
+    w.into_vec()
+}

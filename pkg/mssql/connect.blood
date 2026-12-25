@@ -1,0 +1,154 @@
+/// Opening a connection: TCP, PRELOGIN, TLS, login and redirects.
+namespace mssql
+
+/// More hops than this and the servers are sending us in circles.
+priv const MAX_REDIRECTS: u64 = 10
+
+/// Where a login goes.
+priv struct Target { host: str, port: u16, database: str }
+
+/// Connects and logs in, following the server's redirects.
+pub fn connect(config: Config) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    check_config(config)?
+    let deadline = deadline_in(config.connect_timeout)
+    let to = Target { host: config.host.clone(), port: config.port, database: config.database.clone() }
+    for _hop in 0..MAX_REDIRECTS + 1 {
+        let c = greet(config, to, deadline)?
+        match move (try log_in(mut c, config, to, deadline)) {
+            .Ok(.None) => return move c,
+            .Ok(.Some(next)) => { c.close(); to = move next }
+            .Err(e) => { c.close(); fail move e }
+        }
+    }
+    fail .Protocol("the server redirected the login more than $MAX_REDIRECTS times")
+}
+
+/// Tries the host's addresses in turn, sharing the time left between them.
+priv fn dial(host: str, port: u16, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let found = try { std.sys.Dns.resolve(host)? } catch { e => fail .Dns(e) }
+    let last = Error.Protocol("the server's name has no usable address")
+    for i in 0..found.len() {
+        let Ok(addr) = (try std.sys.SocketAddr.parse_ip(found[i], port)) else { continue }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let limit = left_until(deadline)?.map() { move ns =>
+            let share = ns / (found.len() - i) + 1
+            std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
+        }
+        match move (try std.sys.Net.connect(addr, limit)) {
+            .Ok(fd) => return move fd,
+            .Err(e) => last = if e.kind is .TimedOut { .Timeout } else { .Io(move e) },
+        }
+    }
+    fail move last
+}
+
+priv fn prepare_tls(config: Config, host: str) -> Option<ossl.Tls> needs { ossl.Native } fails { Error } {
+    if config.encrypt is .Never { return .None }
+    let limits = if config.encrypt is .Strict { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits { tls12_only: true } }
+    let setup = tls(try ossl.Config.client(config.trust, limits))?
+    defer setup.close()
+    .Some(tls(try setup.open(config.certificate_host ?? host))?)
+}
+
+/// A connected socket with what it needs for TLS.
+priv fn open_wire(config: Config, to: Target, deadline: Option<u64>) -> Wire
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let session = prepare_tls(config, to.host)?
+    errdefer { if move session is .Some(t) { t.close() } }
+    let fd = dial(to.host, to.port, deadline)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    sys(try std.sys.Net.set_nonblocking(fd, true))?
+    let poller = sys(try std.sys.Poll.open())?
+    errdefer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller) }
+    sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?
+    Wire { fd: move fd, poller: move poller, tls: move session, raw: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), packets: tds.PacketReader.new() }
+}
+
+/// Connects and agrees on encryption. The login comes next.
+priv fn greet(config: Config, to: Target, deadline: Option<u64>) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let w = open_wire(config, to, deadline)?
+    errdefer wire_close(move w)
+    if config.encrypt is .Strict { wire_shake(mut w, false, deadline)? }
+    let hello = std.bytes.Bytes.new()
+    asked(try tds.Prelogin {
+        encryption: .Some(match config.encrypt { .Strict | .On => .On, .LoginOnly => .Off, .Never => .NotSupported }),
+        mars: .Some(false),
+    }.write(mut hello))?
+    wire_send(mut w, .Prelogin, hello.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
+    let answer = wire(try tds.Prelogin.read(wire_message(mut w, deadline)?))?
+    let whole = agree(config.encrypt, answer.encryption ?? .NotSupported)?
+    if config.encrypt is .On | .LoginOnly { wire_shake(mut w, true, deadline)? }
+    Client {
+        wire: move w, tokens: .new(), timeout: config.timeout, encrypted: whole,
+        server_version: answer.version, packet_size: tds.DEFAULT_PACKET_SIZE,
+    }
+}
+
+/// Whether TLS stays on after the login. Fails if the server does not go along with the setting.
+priv fn agree(wanted: Encrypt, answer: tds.Encryption) -> bool fails { Error } {
+    match (wanted, answer) {
+        (.Strict, _) | (.On, .On) | (.On, .Required) | (.LoginOnly, .On) | (.LoginOnly, .Required) => true,
+        (.LoginOnly, .Off) | (.Never, .NotSupported) | (.Never, .Off) => false,
+        (.Never, _) => fail .Protocol("the server insists on encryption"),
+        _ => fail .Protocol("the server does not offer the encryption asked for"),
+    }
+}
+
+/// Logs in, or says where to go instead.
+priv fn log_in(mut c: Client, config: Config, to: Target, deadline: Option<u64>) -> Option<Target>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    asked(try tds.Login {
+        tds_version: if config.encrypt is .Strict { tds.TDS_8_0 } else { tds.TDS_7_4 },
+        packet_size: config.packet_size,
+        type_flags: if config.read_only { tds.TYPE_READ_ONLY_INTENT } else { 0 },
+        host_name: config.workstation.clone(),
+        user_name: config.user.clone(),
+        password: config.password.clone(),
+        app_name: config.app_name.clone(),
+        server_name: (config.server_name ?? to.host).clone(),
+        library_name: "mssql-blood",
+        language: config.language.clone(),
+        database: to.database.clone(),
+        features: [
+            tds.Feature { id: tds.FEATURE_UTF8 },
+            tds.Feature { id: tds.FEATURE_JSON, data: [1] },
+            tds.Feature { id: tds.FEATURE_VECTOR, data: [1] },
+            tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING },
+        ],
+    }.write(mut body))?
+    wire_send(mut c.wire, .Login7, body.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
+    if !c.encrypted { c.wire.secure = false }
+    let route: Option<Target> = .None
+    let accepted = false
+    let last = false
+    while !last {
+        let p = wire_next(mut c.wire, deadline)?
+        last = p.header.is_end()
+        c.tokens.push(p.payload)
+        while wire(try c.tokens.next())? is .Some(t) {
+            match t {
+                .LoginAck(ack) => { check_version(ack.tds_version)?; accepted = true }
+                .EnvChange(.Routing { server, port, database }) => if route is .None {
+                    route = .Some(Target { host: server.clone(), port, database: (database ?? to.database).clone() })
+                },
+                _ => { let _ = absorb(mut c, move t)? }
+            }
+        }
+    }
+    wire(try c.tokens.finish())?
+    let errors = std.mem.take(mut c.errors)
+    if !errors.is_empty() { fail .Server(move errors) }
+    if route is .Some(_) { return move route }
+    if !accepted { fail .Protocol("the server did not answer the login") }
+    c.phase = .Idle
+    .None
+}
+
+/// Results of servers before 2005 are laid out differently.
+priv fn check_version(v: u32) fails { Error } {
+    let major = v >> 24
+    if v != tds.TDS_8_0 && (major < 0x72 || major > 0x74) { fail .Protocol("the server speaks TDS version $v, which is not supported") }
+}

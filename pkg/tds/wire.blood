@@ -1,0 +1,136 @@
+/// Shared field readers and writers. A reader that runs out fails `Incomplete`; inside a
+/// length-prefixed body, `sealed` turns that into `Protocol`, since more input cannot help.
+namespace tds
+
+priv fn short(r: std.bytes.Reader, n: u64) -> Error { .Incomplete { need: r.pos() + n } }
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(v) = r.u8() else { fail short(r, 1) }
+    v
+}
+
+priv fn get_u16(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(v) = r.u16_le() else { fail short(r, 2) }
+    v
+}
+
+priv fn get_u16_be(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(v) = r.u16_be() else { fail short(r, 2) }
+    v
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_le() else { fail short(r, 4) }
+    v
+}
+
+priv fn get_u32_be(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_be() else { fail short(r, 4) }
+    v
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(v) = r.u64_le() else { fail short(r, 8) }
+    v
+}
+
+/// The next `n` bytes, borrowed. `n` comes from a field of at most 32 bits.
+priv fn get_bytes(mut r: std.bytes.Reader, n: u64) -> [u8] fails { Error } {
+    let .Some(v) = r.take(n) else { fail short(r, n) }
+    v
+}
+
+/// The unread bytes. `Reader.view_of` returns the read ones too.
+priv fn rest_of(r: std.bytes.Reader) -> [u8] { r.view_of()[r.pos()..] }
+
+priv fn sealed(e: Error, what: str) -> Error {
+    match e {
+        .Incomplete { .. } => .Protocol("$what is cut short"),
+        _ => e.clone(),
+    }
+}
+
+/// Fails unless a length-prefixed body was read to its end.
+priv fn expect_end(r: std.bytes.Reader, what: str) fails { Error } {
+    if !r.is_empty() { fail .Protocol("$what has ${r.remaining()} trailing bytes") }
+}
+
+priv fn units_of(bytes: [u8]) -> Vec<u16> {
+    [std.bytes.load_u16_le(bytes, i * 2) for i in 0..bytes.len() / 2]
+}
+
+/// UTF-16LE to text. A server may cut a message inside a surrogate pair, so a lone half becomes
+/// U+FFFD instead of losing the message.
+priv fn utf16_text(bytes: [u8]) -> str { std.utf16.utf16_to_utf8_lossy(units_of(bytes)) }
+
+/// UTF-16LE to text, refusing an odd length or a lone surrogate.
+priv fn utf16_strict(bytes: [u8], what: str) -> str fails { Error } {
+    if bytes.len() % 2 != 0 { fail .Protocol("$what has an odd byte length") }
+    try { std.utf16.utf16_to_utf8_strict(units_of(bytes))? } catch {
+        std.Malformed { .. } => fail .Protocol("$what is not valid UTF-16"),
+    }
+}
+
+/// `B_VARCHAR`: a one-byte count of UTF-16 units, then the units.
+priv fn get_b_varchar(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = get_u8(mut r)?.to_u64()
+    utf16_text(get_bytes(mut r, n * 2)?)
+}
+
+/// `US_VARCHAR`: a two-byte count of UTF-16 units, then the units.
+priv fn get_us_varchar(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = get_u16(mut r)?.to_u64()
+    utf16_text(get_bytes(mut r, n * 2)?)
+}
+
+/// Appends `s` as UTF-16LE and returns its length in units.
+priv fn put_utf16(mut out: std.bytes.Bytes, s: str) -> u64 {
+    let units = std.utf16.utf8_to_utf16(s)
+    for u in units { out.push_u16_le(u) }
+    units.len()
+}
+
+priv fn put_b_varchar(mut out: std.bytes.Bytes, s: str, what: str) fails { Error } {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = units.len()
+    if n > 0xFF { fail .TooLong("$what is $n UTF-16 units; the limit is 255") }
+    out.push_byte(n.to_u8())
+    for u in units { out.push_u16_le(u) }
+}
+
+priv fn put_us_varchar(mut out: std.bytes.Bytes, s: str, what: str) fails { Error } {
+    let at = out.len()
+    out.push_u16_le(0)
+    let n = put_utf16(mut out, s)
+    if n > 0xFFFF { fail .TooLong("$what is $n UTF-16 units; the limit is 65535") }
+    out.put_u16_le(at, n.to_u16())
+}
+
+/// Fills in the two-byte length reserved at `at`, covering everything after it.
+priv fn seal_u16(mut out: std.bytes.Bytes, at: u64, what: str) fails { Error } {
+    let n = out.len() - at - 2
+    if n > 0xFFFF { fail .TooLong("$what is $n bytes; the limit is 65535") }
+    out.put_u16_le(at, n.to_u16())
+}
+
+/// Fills in the four-byte length reserved at `at`, covering everything after it.
+priv fn seal_u32(mut out: std.bytes.Bytes, at: u64, what: str) fails { Error } {
+    let n = out.len() - at - 4
+    if n > 0x7FFF_FFFF { fail .TooLong("$what is $n bytes; the limit is 2147483647") }
+    out.put_u32_le(at, n.to_u32())
+}
+
+/// A GUID's wire form: the first three groups little-endian, the last eight bytes as written.
+priv fn get_guid(bytes: [u8]) -> std.Uuid {
+    let a = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let b = std.bytes.load_u16_le(bytes, 4).to_u64()
+    let c = std.bytes.load_u16_le(bytes, 6).to_u64()
+    std.Uuid { hi: (a << 32) | (b << 16) | c, lo: std.bytes.load_u64_be(bytes, 8) }
+}
+
+priv fn put_guid(mut out: std.bytes.Bytes, u: std.Uuid) {
+    out.push_u32_le((u.hi >> 32).to_u32())
+    out.push_u16_le((u.hi >> 16).to_u16())
+    out.push_u16_le(u.hi.to_u16())
+    out.push_u64_be(u.lo)
+}

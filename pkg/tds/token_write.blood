@@ -1,0 +1,274 @@
+/// Writing the token stream, for a server.
+namespace tds
+
+/// Writes tokens and remembers the columns that rows need.
+pub struct TokenWriter {
+    priv out: std.bytes.Bytes,
+    priv columns: Vec<Column>,
+    /// The data classification version to write, 1 or 2.
+    pub classification: u8,
+}
+
+pub fn TokenWriter.new() -> TokenWriter {
+    TokenWriter { out: std.bytes.Bytes.new(), columns: [], classification: 2 }
+}
+
+pub fn TokenWriter.view_of(w: TokenWriter) -> [u8] { w.out.view_of() }
+
+/// The message body written so far.
+pub fn TokenWriter.into_vec(move w: TokenWriter) -> Vec<u8> {
+    let TokenWriter { out, .. } = move w
+    out.into_vec()
+}
+
+/// Appends a token. After a failure the output may hold part of it, so discard the writer.
+pub fn TokenWriter.push(mut w: TokenWriter, token: Token) fails { Error } {
+    if token is .Columns(cs) { w.columns = cs.clone() }
+    write_token(mut w.out, token, w.columns, w.classification)?
+}
+
+/// Appends bytes as they are, so a test server can send tokens no writer would.
+pub fn TokenWriter.push_raw(mut w: TokenWriter, bytes: [u8]) { w.out.push_bytes(bytes) }
+
+/// Appends a row as NBCROW, which marks NULLs in a bitmap. Better for rows that are mostly NULL.
+pub fn TokenWriter.push_sparse_row(mut w: TokenWriter, row: [Value]) fails { Error } {
+    check_row(row, w.columns)?
+    w.out.push_byte(TOK_NBC_ROW)
+    for at in 0..(row.len() + 7) / 8 {
+        let bits = 0u8
+        for i in at * 8..std.num.min(at * 8 + 8, row.len()) {
+            if row[i] is .Null { bits = bits | (1u8 << (i % 8).to_u8()) }
+        }
+        w.out.push_byte(bits)
+    }
+    for i in 0..row.len() {
+        if !(row[i] is .Null) { row[i].write(mut w.out, w.columns[i].info)? }
+    }
+}
+
+priv fn check_row(row: [Value], columns: [Column]) fails { Error } {
+    if columns.is_empty() { fail .Protocol("a row needs its columns written first") }
+    if row.len() != columns.len() { fail .Protocol("a row of ${row.len()} values for ${columns.len()} columns") }
+}
+
+/// Appends one token. `columns` describes any row.
+pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], classification: u8) fails { Error } {
+    match token {
+        .Columns(cs) => write_columns(mut out, cs)?,
+        .NoColumns => { out.push_byte(TOK_COL_METADATA); out.push_u16_le(0xFFFF) }
+        .Row(row) => {
+            check_row(row, columns)?
+            out.push_byte(TOK_ROW)
+            for i in 0..row.len() { row[i].write(mut out, columns[i].info)? }
+        }
+        .Done(d) => {
+            out.push_byte(match d.kind { .Done => TOK_DONE, .Proc => TOK_DONE_PROC, .InProc => TOK_DONE_IN_PROC })
+            out.push_u16_le(d.status)
+            out.push_u16_le(d.command)
+            out.push_u64_le(d.rows)
+        }
+        .Error(m) => write_message_token(mut out, TOK_ERROR, m)?,
+        .Info(m) => write_message_token(mut out, TOK_INFO, m)?,
+        .LoginAck(a) => {
+            let at = open_short(mut out, TOK_LOGIN_ACK)
+            out.push_byte(a.interface)
+            out.push_u32_be(a.tds_version)
+            put_b_varchar(mut out, a.program, "the server program name")?
+            out.push_byte(a.major)
+            out.push_byte(a.minor)
+            out.push_u16_be(a.build)
+            seal_u16(mut out, at, "LOGINACK")?
+        }
+        .EnvChange(e) => {
+            let at = open_short(mut out, TOK_ENV_CHANGE)
+            write_env_change(mut out, e)?
+            seal_u16(mut out, at, "ENVCHANGE")?
+        }
+        .FeatureExtAck(fs) => { out.push_byte(TOK_FEATURE_EXT_ACK); write_features(mut out, fs)? }
+        .Order(ns) => {
+            let at = open_short(mut out, TOK_ORDER)
+            for n in ns { out.push_u16_le(n) }
+            seal_u16(mut out, at, "ORDER")?
+        }
+        .ReturnStatus(n) => { out.push_byte(TOK_RETURN_STATUS); out.push_u32_le(n.to_u32()) }
+        .ReturnValue(v) => {
+            out.push_byte(TOK_RETURN_VALUE)
+            out.push_u16_le(v.ordinal)
+            put_b_varchar(mut out, v.name, "a return value's name")?
+            out.push_byte(v.status)
+            out.push_u32_le(v.user_type)
+            out.push_u16_le(v.flags)
+            v.info.write(mut out)?
+            v.value.write(mut out, v.info)?
+        }
+        .SessionState(s) => {
+            out.push_byte(TOK_SESSION_STATE)
+            let at = out.len()
+            out.push_u32_le(0)
+            out.push_u32_le(s.sequence)
+            out.push_byte(flag(s.recoverable))
+            for (id, data) in s.states {
+                out.push_byte(id)
+                if data.len() < 0xFF { out.push_byte(data.len().to_u8()); out.push_bytes(data) }
+                else {
+                    out.push_byte(0xFF)
+                    let n = out.len()
+                    out.push_u32_le(0)
+                    out.push_bytes(data)
+                    seal_u32(mut out, n, "a session state")?
+                }
+            }
+            seal_u32(mut out, at, "SESSIONSTATE")?
+        }
+        .FedAuthInfo(i) => write_fed_auth_info(mut out, i)?,
+        .Sspi(b) => write_short_bytes(mut out, TOK_SSPI, b)?,
+        .TabName(b) => write_short_bytes(mut out, TOK_TAB_NAME, b)?,
+        .ColInfo(b) => write_short_bytes(mut out, TOK_COL_INFO, b)?,
+        .DataClassification(d) => write_classification(mut out, d, classification)?,
+    }
+}
+
+priv fn open_short(mut out: std.bytes.Bytes, kind: u8) -> u64 {
+    out.push_byte(kind)
+    let at = out.len()
+    out.push_u16_le(0)
+    at
+}
+
+priv fn write_short_bytes(mut out: std.bytes.Bytes, kind: u8, b: [u8]) fails { Error } {
+    let at = open_short(mut out, kind)
+    out.push_bytes(b)
+    seal_u16(mut out, at, "token $kind")?
+}
+
+priv fn write_columns(mut out: std.bytes.Bytes, cs: [Column]) fails { Error } {
+    if cs.len() >= 0xFFFF { fail .TooLong("${cs.len()} columns; the limit is 65534") }
+    out.push_byte(TOK_COL_METADATA)
+    out.push_u16_le(cs.len().to_u16())
+    for c in cs {
+        out.push_u32_le(c.user_type)
+        out.push_u16_le(c.flags)
+        c.info.write(mut out)?
+        if c.info.id is .Text | .NText | .Image {
+            if c.table.len() > 0xFF { fail .TooLong("a table name of ${c.table.len()} parts") }
+            out.push_byte(c.table.len().to_u8())
+            for part in c.table { put_us_varchar(mut out, part, "a table name")? }
+        }
+        put_b_varchar(mut out, c.name, "a column name")?
+    }
+}
+
+priv fn write_message_token(mut out: std.bytes.Bytes, kind: u8, m: ServerMessage) fails { Error } {
+    let at = open_short(mut out, kind)
+    out.push_u32_le(m.number)
+    out.push_byte(m.state)
+    out.push_byte(m.severity)
+    put_us_varchar(mut out, m.message, "a server message")?
+    put_b_varchar(mut out, m.server, "a server name")?
+    put_b_varchar(mut out, m.procedure, "a procedure name")?
+    out.push_u32_le(m.line)
+    seal_u16(mut out, at, "a server message")?
+}
+
+priv fn put_opt_collation(mut out: std.bytes.Bytes, c: Option<Collation>) {
+    if c is .Some(x) { out.push_byte(5); put_collation(mut out, x) } else { out.push_byte(0) }
+}
+
+/// A transaction change. Starting one sends the descriptor as the new value, ending one as the old.
+priv fn put_transaction(mut out: std.bytes.Bytes, kind: u8, descriptor: u64, starts: bool) {
+    out.push_byte(kind)
+    if !starts { out.push_byte(0) }
+    out.push_byte(8)
+    out.push_u64_le(descriptor)
+    if starts { out.push_byte(0) }
+}
+
+priv fn put_change(mut out: std.bytes.Bytes, kind: u8, new: str, old: str) fails { Error } {
+    out.push_byte(kind)
+    put_b_varchar(mut out, new, "a new setting")?
+    put_b_varchar(mut out, old, "an old setting")?
+}
+
+priv fn write_env_change(mut out: std.bytes.Bytes, e: EnvChange) fails { Error } {
+    match e {
+        .Database { new, old } => put_change(mut out, 1, new, old)?,
+        .Language { new, old } => put_change(mut out, 2, new, old)?,
+        .Charset { new, old } => put_change(mut out, 3, new, old)?,
+        .PacketSize { new, old } => put_change(mut out, 4, "$new", "$old")?,
+        .Collation { new, old } => {
+            out.push_byte(7)
+            put_opt_collation(mut out, new)
+            put_opt_collation(mut out, old)
+        }
+        .BeginTransaction(d) => put_transaction(mut out, 8, d, true),
+        .CommitTransaction(d) => put_transaction(mut out, 9, d, false),
+        .RollbackTransaction(d) => put_transaction(mut out, 10, d, false),
+        .EnlistTransaction(d) => put_transaction(mut out, 11, d, true),
+        .DefectTransaction(d) => put_transaction(mut out, 12, d, true),
+        .TransactionEnded(d) => put_transaction(mut out, 17, d, false),
+        .MirroringPartner(s) => put_change(mut out, 13, s, "")?,
+        .UserInstance(s) => put_change(mut out, 19, s, "")?,
+        .ConnectionReset => { out.push_byte(18); out.push_u16_le(0) }
+        .Routing { server, port, database } => {
+            out.push_byte(if database is .Some(_) { 21 } else { 20 })
+            let at = out.len()
+            out.push_u16_le(0)
+            out.push_byte(0)
+            out.push_u16_le(port)
+            put_us_varchar(mut out, server, "a routing server")?
+            if database is .Some(d) { put_us_varchar(mut out, d, "a routing database")? }
+            seal_u16(mut out, at, "routing data")?
+            out.push_u16_le(0)
+        }
+        .Other { kind, data } => { out.push_byte(kind); out.push_bytes(data) }
+    }
+}
+
+priv fn write_fed_auth_info(mut out: std.bytes.Bytes, i: FedAuthInfo) fails { Error } {
+    let url = std.bytes.Bytes.new()
+    let url_len = put_utf16(mut url, i.sts_url) * 2
+    let spn = std.bytes.Bytes.new()
+    let spn_len = put_utf16(mut spn, i.spn) * 2
+    if url_len > 0xFFFF || spn_len > 0xFFFF { fail .TooLong("a FEDAUTHINFO option is over 65535 bytes") }
+    out.push_byte(TOK_FED_AUTH_INFO)
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    // The count and two 9-byte entries come before the text.
+    out.push_byte(1)
+    out.push_u32_le(url_len.to_u32())
+    out.push_u32_le(22)
+    out.push_byte(2)
+    out.push_u32_le(spn_len.to_u32())
+    out.push_u32_le((22 + url_len).to_u32())
+    out.push_bytes(url.view_of())
+    out.push_bytes(spn.view_of())
+    seal_u32(mut out, at, "FEDAUTHINFO")?
+}
+
+priv fn put_names(mut out: std.bytes.Bytes, names: [ClassificationName]) fails { Error } {
+    if names.len() >= 0xFFFF { fail .TooLong("${names.len()} data classification names") }
+    out.push_u16_le(names.len().to_u16())
+    for n in names {
+        put_b_varchar(mut out, n.name, "a classification name")?
+        put_b_varchar(mut out, n.id, "a classification id")?
+    }
+}
+
+priv fn write_classification(mut out: std.bytes.Bytes, d: DataClassification, version: u8) fails { Error } {
+    if d.columns.len() > 0xFFFF { fail .TooLong("${d.columns.len()} classified columns") }
+    out.push_byte(TOK_DATA_CLASSIFICATION)
+    put_names(mut out, d.labels)?
+    put_names(mut out, d.info_types)?
+    if version >= 2 { out.push_u32_le(d.rank.to_u32()) }
+    out.push_u16_le(d.columns.len().to_u16())
+    for props in d.columns {
+        if props.len() > 0xFFFF { fail .TooLong("${props.len()} classifications on one column") }
+        out.push_u16_le(props.len().to_u16())
+        for p in props {
+            out.push_u16_le(p.label ?? NO_INDEX)
+            out.push_u16_le(p.info_type ?? NO_INDEX)
+            if version >= 2 { out.push_u32_le(p.rank.to_u32()) }
+        }
+    }
+}

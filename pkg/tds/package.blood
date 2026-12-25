@@ -1,0 +1,10 @@
+/// `tds`: the TDS 7.4 / 8.0 wire format with no I/O, shared by the SQL Server mock and client.
+Package {
+    name: "tds"
+    version: "0.1.0"
+    caps: []
+    batches: [
+        Batch { name: "tds", include: ["pkg/tds/*.blood"], exclude: ["pkg/tds/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/tds/*_tests.blood"] }
+    ]
+}

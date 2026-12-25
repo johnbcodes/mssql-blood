@@ -1,0 +1,207 @@
+/// TLS with OpenSSL, over buffers instead of sockets: feed it what the peer sent, drain what to
+/// send back. That suits TDS 7.4, which carries the handshake inside its own packets.
+namespace ossl
+
+pub shareable extern service ossl.Native {
+    priv fn server(
+        cert: [u8], key: [u8], pfx: [u8], @ptr password: [u8], tls12_only: i32, alpn: [u8], mut err: [u8],
+    ) -> Option<std.ffi.MutPtr<u8>> = "bossl_server"
+    priv fn client(verify: i32, ca: [u8], tls12_only: i32, alpn: [u8], mut err: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bossl_client"
+    priv fn config_free(c: std.ffi.MutPtr<u8>) = "bossl_config_free"
+    priv fn open(c: std.ffi.MutPtr<u8>, @ptr host: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bossl_open"
+    priv fn free(c: std.ffi.MutPtr<u8>) = "bossl_free"
+    priv fn feed(c: std.ffi.MutPtr<u8>, d: [u8]) -> i32 = "bossl_feed"
+    priv fn drain(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_drain"
+    priv fn handshake(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_handshake"
+    priv fn read(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_read"
+    priv fn write(c: std.ffi.MutPtr<u8>, d: [u8]) -> i32 = "bossl_write"
+    priv fn shutdown(c: std.ffi.MutPtr<u8>) = "bossl_shutdown"
+    priv fn version(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_version"
+    priv fn alpn(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_alpn"
+    priv fn error(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_error"
+}
+
+/// What went wrong, in OpenSSL's words where it gave any.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// A certificate with its private key. PEM certificates may be followed by their chain.
+pub enum Identity {
+    Pem { cert: Vec<u8>, key: Vec<u8> },
+    Pfx { data: Vec<u8>, password: std.Redacted<str> },
+}
+
+/// Which server certificates a client accepts.
+pub enum Trust {
+    /// Any at all, so whoever answers can read everything.
+    Anyone,
+    /// Those signed by, or equal to, one of these PEM certificates.
+    Pem(Vec<u8>),
+    /// Those the operating system trusts.
+    System,
+}
+
+/// Limits for both sides. TLS 1.2 is always the oldest version allowed.
+pub struct Limits {
+    pub tls12_only: bool = false,
+    /// Protocol names to agree on, best first. Peers with no name in common fail to connect.
+    pub alpn: Vec<str> = [],
+}
+
+/// Settings shared by many connections, for one side of them.
+pub linear struct Config { priv raw: std.ffi.MutPtr<u8> }
+
+/// One connection's TLS state, which OpenSSL keeps: the operations below change it through a plain
+/// borrow. Two tasks cannot share one, since it is linear.
+pub linear struct Tls { priv raw: std.ffi.MutPtr<u8> }
+
+priv const CHUNK: u64 = 16384
+priv const FAILED: i32 = -1
+priv const CLOSED: i32 = -2
+
+priv fn alpn_wire(names: [str]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for n in names {
+        if n.len == 0 || n.len > 255 { fail Error { message: "an ALPN name needs 1 to 255 bytes" } }
+        out.push_byte(n.len.to_u8())
+        out.push_str(n)
+    }
+    if out.len() > 256 { fail Error { message: "the ALPN names are over 256 bytes together" } }
+    out.into_vec()
+}
+
+/// The text before the first NUL.
+priv fn message_in(buf: [u8]) -> str {
+    let end = std.bytes.find_byte(buf, 0, buf.len(), 0)
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// The text with the NUL that ends it in C.
+priv fn c_text(s: str, what: str) -> Vec<u8> fails { Error } {
+    let out = std.bytes.of_str(s)
+    if std.bytes.find_byte(out, 0, out.len(), 0) < out.len() { fail Error { message: "$what holds a NUL" } }
+    out.push(0)
+    out
+}
+
+pub fn Config.server(identity: Identity, limits: Limits) -> Config needs { Native } fails { Error } {
+    let alpn = alpn_wire(limits.alpn)?
+    let err = [0u8; 256]
+    let old: i32 = if limits.tls12_only { 1 } else { 0 }
+    let raw = match identity {
+        .Pem { cert, key } => Native.server(cert, key, [], [0], old, alpn, mut err),
+        .Pfx { data, password } => {
+            if data.is_empty() { fail Error { message: "the PFX file is empty" } }
+            Native.server([], [], data, c_text(password.expose(), "the password")?, old, alpn, mut err)
+        }
+    }
+    let .Some(p) = raw else { fail Error { message: message_in(err) } }
+    Config { raw: p }
+}
+
+pub fn Config.client(trust: Trust, limits: Limits) -> Config needs { Native } fails { Error } {
+    let alpn = alpn_wire(limits.alpn)?
+    let err = [0u8; 256]
+    let old: i32 = if limits.tls12_only { 1 } else { 0 }
+    let raw = match trust {
+        .Anyone => Native.client(0, [], old, alpn, mut err),
+        .Pem(ca) => Native.client(1, ca, old, alpn, mut err),
+        .System => Native.client(2, [], old, alpn, mut err),
+    }
+    let .Some(p) = raw else { fail Error { message: message_in(err) } }
+    Config { raw: p }
+}
+
+/// Connections already opened from it carry on.
+pub fn Config.close(move c: Config) needs { Native } {
+    let Config { raw } = move c
+    Native.config_free(raw)
+}
+
+/// Starts one connection. A client passes the server's name or address, which the certificate
+/// must carry unless any is trusted; a server passes "".
+pub fn Config.open(c: Config, host: str) -> Tls needs { Native } fails { Error } {
+    let .Some(p) = Native.open(c.raw, c_text(host, "the server name")?) else { fail Error { message: "could not start TLS" } }
+    Tls { raw: p }
+}
+
+pub fn Tls.close(move t: Tls) needs { Native } {
+    let Tls { raw } = move t
+    Native.free(raw)
+}
+
+priv fn failure(t: Tls) -> Error needs { Native } {
+    let buf = [0u8; 256]
+    let n = Native.error(t.raw, mut buf)
+    Error { message: std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+}
+
+/// Takes in records from the peer, whole or in pieces.
+pub fn Tls.feed(t: Tls, records: [u8]) needs { Native } fails { Error } {
+    if Native.feed(t.raw, records) == FAILED { fail Error { message: "out of memory" } }
+}
+
+/// Appends the records waiting to go to the peer. Call it after every other operation, failed
+/// ones too, since those leave an alert.
+pub fn Tls.drain(t: Tls, mut out: std.bytes.Bytes) needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    loop () {
+        let n = Native.drain(t.raw, mut buf.slice_mut(0, CHUNK))
+        if n <= 0 { break }
+        out.push_bytes(buf.view_range(0, n.to_u64()))
+        continue()
+    }
+}
+
+/// Goes as far as the records so far allow. True once the connection is ready for data.
+pub fn Tls.handshake(t: Tls) -> bool needs { Native } fails { Error } {
+    match Native.handshake(t.raw) {
+        FAILED => fail failure(t),
+        CLOSED => fail Error { message: "the peer closed the connection during the handshake" },
+        n => n > 0,
+    }
+}
+
+/// Appends the data decrypted so far. False once the peer has ended the connection properly.
+pub fn Tls.read(t: Tls, mut out: std.bytes.Bytes) -> bool needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    loop () {
+        let n = Native.read(t.raw, mut buf.slice_mut(0, CHUNK))
+        if n == FAILED { fail failure(t) }
+        if n == CLOSED { break false }
+        if n == 0 { break true }
+        out.push_bytes(buf.view_range(0, n.to_u64()))
+        continue()
+    }
+}
+
+/// Encrypts data for the peer. The handshake must be done.
+pub fn Tls.write(t: Tls, data: [u8]) needs { Native } fails { Error } {
+    loop (at: u64 = 0) {
+        if at >= data.len() { break }
+        let n = Native.write(t.raw, data[at..])
+        if n == FAILED { fail failure(t) }
+        if n <= 0 { fail Error { message: "the connection is not ready for data" } }
+        continue(at + n.to_u64())
+    }
+}
+
+/// Queues the notice that no more data follows, so the peer can tell this from a cut line.
+pub fn Tls.shutdown(t: Tls) needs { Native } { Native.shutdown(t.raw) }
+
+/// Such as `TLSv1.3`.
+pub fn Tls.version(t: Tls) -> str needs { Native } {
+    match Native.version(t.raw) {
+        0x0303 => "TLSv1.2",
+        0x0304 => "TLSv1.3",
+        n => "version $n",
+    }
+}
+
+/// The protocol name both sides agreed on.
+pub fn Tls.alpn(t: Tls) -> Option<str> needs { Native } {
+    let buf = [0u8; 255]
+    let n = Native.alpn(t.raw, mut buf)
+    if n <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+}

@@ -1,0 +1,84 @@
+/// What can go wrong with a connection.
+namespace mssql
+
+@derive(Show)
+pub enum Error {
+    /// The settings or a request make no sense. Nothing was sent.
+    Usage(str),
+    /// The server's name has no address.
+    Dns(std.sys.DnsError),
+    /// The network failed.
+    Io(std.sys.IoError),
+    /// TLS failed, for instance because the certificate is not trusted.
+    Tls(ossl.Error),
+    /// The two sides cannot agree on how to talk, or the server broke the protocol.
+    Protocol(str),
+    /// The server refused or failed the request, in the order it said so. A request may do part of
+    /// its work first, and later statements may have run too.
+    Server(Vec<tds.ServerMessage>),
+    /// Time ran out. After a request, the connection still works unless `is_open` says otherwise.
+    Timeout,
+    /// The task's scope was cancelled.
+    Cancelled,
+    /// The connection is closed, or broke earlier.
+    Closed,
+    /// The last answer has not been read to its end, or a bulk copy has not been finished. Go on
+    /// with it, or `cancel` it.
+    Busy,
+}
+
+/// A sentence for people. For server errors, the first message.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Usage(why) => why.clone(),
+        .Dns(d) => match d {
+            .InvalidHost { host } => "\"$host\" is not a server name",
+            .NotFound { host } => "there is no server named $host",
+            .TemporaryFailure { host } | .ServerFailure { host } | .OutOfMemory { host } | .Platform { host, .. } => "looking up $host failed",
+        },
+        .Io(io) => "network error: ${io.kind.message()}",
+        .Tls(t) => "TLS error: ${t.message}",
+        .Protocol(why) => "protocol error: $why",
+        .Server(all) => if all.is_empty() { "the server reported a failure without saying why" } else { "${all[0].message} (error ${all[0].number})" },
+        .Timeout => "timed out",
+        .Cancelled => "cancelled",
+        .Closed => "the connection is closed",
+        .Busy => "the last answer or bulk copy has not been finished",
+    }
+}
+
+/// The number of the first server error, such as 2627 for a duplicate key.
+pub fn Error.number(e: Error) -> Option<u32> {
+    if e is .Server(all) && !all.is_empty() { return .Some(all[0].number) }
+    .None
+}
+
+priv fn sys<T: ?Discard>(move r: Result<T, std.sys.IoError>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => move x,
+        .Err(e) => { if e.kind is .TimedOut { fail .Timeout }; fail .Io(move e) }
+    }
+}
+
+priv fn tls<T: ?Discard>(move r: Result<T, ossl.Error>) -> T fails { Error } {
+    match move r { .Ok(x) => move x, .Err(e) => fail .Tls(move e) }
+}
+
+/// For what the server sent.
+priv fn wire<T: ?Discard>(move r: Result<T, tds.Error>) -> T fails { Error } {
+    match move r { .Ok(x) => move x, .Err(e) => fail .Protocol(wire_text(e)) }
+}
+
+/// For what the caller wants sent.
+priv fn asked<T: ?Discard>(move r: Result<T, tds.Error>) -> T fails { Error } {
+    match move r { .Ok(x) => move x, .Err(e) => fail .Usage(wire_text(e)) }
+}
+
+priv fn wire_text(e: tds.Error) -> str {
+    match e {
+        .Incomplete { .. } => "a message ends too early",
+        .Protocol(why) => why.clone(),
+        .TooLong(why) => why.clone(),
+        .Unsupported(what) => "not supported: $what",
+    }
+}

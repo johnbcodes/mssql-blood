@@ -1,0 +1,15 @@
+/// `mssql_mock`: a scripted SQL Server for testing clients. Packages using it need `allow_ffi`.
+Package {
+    name: "mssql_mock"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Net, .Scheduler]
+    deps: [
+        Dep { name: "tds" }
+        Dep { name: "ossl", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "mssql_mock", include: ["pkg/mssql_mock/*.blood"], exclude: ["pkg/mssql_mock/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mssql_mock/*_tests.blood"] }
+    ]
+}

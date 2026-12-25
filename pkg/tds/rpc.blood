@@ -1,0 +1,123 @@
+/// RPC requests: calls to stored procedures, by name or by well-known id.
+namespace tds
+
+pub const PROC_EXECUTE_SQL: u16 = 10
+pub const PROC_PREPARE: u16 = 11
+pub const PROC_EXECUTE: u16 = 12
+pub const PROC_PREP_EXEC: u16 = 13
+pub const PROC_UNPREPARE: u16 = 15
+
+/// The parameter is an output one, and its final value comes back in a RETURNVALUE.
+pub const PARAM_OUTPUT: u8 = 0x01
+/// The procedure uses its own default instead of the value sent.
+pub const PARAM_DEFAULT: u8 = 0x02
+priv const PARAM_ENCRYPTED: u8 = 0x08
+
+@derive(Eq, Show)
+pub enum Procedure { Name(str), Id(u16) }
+
+/// The procedure's name, such as `sp_executesql` for id 10. Unknown ids have none.
+pub fn Procedure.name(p: Procedure) -> Option<str> {
+    match p {
+        .Name(s) => .Some(s.clone()),
+        .Id(n) => match n {
+            1 => .Some("sp_cursor"),
+            2 => .Some("sp_cursoropen"),
+            3 => .Some("sp_cursorprepare"),
+            4 => .Some("sp_cursorexecute"),
+            5 => .Some("sp_cursorprepexec"),
+            6 => .Some("sp_cursorunprepare"),
+            7 => .Some("sp_cursorfetch"),
+            8 => .Some("sp_cursoroption"),
+            9 => .Some("sp_cursorclose"),
+            10 => .Some("sp_executesql"),
+            11 => .Some("sp_prepare"),
+            12 => .Some("sp_execute"),
+            13 => .Some("sp_prepexec"),
+            14 => .Some("sp_prepexecrpc"),
+            15 => .Some("sp_unprepare"),
+            _ => .None,
+        },
+    }
+}
+
+/// One argument. An empty name passes it by position.
+@derive(Eq, Show)
+pub struct Parameter { pub name: str = "", pub status: u8 = 0, pub info: TypeInfo, pub value: Value }
+
+@derive(Eq, Show)
+pub struct RpcCall { pub procedure: Procedure, pub options: u16 = 0, pub params: Vec<Parameter> = [] }
+
+/// One or more calls sent together.
+@derive(Eq, Show)
+pub struct RpcRequest { pub headers: Option<RequestHeaders>, pub calls: Vec<RpcCall> }
+
+priv const ID_FOLLOWS: u16 = 0xFFFF
+priv const NEXT_CALL: u8 = 0xFF
+priv const NEXT_CALL_SKIPPED: u8 = 0xFE
+
+/// Appends an RPC message body.
+pub fn write_rpc(mut out: std.bytes.Bytes, calls: [RpcCall], headers: RequestHeaders) fails { Error } {
+    headers.write(mut out)
+    for i in 0..calls.len() {
+        if i > 0 { out.push_byte(NEXT_CALL) }
+        match calls[i].procedure {
+            .Id(n) => { out.push_u16_le(ID_FOLLOWS); out.push_u16_le(n) }
+            .Name(s) => {
+                if s.is_empty() { fail .Protocol("a procedure needs a name") }
+                put_us_varchar(mut out, s, "a procedure name")?
+            }
+        }
+        out.push_u16_le(calls[i].options)
+        for p in calls[i].params {
+            if p.info.id is .Text | .NText | .Image | .Variant { fail .Unsupported("a ${p.info.id} parameter") }
+            // Longer lengths would read as the marks between calls.
+            if std.utf16.utf8_to_utf16(p.name).len() > 128 { fail .TooLong("a parameter name is over 128 characters") }
+            put_b_varchar(mut out, p.name, "a parameter name")?
+            out.push_byte(p.status)
+            p.info.write(mut out)?
+            p.value.write(mut out, p.info)?
+        }
+    }
+}
+
+/// Reads a whole RPC message body.
+pub fn read_rpc(body: [u8]) -> RpcRequest fails { Error } {
+    try { read_calls(body)? } catch { e => fail sealed(e, "the RPC request") }
+}
+
+priv fn read_calls(body: [u8]) -> RpcRequest fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let headers = RequestHeaders.read(mut r)?
+    let calls: Vec<RpcCall> = []
+    loop () {
+        let n = get_u16(mut r)?
+        let procedure: Procedure = if n == ID_FOLLOWS { .Id(get_u16(mut r)?) }
+            else { .Name(utf16_strict(get_bytes(mut r, n.to_u64() * 2)?, "a procedure name")?) }
+        let call = RpcCall { procedure: move procedure, options: get_u16(mut r)? }
+        let more = false
+        while r.peek_u8() is .Some(b) {
+            if b == NEXT_CALL || b == NEXT_CALL_SKIPPED {
+                let _ = get_u8(mut r)?
+                more = true
+                break
+            }
+            call.params.push(read_parameter(mut r)?)
+        }
+        calls.push(move call)
+        // Some clients end the last call with a mark too.
+        if !more || r.is_empty() { break }
+        continue()
+    }
+    RpcRequest { headers, calls: move calls }
+}
+
+priv fn read_parameter(mut r: std.bytes.Reader) -> Parameter fails { Error } {
+    let name = get_b_varchar(mut r)?
+    let status = get_u8(mut r)?
+    if status & PARAM_ENCRYPTED != 0 { fail .Unsupported("an encrypted parameter") }
+    let info = TypeInfo.read(mut r)?
+    if info.id is .Text | .NText | .Image | .Variant { fail .Unsupported("a ${info.id} parameter") }
+    let value = Value.read(mut r, info)?
+    Parameter { name: move name, status, info: move info, value: move value }
+}

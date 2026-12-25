@@ -1,0 +1,149 @@
+/// Bulk copy against `mssql_mock`.
+namespace mssql
+
+priv fn mixed_columns() -> Vec<tds.Column> { [
+    tds.Column { name: "id", info: .fixed(.Int4), flags: tds.COLUMN_IDENTITY },
+    tds.Column { name: "n]", info: .fixed(.Int4), flags: 8 },
+    tds.Column { name: "s", info: .varchar(10, .{ info: 0x0411 }), flags: 9 },
+    tds.Column { name: "x", info: tds.TypeInfo { id: .Xml, len: tds.MAX_LEN }, flags: 9 },
+    tds.Column { name: "sum", info: .int(4), flags: 0x21 },
+    tds.Column { name: "v", info: tds.TypeInfo { id: .Binary, len: 8 }, flags: 8, user_type: 80 },
+] }
+
+priv const COLLATION_SQL: str = "SELECT CAST(SQL_VARIANT_PROPERTY(ISNULL(CAST([s] AS varchar(1)), ''), 'Collation') AS nvarchar(128)) FROM (SELECT 1 AS [one row]) AS a LEFT JOIN (SELECT TOP (0) [s] FROM [dbo].[t]) AS b ON 1 = 1"
+
+priv fn mixed_table() -> mssql_mock.Script fails { tds.Error } {
+    let script = mssql_mock.Script.new()?
+    script.on("SELECT TOP (0) * FROM [dbo].[t]", mssql_mock.Response.rows(mixed_columns(), []))?
+    script.on(COLLATION_SQL, mssql_mock.Response.rows([tds.Column { info: .nvarchar(128) }], [[.Text(.from_str("Japanese_90_CI_AS"))]]))?
+    script
+}
+
+/// A script with one table, `t`, of one int column.
+priv fn numbers_table() -> mssql_mock.Script fails { tds.Error } {
+    let script = mssql_mock.Script.new()?
+    script.on("SELECT TOP (0) * FROM [t]", mssql_mock.Response.rows([tds.Column { name: "n", info: .int(4), flags: 9 }], []))?
+    script
+}
+
+priv fn loads_of(state: std.sync.Mutex<mssql_mock.State>) -> Vec<tds.BulkLoad> { state.with { mut s => s.connections[0].loads.clone() } }
+
+test "a bulk copy sends columns and rows" {
+    provide { Machine } {
+        with_client<Error>(mixed_table()?) { mut c, state =>
+            let rows: Vec<Vec<tds.Value>> = [
+                [.TinyInt(7), .Text(.from_str("日本")), .Text(.from_str("<a/>"))],
+                [.Null, .Null, .Null],
+            ]
+            assert c.bulk_copy("dbo.t", .{}, rows)? == 2 && c.copied == 2
+            let loads = loads_of(state)
+            assert loads.len() == 1
+            // Neither the identity, the computed nor the rowversion column.
+            assert [x.name.clone() for x in loads[0].columns] == ["n]", "s", "x"]
+            assert [x.flags for x in loads[0].columns] == [8, 9, 9]
+            assert loads[0].columns[0].info == .int(4) && loads[0].columns[2].info.id is .NVarChar
+            let japanese = tds.Text.CodePage { bytes: [0x93, 0xFA, 0x96, 0x7B], collation: .{ info: 0x0411 } }
+            assert loads[0].rows == [[.Int(7), .Text(japanese), .Text(.from_str("<a/>"))], [.Null, .Null, .Null]]
+            assert c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}
+
+test "INSERT BULK names everything it should" {
+    provide { Machine } {
+        let script = mixed_table()?
+        // The mock fails exactly this statement, so the error shows that it was sent.
+        script.on("INSERT BULK [dbo].[t] ([id] int, [n]]] int, [s] varchar(10) COLLATE Japanese_90_CI_AS, [x] xml) WITH (KEEP_NULLS, CHECK_CONSTRAINTS, FIRE_TRIGGERS, TABLOCK)",
+            mssql_mock.Response.error(50001, 16, "seen"))?
+        with_client<Error>(move script) { mut c, state =>
+            let options = BulkOptions { keep_identity: true, keep_nulls: true, check_constraints: true, fire_triggers: true, lock_table: true }
+            let r = try c.bulk_copy(" [dbo] . \"t\" ", options, [[.Int(1), .Int(2), .Null, .Null]])
+            assert r is .Err(e) && e.number() == .Some(50001)
+            assert loads_of(state).is_empty() && c.copied == 0
+            assert c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}
+
+test "a bulk copy in batches" {
+    provide { Machine } {
+        with_client<Error>(numbers_table()?) { mut c, state =>
+            // No batch is left over when the rows fill the last one.
+            let cases: Vec<(i32, Vec<u64>)> = [(0, []), (1, [1]), (4, [2, 2]), (5, [2, 2, 1])]
+            for (rows, sizes) in cases {
+                let before = loads_of(state).len()
+                assert c.bulk_copy("t", .{ batch_rows: 2 }, [[.Int(i)] for i in 0..rows])? == rows.to_u64()
+                let loads = loads_of(state)
+                assert [loads[i].rows.len() for i in before..loads.len()] == sizes
+            }
+        }?
+    }
+}
+
+test "a bulk copy of many packets" {
+    provide { Machine } {
+        with_client<Error>(numbers_table()?) { mut c, state =>
+            // Several chunks, sent while more rows come in.
+            let _ = c.start_bulk("t", .{})?
+            for i in 0..200000 { c.bulk_row([.Int(i.to_i32())])? }
+            assert c.finish_bulk()? == 200000
+            let loads = loads_of(state)
+            assert loads.len() == 1 && loads[0].rows.len() == 200000
+            for i in 0..200000 { assert loads[0].rows[i] == [.Int(i.to_i32())] }
+        }?
+    }
+}
+
+test "rows that do not fit" {
+    provide { Machine } {
+        with_client<Error>(numbers_table()?) { mut c, state =>
+            let _ = c.start_bulk("t", .{})?
+            c.bulk_row([.Int(1)])?
+            assert (try c.bulk_row([.Int(1), .Int(2)])) is .Err(.Usage(why)) && why == "row 2: 2 values for 1 columns"
+            assert (try c.bulk_row([.BigInt(1 << 31)])) is .Err(.Usage(why)) && why == "row 3: column \"n\": 2147483648 is not between -2147483648 and 2147483647"
+            assert (try c.bulk_row([.Text(.from_str("1"))])) is .Err(.Usage(_))
+            c.bulk_row([.BigInt(5)])?
+            assert c.finish_bulk()? == 2
+            assert loads_of(state)[0].rows == [[.Int(1)], [.Int(5)]]
+            // All at once, one bad row stops everything.
+            assert (try c.bulk_copy("t", .{}, [[.Int(1)], [.Bit(true)]])) is .Err(.Usage(_))
+            assert loads_of(state).len() == 1 && c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}
+
+test "one thing at a time, also for bulk copies" {
+    provide { Machine } {
+        with_client<Error>(numbers_table()?) { mut c, state =>
+            assert (try c.bulk_row([.Int(1)])) is .Err(.Usage(_)) && (try c.finish_bulk()) is .Err(.Usage(_))
+            let _ = c.start_bulk("t", .{})?
+            c.bulk_row([.Int(1)])?
+            assert (try c.batch("SELECT 1")) is .Err(.Busy) && (try c.next()) is .Err(.Busy) && (try c.start_bulk("t", .{})) is .Err(.Busy)
+            c.cancel()?
+            assert c.batch("SELECT 1")?.sets.len() == 1 && loads_of(state).is_empty()
+        }?
+    }
+}
+
+test "columns that cannot be filled" {
+    provide { Machine } {
+        let script = mssql_mock.Script.new()?
+        for (name, at) in [("id", 0u64), ("sum", 4), ("v", 5)] {
+            script.on("SELECT TOP (0) [$name] FROM [t]", mssql_mock.Response.rows([mixed_columns()[at].clone()], []))?
+        }
+        with_client<Error>(move script) { mut c, state =>
+            for name in ["id", "sum", "v"] { assert (try c.start_bulk("t", .{ columns: [name.clone()] })) is .Err(.Usage(_)) }
+            assert (try c.start_bulk("t", .{ columns: ["id"], keep_identity: true })) is .Ok(_)
+            c.cancel()?
+            assert loads_of(state).is_empty()
+        }?
+    }
+}
+
+test "table names" {
+    for (name, quoted) in [
+        ("people", "[people]"), ("dbo.people", "[dbo].[people]"), ("db..people", "[db]..[people]"), ("#t", "[#t]"), ("my table", "[my table]"),
+        ("[a.b].[c]]d]", "[a.b].[c]]d]"), ("\"a\"\"b\"", "[a\"b]"), ("[ x ]", "[ x ]"), ("t; DROP TABLE t --", "[t; DROP TABLE t --]"), ("tablé", "[tablé]"),
+    ] { assert quoted_name(name)? == quoted }
+    for name in ["", " ", "a.", "[a", "[a]b", "a]", "a[b", "[a] b", "[]", "\"a"] { assert (try quoted_name(name)) is .Err(.Usage(_)) }
+}

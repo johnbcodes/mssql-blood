@@ -1,0 +1,170 @@
+namespace tds
+
+priv fn body_of(p: Prelogin) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    p.write(mut out)?
+    out.into_vec()
+}
+
+priv fn uuid(hi: u64, lo: u64) -> std.Uuid { std.Uuid { hi, lo } }
+
+test "prelogin lays out a directory, then its data" {
+    let p = Prelogin { version: Version { major: 16, minor: 0, build: 4135, sub_build: 0 }, encryption: .Some(.On), mars: .Some(false) }
+    assert body_of(p)? == [
+        0, 0, 16, 0, 6,
+        1, 0, 22, 0, 1,
+        4, 0, 23, 0, 1,
+        0xFF,
+        16, 0, 0x10, 0x27, 0, 0,
+        1,
+        0,
+    ]
+}
+
+test "prelogin keeps every option" {
+    let p = Prelogin {
+        version: Version { major: 1, minor: 2, build: 3, sub_build: 4 },
+        encryption: .Some(.Required),
+        instance: .Some([77, 0]),
+        thread_id: .Some(0x0102_0304),
+        mars: .Some(true),
+        trace_id: .Some(TraceId { connection: uuid(1, 2), activity: uuid(3, 4), sequence: 5 }),
+        fed_auth_required: .Some(true),
+        nonce: .Some([9u8; 32]),
+    }
+    assert Prelogin.read(body_of(p)?)? == p
+}
+
+test "a guid's first three groups are little-endian" {
+    let out = std.bytes.Bytes.new()
+    let u = std.Uuid.parse("00112233-4455-6677-8899-aabbccddeeff")?
+    put_guid(mut out, u)
+    assert out.view_of().to_vec() == [0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    assert get_guid(out.view_of()) == u
+}
+
+priv fn refuses_prelogin(b: [u8]) -> bool {
+    try { let _ = Prelogin.read(b)?; false } catch { Error.Protocol(_) => true, _ => false }
+}
+
+test "prelogin refuses bad offsets, lengths and values" {
+    assert refuses_prelogin([])
+    assert refuses_prelogin([0, 0, 6])
+    // An offset past the end, and an option without a terminator.
+    assert refuses_prelogin([4, 0xFF, 0xFF, 0, 1, 0xFF])
+    assert refuses_prelogin([4, 0, 0, 0, 1])
+    // A version of one byte, and encryption 9.
+    assert refuses_prelogin([0, 0, 6, 0, 1, 0xFF, 1])
+    assert refuses_prelogin([1, 0, 6, 0, 1, 0xFF, 9])
+}
+
+priv fn sample_login() -> Login {
+    Login {
+        packet_size: 8000,
+        client_pid: 77,
+        time_zone: -60,
+        lcid: 0x409,
+        host_name: "host",
+        user_name: "sa",
+        password: std.Redacted.new("pässword"),
+        app_name: "app",
+        server_name: "tcp:db,1433",
+        library_name: "tds",
+        language: "us_english",
+        database: "master",
+        client_id: [1, 2, 3, 4, 5, 6],
+        features: [Feature { id: FEATURE_UTF8 }, Feature { id: FEATURE_JSON, data: [1] }],
+    }
+}
+
+priv fn login_body(l: Login) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    l.write(mut out)?
+    out.into_vec()
+}
+
+test "login keeps every field" {
+    let sent = sample_login()
+    sent.sspi = [9, 8, 7]
+    sent.attach_db_file = "a.mdf"
+    sent.new_password = std.Redacted.new("next")
+    let body = login_body(sent)?
+    let got = Login.read(body)?
+    assert std.bytes.load_u32_le(body, 0).to_u64() == body.len()
+    assert got.tds_version == TDS_7_4 && got.packet_size == 8000 && got.client_pid == 77
+    assert got.time_zone == -60 && got.lcid == 0x409
+    assert got.flags3 == FLAGS3_FEATURES | FLAGS3_CHANGE_PASSWORD
+    assert got.host_name == "host" && got.user_name == "sa" && got.app_name == "app"
+    assert got.password.expose() == "pässword" && got.new_password.expose() == "next"
+    assert got.server_name == "tcp:db,1433" && got.library_name == "tds"
+    assert got.language == "us_english" && got.database == "master" && got.attach_db_file == "a.mdf"
+    assert got.client_id == [1, 2, 3, 4, 5, 6] && got.sspi == [9, 8, 7]
+    assert got.features == sent.features
+    // Reading and writing again gives the same bytes.
+    assert login_body(got)? == body
+}
+
+test "a password is scrambled on the wire" {
+    let body = login_body(Login { password: std.Redacted.new("a") })?
+    // 'a' is 0x61: swapped to 0x16, then 0xB3. The zero byte becomes 0xA5.
+    assert body[94..96].to_vec() == [0xB3, 0xA5]
+}
+
+test "a token over 65535 bytes uses the long length" {
+    let l = Login { sspi: [(i % 256).to_u8() for i in 0u64..70_000] }
+    let got = Login.read(login_body(l)?)?
+    assert got.sspi == l.sspi
+}
+
+test "a login record over 128 KB is refused" {
+    let l = Login { features: [Feature { id: FEATURE_FED_AUTH, data: Vec.filled(131_072, 0u8) }] }
+    let r = try { let _ = login_body(l)?; false } catch { Error.TooLong(_) => true, _ => false }
+    assert r
+}
+
+test "login refuses every cut and survives any damage" (seed: u64, mut t: std.Tape) {
+    let body = login_body(sample_login())?
+    let cut = t.pick(body.len())
+    let cut_refused = try { let _ = Login.read(body[0..cut])?; false } catch { Error.Protocol(_) => true, _ => false }
+    assert cut_refused
+    for _i in 0..4 { body[t.pick(body.len())] = t.pick(256).to_u8() }
+    // Any verdict is fine; reading must not trap.
+    let _ = try { let _ = Login.read(body)?; true } catch { _ => false }
+}
+
+test "a sql batch carries its transaction" {
+    let out = std.bytes.Bytes.new()
+    write_sql_batch(mut out, "SELECT N'🩸'", RequestHeaders { descriptor: 42, outstanding: 1 })
+    assert out.view_of()[0..12].to_vec() == [22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 42, 0]
+    assert read_sql_batch(out.view_of())? == SqlBatch {
+        headers: .Some(RequestHeaders { descriptor: 42, outstanding: 1 }), sql: "SELECT N'🩸'",
+    }
+}
+
+priv fn refuses_batch(b: [u8]) -> bool {
+    try { let _ = read_sql_batch(b)?; false } catch { Error.Protocol(_) => true, _ => false }
+}
+
+test "malformed batches are refused" {
+    assert refuses_batch([])
+    assert refuses_batch([3, 0, 0, 0])
+    assert refuses_batch([0xFF, 0xFF, 0xFF, 0xFF, 0])
+    // A header that claims to be empty, then an odd byte and a lone surrogate of text.
+    assert refuses_batch([10, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert refuses_batch([4, 0, 0, 0, 65])
+    assert refuses_batch([4, 0, 0, 0, 0, 0xD8])
+}
+
+test "a federated-auth token message round trips" {
+    let out = std.bytes.Bytes.new()
+    write_fed_auth_token(mut out, [1, 0, 2, 0])?
+    assert out.view_of().to_vec() == [8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 2, 0]
+    assert read_fed_auth_token(out.view_of())? == [1, 0, 2, 0]
+}
+
+test "empty login fields have real offsets" {
+    let out = std.bytes.Bytes.new()
+    Login { user_name: "sa" }.write(mut out)?
+    // The host name, the user name and the password.
+    assert out.view_of()[36..48].to_vec() == [94, 0, 0, 0, 94, 0, 2, 0, 98, 0, 0, 0]
+}

@@ -1,0 +1,81 @@
+/// The rows of a bulk load, which follow an `INSERT BULK` statement in a message of their own.
+///
+/// They look like a result set sent the other way, except that values of `max` types do not say
+/// how long they are in all, and that `text`, `ntext` and `image` columns have a plain table name.
+namespace tds
+
+/// Appends the columns, which come before any row. Their nullable flags must match the table's.
+pub fn write_bulk_columns(mut out: std.bytes.Bytes, cs: [Column]) fails { Error } {
+    if cs.is_empty() || cs.len() >= 0xFFFF { fail .TooLong("${cs.len()} columns; a bulk load has 1 to 65534") }
+    out.push_byte(TOK_COL_METADATA)
+    out.push_u16_le(cs.len().to_u16())
+    for c in cs {
+        out.push_u32_le(c.user_type)
+        out.push_u16_le(c.flags)
+        c.info.write(mut out)?
+        // SQL Server does not mind an empty table name.
+        if c.info.id is .Text | .NText | .Image { out.push_u16_le(0) }
+        put_b_varchar(mut out, c.name, "a column name")?
+    }
+}
+
+/// Appends what comes before the values of a row.
+pub fn start_bulk_row(mut out: std.bytes.Bytes) { out.push_byte(TOK_ROW) }
+
+/// Appends the next value of a row. It fails as `Value.write` does.
+pub fn write_bulk_value(mut out: std.bytes.Bytes, v: Value, t: TypeInfo) fails { Error } {
+    let at = out.len()
+    v.write(mut out, t)?
+    // Given a total, the server takes its bytes for the first chunk's.
+    if shape_of(t) is .Chunked && !(v is .Null) { out.put_u64_le(at, CHUNKED_UNKNOWN) }
+}
+
+/// Appends what comes after the last row.
+pub fn end_bulk_load(mut out: std.bytes.Bytes) {
+    out.push_byte(TOK_DONE)
+    for _i in 0..12 { out.push_byte(0) }
+}
+
+@derive(Eq, Show)
+pub struct BulkLoad { pub columns: Vec<Column>, pub rows: Vec<Vec<Value>> = [] }
+
+/// Reads a whole message, for a server.
+pub fn read_bulk_load(body: [u8]) -> BulkLoad fails { Error } {
+    try { read_load(body)? } catch { e => fail sealed(e, "a bulk load") }
+}
+
+priv fn read_load(body: [u8]) -> BulkLoad fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    if get_u8(mut r)? != TOK_COL_METADATA { fail .Protocol("a bulk load does not start with its columns") }
+    let columns: Vec<Column> = []
+    let rows: Vec<Vec<Value>> = []
+    for _i in 0..get_u16(mut r)?.to_u64() {
+        let user_type = get_u32(mut r)?
+        let flags = get_u16(mut r)?
+        let info = TypeInfo.read(mut r)?
+        let table: Vec<str> = []
+        if info.id is .Text | .NText | .Image {
+            let name = get_us_varchar(mut r)?
+            if !name.is_empty() { table.push(move name) }
+        }
+        columns.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table })
+    }
+    while true {
+        match get_u8(mut r)? {
+            TOK_ROW => rows.push(read_bulk_row(mut r, columns)?),
+            // What it says does not matter, and some clients write a shorter row count.
+            TOK_DONE => break,
+            kind => fail .Protocol("a bulk load cannot hold token $kind"),
+        }
+    }
+    BulkLoad { columns: move columns, rows: move rows }
+}
+
+priv fn read_bulk_row(mut r: std.bytes.Reader, columns: [Column]) -> Vec<Value> fails { Error } {
+    let row: Vec<Value> = []
+    for i in 0..columns.len() {
+        let v = Value.read(mut r, columns[i].info)?
+        row.push(move v)
+    }
+    row
+}

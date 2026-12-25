@@ -1,0 +1,157 @@
+namespace tds
+
+priv fn all_tokens() -> Vec<Token> {
+    [
+        .EnvChange(.Database { new: "master", old: "" }),
+        .EnvChange(.Language { new: "us_english", old: "" }),
+        .EnvChange(.Charset { new: "iso_1", old: "" }),
+        .EnvChange(.PacketSize { new: 8000, old: 4096 }),
+        .EnvChange(.Collation { new: .Some(Collation.latin1()), old: .None }),
+        .EnvChange(.BeginTransaction(7)),
+        .EnvChange(.CommitTransaction(7)),
+        .EnvChange(.RollbackTransaction(8)),
+        .EnvChange(.EnlistTransaction(9)),
+        .EnvChange(.DefectTransaction(9)),
+        .EnvChange(.TransactionEnded(9)),
+        .EnvChange(.MirroringPartner("other")),
+        .EnvChange(.UserInstance("inst")),
+        .EnvChange(.ConnectionReset),
+        .EnvChange(.Routing { server: "db2.example", port: 1433, database: .None }),
+        .EnvChange(.Routing { server: "db2.example", port: 1433, database: .Some("shop") }),
+        .EnvChange(.Other { kind: 15, data: [1, 2, 3] }),
+        .LoginAck(LoginAck { tds_version: TDS_7_4, major: 16, build: 4135 }),
+        .FeatureExtAck([Feature { id: FEATURE_UTF8, data: [1] }]),
+        .Info(ServerMessage { number: 5701, state: 2, severity: 0, message: "Changed database context to 'master'.", server: "srv", line: 1 }),
+        .Error(ServerMessage { number: 208, severity: 16, message: "Invalid object name 'nöpe'.", procedure: "p" }),
+        .SessionState(SessionState { sequence: 3, recoverable: true, states: [(1, [1, 2]), (9, Vec.filled(300, 4u8))] }),
+        .FedAuthInfo(FedAuthInfo { sts_url: "https://login.example/", spn: "https://db.example/" }),
+        .Sspi([1, 2, 3]),
+        .TabName([0, 1]),
+        .ColInfo([1, 1, 4]),
+        .DataClassification(DataClassification {
+            labels: [ClassificationName { name: "Secret", id: "L1" }],
+            info_types: [ClassificationName { name: "Name", id: "T1" }],
+            rank: 20,
+            columns: [[Sensitivity { label: .Some(0), info_type: .Some(0), rank: 20 }], [Sensitivity {}]],
+        }),
+        .Columns([
+            Column { name: "id", info: .fixed(.Int4), flags: COLUMN_IDENTITY },
+            Column { name: "note", info: .nvarchar_max() },
+            Column { name: "old", info: TypeInfo { id: .Text, len: 100, collation: .latin1() }, table: ["dbo", "t"] },
+        ]),
+        .Order([1, 2]),
+        .Row([.Int(1), .Text(.from_str("héllo 🩸")), .Null]),
+        .Row([.Int(2), .Null, .Text(.CodePage { bytes: [97], collation: .latin1() })]),
+        .Done(Done { status: DONE_MORE | DONE_COUNT, command: 0xC1, rows: 2 }),
+        .ReturnStatus(-6),
+        .ReturnValue(ReturnValue { name: "@out", info: .int(4), value: .Int(42) }),
+        .Done(Done { kind: .InProc, status: DONE_MORE }),
+        .Done(Done { kind: .Proc }),
+        .NoColumns,
+        .Done(Done { status: DONE_ATTENTION }),
+    ]
+}
+
+priv fn written(tokens: [Token]) -> Vec<u8> fails { Error } {
+    let w = TokenWriter.new()
+    for t in tokens { w.push(t)? }
+    w.into_vec()
+}
+
+test "every token survives any split" (seed: u64, mut t: std.Tape) {
+    let want = all_tokens()
+    let wire = written(want)?
+    let step = t.uint_span(1, 200)
+    let r = TokenReader.new()
+    r.classification = 2
+    let got: Vec<Token> = []
+    let at = 0u64
+    while at < wire.len() {
+        let end = std.num.min(at + step, wire.len())
+        r.push(wire[at..end])
+        at = end
+        while r.next()? is .Some(x) { got.push(move x) }
+    }
+    r.finish()?
+    assert got == want
+}
+
+test "known bytes" {
+    assert written([.Done(Done { status: DONE_COUNT, command: 0xC1, rows: 1 })])? == [0xFD, 0x10, 0, 0xC1, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert written([.EnvChange(.BeginTransaction(1))])? == [0xE3, 11, 0, 8, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert written([.EnvChange(.CommitTransaction(1))])? == [0xE3, 11, 0, 9, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert written([.Columns([Column { name: "a", info: .int(4) }]), .Row([.Int(1)])])?
+        == [0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0x26, 4, 1, 97, 0, 0xD1, 4, 1, 0, 0, 0]
+}
+
+test "a sparse row sends a bitmap for its NULLs" {
+    let columns = [Column { info: .int(4) } for _i in 0..9]
+    let row: Vec<Value> = [if i == 1 || i == 8 { Value.Null } else { Value.Int(5) } for i in 0..9]
+    let w = TokenWriter.new()
+    w.push(.Columns(columns))?
+    let start = w.view_of().len()
+    w.push_sparse_row(row)?
+    let wire = w.into_vec()
+    assert wire[start..start + 3].to_vec() == [0xD2, 0b10, 0b1]
+    assert wire.len() == start + 3 + 7 * 5
+    let r = TokenReader.new()
+    r.push(wire)
+    let _ = r.next()?
+    assert r.next()? == .Some(.Row(row))
+}
+
+test "version 1 data classification has no ranks" {
+    let d = DataClassification { labels: [ClassificationName { name: "n", id: "i" }], columns: [[Sensitivity { label: .Some(0) }]] }
+    let w = TokenWriter.new()
+    w.classification = 1
+    w.push(.DataClassification(d.clone()))?
+    let r = TokenReader.new()
+    r.classification = 1
+    r.push(w.view_of())
+    assert r.next()? == .Some(.DataClassification(d))
+}
+
+priv fn failure(wire: [u8]) -> Option<Error> {
+    let r = TokenReader.new()
+    r.push(wire)
+    try {
+        while r.next()? is .Some(_) {}
+        r.finish()?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "malformed tokens are refused" {
+    assert failure([0x00]) is .Some(.Unsupported(_))
+    // A row before its columns.
+    assert failure([0xD1, 0]) is .Some(.Protocol(_))
+    // An answer that stops inside DONE.
+    assert failure([0xFD, 0, 0]) is .Some(.Protocol(_))
+    // ENVCHANGE: a name longer than its token, and a byte too many.
+    assert failure([0xE3, 2, 0, 1, 9]) is .Some(.Protocol(_))
+    assert failure([0xE3, 4, 0, 1, 0, 0, 0]) is .Some(.Protocol(_))
+    // Routing to port 0, and by a protocol other than TCP.
+    assert failure([0xE3, 12, 0, 20, 7, 0, 0, 0, 0, 1, 0, 65, 0, 0, 0]) is .Some(.Protocol(_))
+    assert failure([0xE3, 12, 0, 20, 7, 0, 1, 1, 0, 1, 0, 65, 0, 0, 0]) is .Some(.Protocol(_))
+    // Data classification nobody asked for.
+    assert failure([0xA3, 0, 0, 0, 0, 0, 0]) is .Some(.Protocol(_))
+    assert failure([0xA9, 3, 0, 1, 0, 1]) is .Some(.Protocol(_))
+}
+
+test "a damaged answer never traps the reader" (seed: u64, mut t: std.Tape) {
+    let wire = written(all_tokens())?
+    for _i in 0..10 {
+        let b = wire.clone()
+        for _j in 0..t.uint_span(1, 4) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+        let _ = failure(b)
+    }
+}
+
+test "a row must match its columns" {
+    let w = TokenWriter.new()
+    let early = try { w.push(.Row([.Null]))?; false } catch { Error.Protocol(_) => true, _ => false }
+    assert early
+    w.push(.Columns([Column { info: .int(4) }]))?
+    let wide = try { w.push(.Row([.Null, .Null]))?; false } catch { Error.Protocol(_) => true, _ => false }
+    assert wide
+}

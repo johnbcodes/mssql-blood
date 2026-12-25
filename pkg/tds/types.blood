@@ -1,0 +1,358 @@
+/// Column types: type ids, collations and TYPE_INFO.
+namespace tds
+
+/// The types a server sends. Names ending in `N` can hold NULL and state their own width.
+@derive(Copy, Eq, Show)
+pub enum TypeId {
+    Null,
+    Image,
+    Text,
+    Guid,
+    IntN,
+    DateN,
+    TimeN,
+    DateTime2N,
+    DateTimeOffsetN,
+    Int1,
+    Bit,
+    Int2,
+    Int4,
+    SmallDateTime,
+    Float4,
+    Money,
+    DateTime,
+    Float8,
+    Variant,
+    NText,
+    BitN,
+    DecimalN,
+    NumericN,
+    FloatN,
+    MoneyN,
+    DateTimeN,
+    SmallMoney,
+    Int8,
+    VarBinary,
+    VarChar,
+    Binary,
+    Char,
+    NVarChar,
+    NChar,
+    Udt,
+    Xml,
+    Json,
+    Vector,
+}
+
+pub fn TypeId.to_u8(t: TypeId) -> u8 {
+    match t {
+        .Null => 0x1F,
+        .Image => 0x22,
+        .Text => 0x23,
+        .Guid => 0x24,
+        .IntN => 0x26,
+        .DateN => 0x28,
+        .TimeN => 0x29,
+        .DateTime2N => 0x2A,
+        .DateTimeOffsetN => 0x2B,
+        .Int1 => 0x30,
+        .Bit => 0x32,
+        .Int2 => 0x34,
+        .Int4 => 0x38,
+        .SmallDateTime => 0x3A,
+        .Float4 => 0x3B,
+        .Money => 0x3C,
+        .DateTime => 0x3D,
+        .Float8 => 0x3E,
+        .Variant => 0x62,
+        .NText => 0x63,
+        .BitN => 0x68,
+        .DecimalN => 0x6A,
+        .NumericN => 0x6C,
+        .FloatN => 0x6D,
+        .MoneyN => 0x6E,
+        .DateTimeN => 0x6F,
+        .SmallMoney => 0x7A,
+        .Int8 => 0x7F,
+        .VarBinary => 0xA5,
+        .VarChar => 0xA7,
+        .Binary => 0xAD,
+        .Char => 0xAF,
+        .NVarChar => 0xE7,
+        .NChar => 0xEF,
+        .Udt => 0xF0,
+        .Xml => 0xF1,
+        .Json => 0xF4,
+        .Vector => 0xF5,
+    }
+}
+
+pub fn TypeId.from_u8(b: u8) -> Option<TypeId> {
+    match b {
+        0x1F => .Some(.Null),
+        0x22 => .Some(.Image),
+        0x23 => .Some(.Text),
+        0x24 => .Some(.Guid),
+        0x26 => .Some(.IntN),
+        0x28 => .Some(.DateN),
+        0x29 => .Some(.TimeN),
+        0x2A => .Some(.DateTime2N),
+        0x2B => .Some(.DateTimeOffsetN),
+        0x30 => .Some(.Int1),
+        0x32 => .Some(.Bit),
+        0x34 => .Some(.Int2),
+        0x38 => .Some(.Int4),
+        0x3A => .Some(.SmallDateTime),
+        0x3B => .Some(.Float4),
+        0x3C => .Some(.Money),
+        0x3D => .Some(.DateTime),
+        0x3E => .Some(.Float8),
+        0x62 => .Some(.Variant),
+        0x63 => .Some(.NText),
+        0x68 => .Some(.BitN),
+        0x6A => .Some(.DecimalN),
+        0x6C => .Some(.NumericN),
+        0x6D => .Some(.FloatN),
+        0x6E => .Some(.MoneyN),
+        0x6F => .Some(.DateTimeN),
+        0x7A => .Some(.SmallMoney),
+        0x7F => .Some(.Int8),
+        0xA5 => .Some(.VarBinary),
+        0xA7 => .Some(.VarChar),
+        0xAD => .Some(.Binary),
+        0xAF => .Some(.Char),
+        0xE7 => .Some(.NVarChar),
+        0xEF => .Some(.NChar),
+        0xF0 => .Some(.Udt),
+        0xF1 => .Some(.Xml),
+        0xF4 => .Some(.Json),
+        0xF5 => .Some(.Vector),
+        _ => .None,
+    }
+}
+
+pub const COLLATION_IGNORE_CASE: u8 = 0x01
+pub const COLLATION_IGNORE_ACCENT: u8 = 0x02
+pub const COLLATION_IGNORE_KANA: u8 = 0x04
+pub const COLLATION_IGNORE_WIDTH: u8 = 0x08
+pub const COLLATION_BINARY: u8 = 0x10
+pub const COLLATION_BINARY2: u8 = 0x20
+pub const COLLATION_UTF8: u8 = 0x40
+
+/// How text sorts, and which code page `char` and `varchar` bytes use.
+@derive(Copy, Eq, Show)
+pub struct Collation { pub info: u32 = 0, pub sort_id: u8 = 0 }
+
+/// `SQL_Latin1_General_CP1_CI_AS`, the usual server default.
+pub fn Collation.latin1() -> Collation { Collation { info: 0x00D0_0409, sort_id: 52 } }
+
+pub fn Collation.lcid(c: Collation) -> u32 { c.info & 0xF_FFFF }
+pub fn Collation.flags(c: Collation) -> u8 { (c.info >> 20).to_u8() }
+pub fn Collation.version(c: Collation) -> u8 { (c.info >> 28).to_u8() }
+pub fn Collation.is_utf8(c: Collation) -> bool { c.flags() & COLLATION_UTF8 != 0 }
+
+priv fn put_collation(mut out: std.bytes.Bytes, c: Collation) {
+    out.push_u32_le(c.info)
+    out.push_byte(c.sort_id)
+}
+
+priv fn get_collation(mut r: std.bytes.Reader) -> Collation fails { Error } {
+    Collation { info: get_u32(mut r)?, sort_id: get_u8(mut r)? }
+}
+
+/// The length that marks a `max` type, whose values arrive in chunks.
+pub const MAX_LEN: u32 = 0xFFFF
+
+/// One column's type. Fields a type does not use stay at their defaults.
+@derive(Eq, Show)
+pub struct TypeInfo {
+    pub id: TypeId,
+    /// The most bytes a value takes, or `MAX_LEN` for a `max` type. A time's length follows its scale.
+    pub len: u32 = 0,
+    pub precision: u8 = 0,
+    /// Fraction digits of a decimal or time.
+    pub scale: u8 = 0,
+    pub collation: Collation = .{},
+    /// A vector's element type: 0 for 32-bit floats, 1 for 16-bit.
+    pub element: u8 = 0,
+    /// A UDT's database, schema, type and assembly; an XML schema's database, schema and collection.
+    pub names: Vec<str> = [],
+}
+
+pub fn TypeInfo.fixed(id: TypeId) -> TypeInfo { TypeInfo { id } }
+/// A nullable integer of 1, 2, 4 or 8 bytes.
+pub fn TypeInfo.int(bytes: u32) -> TypeInfo { TypeInfo { id: .IntN, len: bytes } }
+pub fn TypeInfo.bit() -> TypeInfo { TypeInfo { id: .BitN, len: 1 } }
+/// A nullable float of 4 or 8 bytes.
+pub fn TypeInfo.float(bytes: u32) -> TypeInfo { TypeInfo { id: .FloatN, len: bytes } }
+/// `nvarchar(units)`, for up to 4000 units.
+pub fn TypeInfo.nvarchar(units: u32) -> TypeInfo {
+    TypeInfo { id: .NVarChar, len: units * 2, collation: .latin1() }
+}
+pub fn TypeInfo.nvarchar_max() -> TypeInfo { TypeInfo { id: .NVarChar, len: MAX_LEN, collation: .latin1() } }
+/// `varchar(bytes)`, for up to 8000 bytes.
+pub fn TypeInfo.varchar(bytes: u32, collation: Collation) -> TypeInfo {
+    TypeInfo { id: .VarChar, len: bytes, collation }
+}
+/// `varbinary(bytes)`, for up to 8000 bytes.
+pub fn TypeInfo.varbinary(bytes: u32) -> TypeInfo { TypeInfo { id: .VarBinary, len: bytes } }
+pub fn TypeInfo.varbinary_max() -> TypeInfo { TypeInfo { id: .VarBinary, len: MAX_LEN } }
+pub fn TypeInfo.decimal(precision: u8, scale: u8) -> TypeInfo {
+    TypeInfo { id: .DecimalN, len: decimal_len(precision), precision, scale }
+}
+/// `TimeN`, `DateTime2N` or `DateTimeOffsetN` with 0 to 7 fraction digits.
+pub fn TypeInfo.time(id: TypeId, scale: u8) -> TypeInfo { TypeInfo { id, len: time_type_len(id, scale), scale } }
+
+priv fn decimal_len(precision: u8) -> u32 {
+    if precision <= 9 { 5 } else if precision <= 19 { 9 } else if precision <= 28 { 13 } else { 17 }
+}
+
+/// Bytes a clock time takes at this scale.
+priv fn clock_len(scale: u8) -> u32 {
+    if scale <= 2 { 3 } else if scale <= 4 { 4 } else { 5 }
+}
+
+priv fn time_type_len(id: TypeId, scale: u8) -> u32 {
+    let n = clock_len(scale)
+    match id { .DateTime2N => n + 3, .DateTimeOffsetN => n + 5, _ => n }
+}
+
+/// How a value's length is written.
+@derive(Copy, Eq)
+priv enum Shape { Fixed(u32), Byte, Short, Chunked, TextPointer, Variant }
+
+priv fn shape_of(t: TypeInfo) -> Shape {
+    match t.id {
+        .Null => .Fixed(0),
+        .Int1 | .Bit => .Fixed(1),
+        .Int2 => .Fixed(2),
+        .Int4 | .SmallDateTime | .Float4 | .SmallMoney => .Fixed(4),
+        .Money | .DateTime | .Float8 | .Int8 => .Fixed(8),
+        .Guid | .IntN | .DateN | .TimeN | .DateTime2N | .DateTimeOffsetN | .BitN | .DecimalN | .NumericN | .FloatN
+        | .MoneyN | .DateTimeN => .Byte,
+        .VarBinary | .VarChar | .NVarChar => if t.len == MAX_LEN { .Chunked } else { .Short },
+        .Binary | .Char | .NChar | .Vector => .Short,
+        .Udt | .Xml | .Json => .Chunked,
+        .Text | .NText | .Image => .TextPointer,
+        .Variant => .Variant,
+    }
+}
+
+priv fn is_text(id: TypeId) -> bool { id is .VarChar | .Char | .NVarChar | .NChar | .Text | .NText }
+
+/// Reads a type id and its TYPE_INFO.
+pub fn TypeInfo.read(mut r: std.bytes.Reader) -> TypeInfo fails { Error } {
+    let raw = get_u8(mut r)?
+    let .Some(id) = TypeId.from_u8(raw) else { fail .Unsupported("column type $raw") }
+    let t = TypeInfo { id }
+    match id {
+        .IntN => t.len = width(mut r, id, [1, 2, 4, 8])?,
+        .BitN => t.len = width(mut r, id, [1])?,
+        .Guid => t.len = width(mut r, id, [16])?,
+        .FloatN | .MoneyN | .DateTimeN => t.len = width(mut r, id, [4, 8])?,
+        .DateN => t.len = 3,
+        .TimeN | .DateTime2N | .DateTimeOffsetN => {
+            t.scale = get_u8(mut r)?
+            if t.scale > 7 { fail .Protocol("$id scale ${t.scale} is over 7") }
+            t.len = time_type_len(id, t.scale)
+        }
+        .DecimalN | .NumericN => {
+            t.len = width(mut r, id, [5, 9, 13, 17])?
+            t.precision = get_u8(mut r)?
+            t.scale = get_u8(mut r)?
+            check_decimal(t.precision, t.scale)?
+        }
+        .VarBinary | .Binary => t.len = get_u16(mut r)?.to_u32(),
+        .VarChar | .Char | .NVarChar | .NChar => {
+            t.len = get_u16(mut r)?.to_u32()
+            t.collation = get_collation(mut r)?
+        }
+        .Text | .NText => {
+            t.len = get_u32(mut r)?
+            t.collation = get_collation(mut r)?
+        }
+        .Image | .Variant => t.len = get_u32(mut r)?,
+        .Vector => {
+            t.len = get_u16(mut r)?.to_u32()
+            t.element = get_u8(mut r)?
+        }
+        .Udt => {
+            t.len = get_u16(mut r)?.to_u32()
+            t.names = [get_b_varchar(mut r)?, get_b_varchar(mut r)?, get_b_varchar(mut r)?, get_us_varchar(mut r)?]
+        }
+        .Xml => {
+            t.len = MAX_LEN
+            if get_u8(mut r)? == 1 {
+                t.names = [get_b_varchar(mut r)?, get_b_varchar(mut r)?, get_us_varchar(mut r)?]
+            }
+        }
+        .Json => t.len = MAX_LEN,
+        .Null | .Int1 | .Bit | .Int2 | .Int4 | .Int8 | .SmallDateTime | .DateTime | .Float4 | .Float8 | .Money
+        | .SmallMoney => {}
+    }
+    t
+}
+
+/// A one-byte maximum width, which must be one the type has.
+priv fn width(mut r: std.bytes.Reader, id: TypeId, allowed: [u8]) -> u32 fails { Error } {
+    let n = get_u8(mut r)?
+    if std.bytes.find_byte(allowed, 0, allowed.len(), n) == allowed.len() { fail .Protocol("$id cannot be $n bytes wide") }
+    n.to_u32()
+}
+
+priv fn check_decimal(precision: u8, scale: u8) fails { Error } {
+    if precision == 0 || precision > 38 || scale > precision {
+        fail .Protocol("decimal($precision, $scale) is not a valid type")
+    }
+}
+
+/// Appends a type id and its TYPE_INFO.
+pub fn TypeInfo.write(t: TypeInfo, mut out: std.bytes.Bytes) fails { Error } {
+    out.push_byte(t.id.to_u8())
+    match t.id {
+        .IntN | .BitN | .Guid | .FloatN | .MoneyN | .DateTimeN => out.push_byte(t.len.to_u8()),
+        .TimeN | .DateTime2N | .DateTimeOffsetN => out.push_byte(t.scale),
+        .DecimalN | .NumericN => {
+            check_decimal(t.precision, t.scale)?
+            out.push_byte(t.len.to_u8())
+            out.push_byte(t.precision)
+            out.push_byte(t.scale)
+        }
+        .VarBinary | .Binary => put_len(mut out, t)?,
+        .VarChar | .Char | .NVarChar | .NChar => {
+            put_len(mut out, t)?
+            put_collation(mut out, t.collation)
+        }
+        .Text | .NText => {
+            out.push_u32_le(t.len)
+            put_collation(mut out, t.collation)
+        }
+        .Image | .Variant => out.push_u32_le(t.len),
+        .Vector => {
+            put_len(mut out, t)?
+            out.push_byte(t.element)
+        }
+        .Udt => {
+            if t.names.len() != 4 { fail .Protocol("a UDT needs its database, schema, type and assembly names") }
+            put_len(mut out, t)?
+            for i in 0..3 { put_b_varchar(mut out, t.names[i], "a UDT name")? }
+            put_us_varchar(mut out, t.names[3], "a UDT assembly name")?
+        }
+        .Xml => {
+            out.push_byte(if t.names.is_empty() { 0 } else { 1 })
+            if !t.names.is_empty() {
+                if t.names.len() != 3 { fail .Protocol("an XML schema needs its database, schema and collection names") }
+                put_b_varchar(mut out, t.names[0], "an XML schema database")?
+                put_b_varchar(mut out, t.names[1], "an XML schema owner")?
+                put_us_varchar(mut out, t.names[2], "an XML schema collection")?
+            }
+        }
+        .Null | .Int1 | .Bit | .Int2 | .Int4 | .Int8 | .SmallDateTime | .DateTime | .Float4 | .Float8 | .Money
+        | .SmallMoney | .DateN | .Json => {}
+    }
+}
+
+priv fn put_len(mut out: std.bytes.Bytes, t: TypeInfo) fails { Error } {
+    if t.len > 0xFFFF { fail .TooLong("${t.id} length ${t.len} is over 65535") }
+    out.push_u16_le(t.len.to_u16())
+}

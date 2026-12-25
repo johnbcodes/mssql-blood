@@ -1,0 +1,100 @@
+namespace ossl
+
+// Made for these tests: signed by itself, for "localhost" and 127.0.0.1, valid until 2126.
+priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
+priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgabYisgaF3s8IDDXo\nPBMyvt0j1sjHl9DQ3VyiRGUg0huhRANCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFG\nWE77I3V8Kxl46qKjQPGpb1mff/c3TfptmeLxLY/qkmoN21FerYy5vARi\n-----END PRIVATE KEY-----\n"
+
+priv fn identity() -> Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
+
+/// Passes records both ways until both sides are ready.
+priv fn shake(a: Tls, b: Tls) needs { Native } fails { Error } {
+    let wire = std.bytes.Bytes.new()
+    let ready = false
+    for _i in 0..10 {
+        if ready { return }
+        let a_ready = a.handshake()?
+        a.drain(mut wire)
+        b.feed(wire.view_of())?
+        wire.clear()
+        let b_ready = b.handshake()?
+        b.drain(mut wire)
+        a.feed(wire.view_of())?
+        wire.clear()
+        ready = a_ready && b_ready
+    }
+    if !ready { fail Error { message: "the handshake never ended" } }
+}
+
+/// Connects the two and sends data each way. Returns the version and agreed protocol.
+priv fn talk(trust: Trust, host: str, limits: Limits, server_limits: Limits) -> (str, Option<str>) needs { Native } fails { Error } {
+    let cc = Config.client(trust, limits)?
+    defer cc.close()
+    let sc = Config.server(identity(), server_limits)?
+    defer sc.close()
+    let c = cc.open(host)?
+    defer c.close()
+    let s = sc.open("")?
+    defer s.close()
+    shake(c, s)?
+    let sent = std.bytes.Bytes.new()
+    for i in 0..50000 { sent.push_byte((i % 251).to_u8()) }
+    let wire = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    c.write(sent.view_of())?
+    c.drain(mut wire)
+    s.feed(wire.view_of()[0..1000])?
+    if !s.read(mut got)? { fail Error { message: "ended early" } }
+    s.feed(wire.view_of()[1000..])?
+    s.shutdown()
+    if !s.read(mut got)? { fail Error { message: "ended early" } }
+    if got.view_of() != sent.view_of() { fail Error { message: "the data changed" } }
+    wire.clear()
+    s.drain(mut wire)
+    c.feed(wire.view_of())?
+    if c.read(mut got)? { fail Error { message: "the end was not seen" } }
+    (c.version(), s.alpn())
+}
+
+test "both sides agree on a version and a protocol" {
+    provide { Native } {
+        let name: Vec<str> = ["tds/8.0"]
+        assert talk(.Pem(std.bytes.of_str(CERT)), "localhost", Limits { alpn: name.clone() }, Limits { alpn: name.clone() })? == ("TLSv1.3", .Some("tds/8.0"))
+        assert talk(.Pem(std.bytes.of_str(CERT)), "127.0.0.1", Limits {}, Limits { tls12_only: true })? == ("TLSv1.2", .None)
+        assert talk(.Anyone, "elsewhere", Limits {}, Limits {})? == ("TLSv1.3", .None)
+    }
+}
+
+test "a client refuses a certificate it should not trust" {
+    provide { Native } {
+        let refusals: Vec<str> = []
+        let cases: Vec<(Trust, str)> = [(.Pem(std.bytes.of_str(CERT)), "elsewhere"), (.Pem(std.bytes.of_str(CERT)), "127.0.0.2"), (.System, "localhost")]
+        for (trust, host) in cases {
+            refusals.push(try { let _ = talk(trust, host, Limits {}, Limits {})?; "accepted" } catch { Error { message } => message.clone() })
+        }
+        assert refusals == ["hostname mismatch", "IP address mismatch", "self-signed certificate"]
+    }
+}
+
+test "peers without a protocol in common do not connect" {
+    provide { Native } {
+        let r = try { let _ = talk(.Anyone, "", Limits { alpn: ["a"] }, Limits { alpn: ["b"] })?; "connected" } catch { Error { message } => message }
+        assert r == "no application protocol"
+    }
+}
+
+test "unusable settings are refused" {
+    provide { Native } {
+        let bad: Vec<Identity> = [
+            .Pem { cert: [1, 2], key: [] },
+            .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(CERT) },
+            .Pfx { data: [1, 2, 3], password: std.Redacted.new("") },
+            .Pfx { data: [], password: std.Redacted.new("") },
+        ]
+        for id in bad {
+            let refused = try { let c = Config.server(id, Limits {})?; c.close(); false } catch { Error { message } => message.len > 0 }
+            assert refused
+        }
+        let empty_name = try { let c = Config.client(.Anyone, Limits { alpn: [""] })?; c.close(); false } catch { Error { .. } => true }
+        assert empty_name
+    }
+}

@@ -1,0 +1,369 @@
+/// One client's conversation, without the socket: bytes in, timed answers out.
+namespace mssql_mock
+
+/// Large enough for any request a test sends, small enough to stop a runaway one.
+priv const MAX_MESSAGE: u64 = 256 * 1024 * 1024
+priv const PACKET_SIZE: u64 = 4096
+
+/// What a login without a token is told to get one for.
+pub const FED_AUTH_STS_URL: str = "https://login.microsoftonline.com/test-tenant/"
+pub const FED_AUTH_SPN: str = "https://database.windows.net/"
+
+/// What one client sent, for a test to look at.
+pub struct Connection {
+    /// Counts connections from 0 in the order they were accepted.
+    pub id: u64,
+    /// Any user, password or token is let in.
+    pub login: tds.Login,
+    pub authenticated: bool = false,
+    /// The access token's bytes, usually UTF-16. See `token_text`.
+    pub token: Option<Vec<u8>> = .None,
+    /// The transaction headers of the batches and procedure calls that had them.
+    pub requests: Vec<tds.RequestHeaders> = [],
+    pub transactions: Vec<tds.TransactionCommand> = [],
+    /// What was bulk loaded. The mock takes any rows, whether or not an INSERT BULK came first.
+    pub loads: Vec<tds.BulkLoad> = [],
+    pub closed: bool = false,
+}
+
+/// The access token as text: UTF-16, or UTF-8 if its length is odd.
+pub fn Connection.token_text(c: Connection) -> Option<str> {
+    let .Some(token) = c.token else { return .None }
+    if token.len() % 2 == 1 { return .Some(std.text.from_utf8_lossy(token)) }
+    .Some(utf16_text(token))
+}
+
+/// The client's description of itself, from the user agent feature.
+pub fn Connection.user_agent(c: Connection) -> Option<str> {
+    let .Some(f) = c.login.feature(tds.FEATURE_USER_AGENT) else { return .None }
+    .Some(utf16_text(f.data))
+}
+
+/// True if the login carries a lost session's state to restore.
+pub fn Connection.is_recovery(c: Connection) -> bool {
+    c.login.feature(tds.FEATURE_SESSION_RECOVERY) is .Some(f) && !f.data.is_empty()
+}
+
+/// The data classification version the client asked for.
+pub fn Connection.classification(c: Connection) -> Option<u8> {
+    let .Some(f) = c.login.feature(tds.FEATURE_DATA_CLASSIFICATION) else { return .None }
+    if f.data.len() == 1 { .Some(f.data[0]) } else { .None }
+}
+
+/// How a client without a token means to get one, from its federated-auth feature.
+pub fn Connection.fed_auth_workflow(c: Connection) -> Option<u8> {
+    let .Some(f) = c.login.feature(tds.FEATURE_FED_AUTH) else { return .None }
+    if f.data.len() >= 2 && fed_auth_library(f.data) == LIBRARY_ADAL { .Some(f.data[1]) } else { .None }
+}
+
+priv const LIBRARY_SECURITY_TOKEN: u8 = 1
+priv const LIBRARY_ADAL: u8 = 2
+
+priv fn fed_auth_library(data: [u8]) -> u8 { if data.is_empty() { 0 } else { (data[0] >> 1) & 3 } }
+
+/// The token inside the login, if the client already had one.
+priv fn inline_token(login: tds.Login) -> Option<Vec<u8>> {
+    let .Some(f) = login.feature(tds.FEATURE_FED_AUTH) else { return .None }
+    if fed_auth_library(f.data) != LIBRARY_SECURITY_TOKEN || f.data.len() < 5 { return .None }
+    let len: u64 = 0
+    for i in 1..5 { len = len | (f.data[i].to_u64() << ((i - 1) * 8)) }
+    if len > f.data.len() - 5 { return .None }
+    .Some(f.data[5..5 + len].to_vec())
+}
+
+priv fn utf16_text(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len() / 2 { units.push(bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// A part of an answer, sent `delay` nanoseconds after the part before it.
+priv struct Stage { delay: u64 = 0, tokens: Vec<u8>, close: bool = false }
+
+pub struct Session {
+    pub record: Connection,
+    /// `record` has changed since it was last looked at.
+    pub changed: bool,
+    /// The PRELOGIN has been answered, so TLS may begin.
+    pub greeted: bool,
+    /// The conversation is over: send what there is and hang up.
+    pub ended: bool,
+    priv encrypts: bool,
+    priv messages: tds.MessageReader,
+    /// Read ahead while looking for an Attention.
+    priv held: Option<tds.Message>,
+    priv stages: Vec<Stage>,
+    priv due: u64,
+    priv next_packet: u8,
+    /// An Attention may cut the current answer short.
+    priv running: bool,
+    priv awaits_token: bool,
+    /// The client asked for a reset that has not been confirmed.
+    priv owes_reset: bool,
+}
+
+/// `encrypts` is what the PRELOGIN answer says about TLS.
+pub fn Session.new(id: u64, encrypts: bool) -> Session {
+    Session {
+        record: Connection { id, login: tds.Login {} }, changed: false, greeted: false, ended: false, encrypts,
+        messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,
+        awaits_token: false, owes_reset: false,
+    }
+}
+
+/// Takes in bytes from the client, in any pieces.
+pub fn Session.push(mut s: Session, bytes: [u8]) { s.messages.push(bytes) }
+
+/// When `step` next has something to send, if the client stays silent.
+pub fn Session.due(s: Session) -> Option<u64> { if s.stages.is_empty() { .None } else { .Some(s.due) } }
+
+/// Appends every answer that is due at `now`. Fails if the client breaks the protocol, after
+/// which only hanging up makes sense.
+pub fn Session.step(mut s: Session, script: Script, now: u64, mut out: std.bytes.Bytes) fails { tds.Error } {
+    while !s.ended {
+        if s.stages.is_empty() {
+            let m = match s.held.take() {
+                .Some(m) => m,
+                .None => { let .Some(m) = s.messages.next()? else { return }; m }
+            }
+            let stages = answer(mut s, script, m)?
+            s.due = now.saturating_add(stages[0].delay)
+            s.stages = move stages
+        }
+        if s.running {
+            if s.held is .None { s.held = s.messages.next()? }
+            if s.held is .Some(m) && m.kind is .Attention {
+                s.held = .None
+                let delay = nanos_of(script.settings.attention_delay)
+                s.stages = [Stage { delay, tokens: attention_tokens()? }]
+                s.due = now.saturating_add(delay)
+                s.running = false
+            }
+        }
+        if s.due > now { return }
+        let part = s.stages.remove(0) ?? Stage { tokens: [] }
+        let end = s.stages.is_empty()
+        let tokens: Vec<u8> = if s.owes_reset { tokens_of([.EnvChange(.ConnectionReset)])? } else { [] }
+        s.owes_reset = false
+        tokens.append_copy(part.tokens)
+        let next = tds.write_packets(mut out, .TabularResult, tokens, PACKET_SIZE, .Keep, s.next_packet, end)
+        s.next_packet = if end { 1 } else { next }
+        if !end { s.due = now.saturating_add(s.stages[0].delay) }
+        s.ended = part.close
+    }
+}
+
+priv fn attention_tokens() -> Vec<u8> fails { tds.Error } { tokens_of([done(tds.DONE_ATTENTION, 0)])? }
+
+priv fn refusal(message: str) -> Vec<Stage> fails { tds.Error } { [Stage { tokens: error_tokens(50000, message)? }] }
+
+/// The answer to one message: at least one stage.
+priv fn answer(mut s: Session, script: Script, m: tds.Message) -> Vec<Stage> fails { tds.Error } {
+    s.running = false
+    if !s.greeted {
+        if m.kind is .Prelogin { return greet(mut s, m.body)? }
+        fail .Protocol("the client opened with ${m.kind} instead of PRELOGIN")
+    }
+    if m.withdrawn { return [Stage { tokens: tokens_of([done(tds.DONE_ERROR, 0)])? }] }
+    let is_request = m.kind is .SqlBatch | .RpcRequest | .TransactionManager | .BulkLoad
+    if is_request && !s.record.authenticated { return refusal("Not authenticated")? }
+    s.owes_reset = is_request && m.reset is .Reset | .ResetKeepTransaction && script.settings.reset_ack
+    s.running = is_request || m.kind is .Login7
+    try {
+        match m.kind {
+            .Login7 => log_in(mut s, script, tds.Login.read(m.body)?)?,
+            .FedAuthToken => take_token(mut s, script, m.body)?,
+            .SqlBatch => {
+                let batch = tds.read_sql_batch(m.body)?
+                note_request(mut s, batch.headers)
+                respond(script.answers.get_cloned(key_of(batch.sql)), 0)?
+            }
+            .RpcRequest => call(mut s, script, m.body)?,
+            .TransactionManager => transact(mut s, script.settings, tds.read_transaction(m.body)?)?,
+            .BulkLoad => {
+                let load = tds.read_bulk_load(m.body)?
+                let rows = load.rows.len()
+                s.record.loads.push(move load)
+                s.changed = true
+                [Stage { tokens: tokens_of([.Done(tds.Done { status: tds.DONE_COUNT, command: COMMAND_BULK, rows })])? }]
+            }
+            .Attention => [Stage { delay: nanos_of(script.settings.attention_delay), tokens: attention_tokens()? }],
+            _ => fail .Unsupported("${m.kind} messages"),
+        }
+    } catch {
+        // Tell the client what it got wrong, which a test can show better than a dropped line.
+        tds.Error.Protocol(why) => {
+            let out = refusal("Parse error: $why")?
+            if m.kind is .Login7 { out[0].close = true }
+            out
+        }
+        _ => ?
+    }
+}
+
+priv fn greet(mut s: Session, body: [u8]) -> Vec<Stage> fails { tds.Error } {
+    let _ = tds.Prelogin.read(body)?
+    s.greeted = true
+    let out = std.bytes.Bytes.new()
+    tds.Prelogin {
+        version: .{ major: 16 },
+        encryption: .Some(if s.encrypts { .On } else { .NotSupported }),
+        mars: .Some(false),
+        fed_auth_required: .Some(true),
+    }.write(mut out)?
+    [Stage { tokens: out.into_vec() }]
+}
+
+priv fn note_request(mut s: Session, headers: Option<tds.RequestHeaders>) {
+    if headers is .Some(h) { s.record.requests.push(h) }
+    s.changed = true
+}
+
+priv fn respond(found: Option<Answer>, unknown_delay: u64) -> Vec<Stage> fails { tds.Error } {
+    if found is .Some(a) { return [Stage { delay: a.delay, tokens: a.tokens.clone(), close: a.close }] }
+    [Stage { delay: unknown_delay, tokens: tokens_of([done(0, 0)])? }]
+}
+
+priv fn call(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fails { tds.Error } {
+    // Newlines keep a query from matching across two parameters.
+    let text = ""
+    try {
+        let request = tds.read_rpc(body)?
+        note_request(mut s, request.headers)
+        for c in request.calls {
+            text.push(c.procedure.name() ?? "")
+            for p in c.params {
+                if p.value is .Text(t) { text.push("\n"); text.push(t.text()?) }
+            }
+            text.push("\n")
+        }
+    } catch {
+        // Not a kind of parameter `tds` can read. The query is still in there as UTF-16, at an
+        // even or an odd offset.
+        tds.Error.Unsupported(_) => {
+            note_request(mut s, tds.RequestHeaders.read(mut std.bytes.Reader.new(body))?)
+            text = "${utf16_text(body)}\n${utf16_text(body[1..])}"
+        }
+        _ => ?
+    }
+    respond(answer_within(script, std.text.upper(text)), nanos_of(script.settings.rpc_delay))?
+}
+
+priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Stage> fails { tds.Error } {
+    let delay = nanos_of(script.settings.login_delay)
+    s.record.token = inline_token(login)
+    s.record.login = move login
+    s.awaits_token = false
+    s.record.authenticated = true
+    s.changed = true
+    let fed_auth = s.record.login.feature(tds.FEATURE_FED_AUTH) is .Some(_)
+    if script.settings.redirect is .Some(r) {
+        return [Stage { delay, tokens: redirect_tokens(r, s.record.login)? }]
+    }
+    if fed_auth && s.record.token is .None {
+        s.awaits_token = true
+        s.record.authenticated = false
+        return [Stage { delay, tokens: tokens_of([
+            .FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }]),
+            .FedAuthInfo(tds.FedAuthInfo { sts_url: FED_AUTH_STS_URL, spn: FED_AUTH_SPN }),
+        ])? }]
+    }
+    [Stage { delay, tokens: welcome_tokens(script.settings, s.record)? }]
+}
+
+priv fn take_token(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fails { tds.Error } {
+    if !s.awaits_token { return refusal("Unexpected FedAuth token")? }
+    s.awaits_token = false
+    s.record.token = .Some(tds.read_fed_auth_token(body)?)
+    s.record.authenticated = true
+    s.changed = true
+    [Stage { tokens: welcome_tokens(script.settings, s.record)? }]
+}
+
+priv fn welcome(settings: Settings) -> Vec<tds.Token> {
+    [
+        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, program: "MockTdsServer", major: 16 }),
+        .EnvChange(.Collation { new: .Some(settings.collation), old: .None }),
+        .EnvChange(.Database { new: "master", old: "" }),
+        .EnvChange(.PacketSize { new: PACKET_SIZE.to_u32(), old: PACKET_SIZE.to_u32() }),
+    ]
+}
+
+priv fn welcome_tokens(settings: Settings, c: Connection) -> Vec<u8> fails { tds.Error } {
+    let tokens = welcome(settings)
+    if c.login.feature(tds.FEATURE_FED_AUTH) is .Some(_) {
+        tokens.push(.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }]))
+    }
+    let acks: Vec<tds.Feature> = []
+    if settings.session_recovery && c.login.feature(tds.FEATURE_SESSION_RECOVERY) is .Some(_) {
+        acks.push(tds.Feature { id: tds.FEATURE_SESSION_RECOVERY })
+    }
+    if c.classification() is .Some(asked) {
+        let version: Option<u8> = match settings.classification { .AsRequested => .Some(asked), .Version(v) => .Some(v), .Omitted => .None }
+        if version is .Some(v) { acks.push(tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [v, 1] }) }
+    }
+    if settings.json is .Some(data) && c.login.feature(tds.FEATURE_JSON) is .Some(_) {
+        acks.push(tds.Feature { id: tds.FEATURE_JSON, data: data.clone() })
+    }
+    if !acks.is_empty() { tokens.push(.FeatureExtAck(move acks)) }
+    tokens.push(done(0, 0))
+    tokens_of(tokens)?
+}
+
+priv fn redirect_tokens(r: Redirect, login: tds.Login) -> Vec<u8> fails { tds.Error } {
+    let enhanced = login.feature(tds.FEATURE_ENHANCED_ROUTING) is .Some(_)
+    let tokens: Vec<tds.Token> = if r.login_ack { welcome(Settings {}) } else { [] }
+    let ack: Vec<tds.Token> = []
+    if enhanced && r.enhanced_ack is .Some(on) {
+        ack.push(.FeatureExtAck([tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING, data: [on] }]))
+    }
+    if r.ack_first { for t in ack { tokens.push(t.clone()) } }
+    let first: Option<str> = if enhanced { r.database.clone() } else { .None }
+    tokens.push(.EnvChange(.Routing { server: r.host.clone(), port: r.port, database: move first }))
+    for database in r.extra {
+        tokens.push(.EnvChange(.Routing { server: r.host.clone(), port: r.port, database: database.clone() }))
+    }
+    if !r.ack_first { for t in ack { tokens.push(t.clone()) } }
+    tokens.push(done(0, 0))
+    tokens_of(tokens)?
+}
+
+/// The descriptor of every transaction begun, except one begun by ending another.
+priv const TRANSACTION: u64 = 1
+priv const NEXT_TRANSACTION: u64 = 2
+
+priv fn transact(mut s: Session, settings: Settings, r: tds.TransactionRequest) -> Vec<Stage> fails { tds.Error } {
+    s.record.transactions.push(r.command.clone())
+    s.changed = true
+    let tokens: Vec<tds.Token> = []
+    for m in settings.transaction_messages { tokens.push(.Info(m.clone())) }
+    let (delay, next): (u64, bool) = match r.command {
+        .Begin(_) => {
+            tokens.push(.EnvChange(.BeginTransaction(TRANSACTION)))
+            let delay = nanos_of(settings.begin_delay)
+            let done_delay = nanos_of(settings.begin_done_delay)
+            if done_delay > 0 {
+                return [Stage { delay, tokens: tokens_of(tokens)? }, Stage { delay: done_delay, tokens: tokens_of([done(0, 0)])? }]
+            }
+            (delay, false)
+        }
+        .Commit { next, .. } => {
+            let delay = nanos_of(settings.commit_delay)
+            if settings.fail_commit {
+                tokens.push(.Error(error_message(3902, 16, "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.")))
+                tokens.push(done(tds.DONE_ERROR, 0))
+                return [Stage { delay, tokens: tokens_of(tokens)? }]
+            }
+            tokens.push(.EnvChange(.CommitTransaction(TRANSACTION)))
+            (delay, next is .Some(_))
+        }
+        .Rollback { next, .. } => {
+            tokens.push(.EnvChange(.RollbackTransaction(TRANSACTION)))
+            (nanos_of(settings.rollback_delay), next is .Some(_))
+        }
+        _ => (0, false),
+    }
+    if next { tokens.push(.EnvChange(.BeginTransaction(NEXT_TRANSACTION))) }
+    tokens.push(done(0, 0))
+    [Stage { delay, tokens: tokens_of(tokens)? }]
+}

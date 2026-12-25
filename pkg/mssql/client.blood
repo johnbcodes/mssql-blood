@@ -1,0 +1,440 @@
+/// Requests and their answers.
+namespace mssql
+
+/// How long a server gets to confirm that it stopped working on a request.
+priv const ATTENTION_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Nobody is logged in yet.
+    Opening,
+    Idle,
+    /// An answer is under way.
+    Answering,
+    /// A bulk copy takes rows.
+    Loading,
+    /// The two sides may disagree on where a message starts, so nothing more can be sent.
+    Broken,
+}
+
+/// A connection to a SQL Server, which does one thing at a time.
+///
+///     let c = connect(Config { host: "db.example.com", user: "app", password: std.Redacted.new(move secret) })?
+///     defer c.close()
+///     let r = c.query("SELECT name FROM people WHERE id = @id", [Param.int("@id", 7)])?
+///     for row in r.sets[0].rows { .. }
+///
+/// `batch`, `query` and `call` collect the whole answer. `start_batch`, `start_query` and
+/// `start_call` leave it on the wire, for `next` to read piece by piece.
+pub linear struct Client {
+    priv wire: Wire,
+    priv tokens: tds.TokenReader,
+    priv phase: Phase = .Opening,
+    /// The packets of the current answer have all arrived.
+    priv last_packet: bool = false,
+    priv errors: Vec<tds.ServerMessage> = [],
+    /// A DONE reported a failure.
+    priv failed: bool = false,
+    /// What is left of `timeout` for the current request, in nanoseconds.
+    priv budget: Option<u64> = .None,
+    priv descriptor: u64 = 0,
+    priv packet_size: u64,
+    priv load: Load = .{},
+    /// How long a request may keep us waiting for the server, all waits together. Zero is forever.
+    /// A change applies from the next request on.
+    pub timeout: std.time.Duration,
+    /// TLS protects everything, not just the login.
+    pub encrypted: bool,
+    pub server_version: tds.Version,
+    pub database: str = "",
+    pub language: str = "",
+    pub collation: tds.Collation = tds.Collation.latin1(),
+    /// The rows that the last bulk copy, or the one under way, has stored for good, unless a
+    /// transaction around it is rolled back. After a failure these are the batches before it.
+    pub copied: u64 = 0,
+    /// Messages that came with the login.
+    pub greetings: Vec<tds.ServerMessage> = [],
+}
+
+/// A piece of an answer.
+@derive(Eq, Show)
+pub enum Item {
+    /// Rows with these columns follow.
+    Columns(Vec<tds.Column>),
+    Row(Vec<tds.Value>),
+    /// A statement has ended, having returned or changed so many rows if it counts them. The
+    /// reason why one `failed` comes when the answer ends.
+    Done { rows: Option<u64>, failed: bool },
+    /// PRINT, or an error too mild to fail anything.
+    Message(tds.ServerMessage),
+    /// An output parameter's new value.
+    Output(tds.ReturnValue),
+    /// What a procedure returned.
+    Status(i32),
+}
+
+@derive(Eq, Show)
+pub struct RowSet { pub columns: Vec<tds.Column> = [], pub rows: Vec<Vec<tds.Value>> = [] }
+
+/// The position of the first column with this name, in any case.
+pub fn RowSet.column(r: RowSet, name: str) -> Option<u64> {
+    let wanted = std.text.upper(name)
+    for i in 0..r.columns.len() { if std.text.upper(r.columns[i].name) == wanted { return .Some(i) } }
+    .None
+}
+
+/// A whole answer.
+@derive(Eq, Show)
+pub struct Results {
+    pub sets: Vec<RowSet> = [],
+    /// The rows that each statement without a result set changed, for those that count them.
+    pub affected: Vec<u64> = [],
+    pub outputs: Vec<tds.ReturnValue> = [],
+    /// What a procedure returned.
+    pub status: Option<i32> = .None,
+    pub messages: Vec<tds.ServerMessage> = [],
+}
+
+/// An output parameter's value.
+pub fn Results.output(r: Results, name: str) -> Option<tds.Value> {
+    let wanted = std.text.upper(at_name(name))
+    for o in r.outputs { if std.text.upper(o.name) == wanted { return .Some(o.value.clone()) } }
+    .None
+}
+
+/// Says goodbye and hangs up. An open transaction is rolled back by the server.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+    let Client { wire: w, .. } = move c
+    if w.secure && w.tx.len() == 0 && w.tls is .Some(t) {
+        t.shutdown()
+        t.drain(mut w.tx)
+        let _: Result<(), Error> = try wire_flush(mut w)
+    }
+    wire_close(move w)
+}
+
+/// False once the connection has broken and can only be closed.
+pub fn Client.is_open(c: Client) -> bool { c.phase != .Broken }
+
+/// Whether a transaction is open, also one begun by SQL text.
+pub fn Client.in_transaction(c: Client) -> bool { c.descriptor != 0 }
+
+/// The TLS version in use, such as `TLSv1.3`.
+pub fn Client.tls_version(c: Client) -> Option<str> needs { ossl.Native } {
+    if c.wire.secure && c.wire.tls is .Some(t) { return .Some(t.version()) }
+    .None
+}
+
+/// Notes what a token says about the connection. Returns the piece of the answer it is, if any.
+priv fn absorb(mut c: Client, move t: tds.Token) -> Option<Item> fails { Error } {
+    match move t {
+        .Columns(cs) => return .Some(.Columns(move cs)),
+        .Row(r) => return .Some(.Row(move r)),
+        .Done(d) => {
+            let failed = d.status & (tds.DONE_ERROR | tds.DONE_SERVER_ERROR) != 0
+            if failed { c.failed = true }
+            let rows: Option<u64> = if d.status & tds.DONE_COUNT != 0 { .Some(d.rows) } else { .None }
+            // The end of a procedure is not the end of one of its statements.
+            if d.kind is .Proc && rows is .None && !failed { return .None }
+            return .Some(.Done { rows, failed })
+        }
+        .Error(m) => c.errors.push(move m),
+        .Info(m) => { if c.phase is .Opening { c.greetings.push(move m) } else { return .Some(.Message(move m)) } }
+        .ReturnStatus(n) => return .Some(.Status(n)),
+        .ReturnValue(v) => return .Some(.Output(move v)),
+        .EnvChange(e) => match move e {
+            .Database { new, .. } => c.database = move new,
+            .Language { new, .. } => c.language = move new,
+            .Collation { new, .. } => { if new is .Some(x) { c.collation = x } }
+            .PacketSize { new, .. } => {
+                let size = new.to_u64()
+                if size < tds.MIN_PACKET_SIZE || size > tds.MAX_PACKET_SIZE { fail .Protocol("the server chose packets of $size bytes") }
+                c.packet_size = size
+            }
+            .BeginTransaction(d) | .EnlistTransaction(d) => c.descriptor = d,
+            .CommitTransaction(_) | .RollbackTransaction(_) | .DefectTransaction(_) | .TransactionEnded(_) => c.descriptor = 0,
+            _ => {}
+        },
+        _ => {}
+    }
+    .None
+}
+
+/// Decides what a failure leaves of the connection, and passes it on.
+priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    match e {
+        // Refused before anything was sent, or known to be over.
+        .Usage(_) | .Busy | .Server(_) => {}
+        // A request cut off in the middle cannot be called back.
+        .Timeout if c.phase is .Answering && c.wire.tx.len() == 0 => {
+            if (try c.interrupt()) is .Err(_) { c.phase = .Broken }
+        }
+        _ => c.phase = .Broken,
+    }
+    move e
+}
+
+/// Asks the server to stop, and skips the rest of its answer.
+priv fn Client.interrupt(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let deadline: Option<u64> = .Some(std.sys.Clock.now().saturating_add(ATTENTION_NS))
+    wire_send(mut c.wire, .Attention, [], c.packet_size, deadline)?
+    let confirmed = false
+    while true {
+        // The confirmation may share a message with the answer or get its own.
+        while wire(try c.tokens.next())? is .Some(t) {
+            if t is .Done(d) && d.status & tds.DONE_ATTENTION != 0 { confirmed = true }
+            let _ = absorb(mut c, move t)?
+        }
+        if c.last_packet {
+            wire(try c.tokens.finish())?
+            if confirmed { break }
+        }
+        c.take_packet(deadline)?
+    }
+    c.finish()
+}
+
+priv fn Client.finish(mut c: Client) {
+    c.phase = .Idle
+    c.errors = []
+    c.failed = false
+}
+
+priv fn Client.take_packet(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let p = wire_next(mut c.wire, deadline)?
+    if !(p.header.kind is .TabularResult) { fail .Protocol("the server sent a ${p.header.kind} message") }
+    c.last_packet = p.header.is_end()
+    c.tokens.push(p.payload)
+}
+
+/// Sends a request whose body is ready.
+priv fn Client.request(mut c: Client, kind: tds.PacketType, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    open_request(mut c)?
+    let _ = send_part(mut c, kind, body, 1, true)?
+}
+
+/// Fails unless a request may start now.
+priv fn expect_idle(c: Client) fails { Error } {
+    match c.phase {
+        .Idle => {}
+        .Answering | .Loading => fail .Busy,
+        .Opening | .Broken => fail .Closed,
+    }
+}
+
+/// Gets ready to send a request and read its answer.
+priv fn open_request(mut c: Client) fails { Error } {
+    expect_idle(c)?
+    c.finish()
+    c.phase = .Answering
+    c.last_packet = false
+    c.tokens = tds.TokenReader.new()
+    c.budget = if c.timeout.ns <= 0 { .None } else { .Some(c.timeout.ns.to_u64()) }
+}
+
+/// Sends all or some of a request, as `wire_send_part` does.
+priv fn send_part(mut c: Client, kind: tds.PacketType, body: [u8], first: u8, end: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let began = std.sys.Clock.now()
+    let sent: Result<u8, Error> = try wire_send_part(mut c.wire, kind, body, c.packet_size, first, end, c.due(began))
+    c.spend(began)
+    match move sent { .Ok(next) => next, .Err(e) => fail c.settle(move e) }
+}
+
+priv fn Client.due(c: Client, now: u64) -> Option<u64> { if c.budget is .Some(n) { .Some(now.saturating_add(n)) } else { .None } }
+
+priv fn Client.spend(mut c: Client, began: u64) needs { std.sys.Clock } {
+    if c.budget is .Some(n) { c.budget = .Some(n.saturating_sub(std.sys.Clock.now() - began)) }
+}
+
+/// The next piece of the answer, or `None` at its end. Rows are read from the network as they are
+/// asked for. If statements failed, the answer ends with `Server` instead of `None`.
+pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    match c.phase { .Idle => return .None, .Answering => {}, .Loading => fail .Busy, .Opening | .Broken => fail .Closed }
+    match move (try c.read_item()) { .Ok(item) => move item, .Err(e) => fail c.settle(move e) }
+}
+
+priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    while true {
+        while wire(try c.tokens.next())? is .Some(t) {
+            if absorb(mut c, move t)? is .Some(item) { return .Some(move item) }
+        }
+        if c.last_packet { break }
+        let began = std.sys.Clock.now()
+        let got: Result<(), Error> = try c.take_packet(c.due(began))
+        c.spend(began)
+        if move got is .Err(e) {
+            // The server hangs up after its worst errors. Those explain more than a closed line.
+            if c.errors.is_empty() || !(e is .Closed | .Io(_)) { fail move e }
+            c.phase = .Broken
+            fail .Server(std.mem.take(mut c.errors))
+        }
+    }
+    wire(try c.tokens.finish())?
+    let errors = std.mem.take(mut c.errors)
+    let failed = c.failed
+    c.finish()
+    if failed || !errors.is_empty() { fail .Server(move errors) }
+    .None
+}
+
+/// Gives up on the rest of an answer, or on a bulk copy, so the connection can be used again. A
+/// bulk copy loses the rows since its last full batch. With nothing under way it does nothing.
+pub fn Client.cancel(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if c.phase is .Loading {
+        let sending = c.load.sending
+        c.load = .{}
+        c.phase = if sending { .Answering } else { .Idle }
+    }
+    if c.phase != .Answering { return }
+    // With everything here already, there is nothing left to stop.
+    let done: Result<(), Error> = if c.last_packet { try c.skip() } else { try c.interrupt() }
+    if move done is .Err(e) { c.phase = .Broken; fail move e }
+}
+
+priv fn Client.skip(mut c: Client) fails { Error } {
+    while wire(try c.tokens.next())? is .Some(t) { let _ = absorb(mut c, move t)? }
+    wire(try c.tokens.finish())?
+    c.finish()
+}
+
+/// Reads the rest of the answer. If a statement failed, this fails with every error and the
+/// results of the others are lost; read with `next` to keep them.
+pub fn Client.collect(mut c: Client) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let out = Results {}
+    let in_set = false
+    while c.next()? is .Some(item) {
+        match move item {
+            .Columns(columns) => { out.sets.push(RowSet { columns: move columns }); in_set = true }
+            .Row(row) => { let at = out.sets.len() - 1; out.sets[at].rows.push(move row) }
+            .Done { rows, .. } => {
+                if !in_set && rows is .Some(n) { out.affected.push(n) }
+                in_set = false
+            }
+            .Message(m) => out.messages.push(move m),
+            .Output(v) => out.outputs.push(move v),
+            .Status(n) => out.status = .Some(n),
+        }
+    }
+    out
+}
+
+priv fn Client.headers(c: Client) -> tds.RequestHeaders { tds.RequestHeaders { descriptor: c.descriptor } }
+
+/// Runs SQL text as it is, which may hold several statements. Never build it from outside input:
+/// `query` takes parameters.
+pub fn Client.batch(mut c: Client, sql: str) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.start_batch(sql)?
+    c.collect()?
+}
+
+pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    tds.write_sql_batch(mut body, sql, c.headers())
+    c.request(.SqlBatch, body.view_of())?
+}
+
+/// Runs SQL text that names its parameters, as in `WHERE id = @id`, through `sp_executesql`.
+/// Temporary tables it makes and options it sets are gone afterwards.
+pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.start_query(sql, params)?
+    c.collect()?
+}
+
+pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let all: Vec<tds.Parameter> = [text_argument(sql)]
+    if !params.is_empty() {
+        all.push(text_argument(declarations(params)?))
+        for p in params { all.push(argument(p)?) }
+    }
+    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE_SQL), params: move all })?
+}
+
+/// Calls a stored procedure. Parameters go by name, and those marked `out` come back in
+/// `Results.outputs`.
+pub fn Client.call(mut c: Client, procedure: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.start_call(procedure, params)?
+    c.collect()?
+}
+
+pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if procedure.len == 0 { fail .Usage("the procedure has no name") }
+    let all: Vec<tds.Parameter> = []
+    for p in params { all.push(argument(p)?) }
+    c.start_rpc(tds.RpcCall { procedure: .Name(procedure.clone()), params: move all })?
+}
+
+priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    for i in 0..call.params.len() {
+        if call.params[i].info.id is .NVarChar | .NChar { call.params[i].info.collation = c.collation }
+    }
+    let body = std.bytes.Bytes.new()
+    asked(try tds.write_rpc(mut body, [move call], c.headers()))?
+    c.request(.RpcRequest, body.view_of())?
+}
+
+/// A statement the server keeps ready. It belongs to the connection that prepared it.
+@derive(Copy, Eq, Show)
+pub struct Prepared { priv handle: i32 }
+
+/// Compiles a statement to run many times. Only the names and types of `params` matter here.
+pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_PREPARE), params: [
+        tds.Parameter { status: tds.PARAM_OUTPUT, info: .int(4), value: .Null },
+        text_argument(declarations(params)?),
+        text_argument(sql),
+        tds.Parameter { info: .int(4), value: .Int(1) },
+    ] })?
+    for o in c.collect()?.outputs { if o.value is .Int(handle) { return Prepared { handle } } }
+    fail .Protocol("the server gave the prepared statement no handle")
+}
+
+/// Runs a prepared statement with the same parameters, in the same order, as `prepare` had.
+pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let all: Vec<tds.Parameter> = [tds.Parameter { info: .int(4), value: .Int(p.handle) }]
+    for x in params { all.push(argument(x)?) }
+    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
+    c.collect()?
+}
+
+/// Lets the server forget a prepared statement. Closing the connection does so too.
+pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(p.handle) }] })?
+    let _ = c.collect()?
+}
+
+/// Begins a transaction. The isolation level stays in force after it ends, until changed.
+pub fn Client.begin(mut c: Client, isolation: tds.Isolation) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.manage(.Begin(tds.NewTransaction { isolation }))?
+}
+
+pub fn Client.commit(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.manage(.Commit { name: "", next: .None })?
+}
+
+pub fn Client.rollback(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.manage(.Rollback { name: "", next: .None })?
+}
+
+/// Marks a point that `rollback_to` can return to.
+pub fn Client.save(mut c: Client, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.manage(.Save(point_name(name)?))?
+}
+
+/// Undoes what was done since `save`. The transaction stays open.
+pub fn Client.rollback_to(mut c: Client, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    c.manage(.Rollback { name: point_name(name)?, next: .None })?
+}
+
+/// The server cuts longer names short, and takes an empty one to mean the whole transaction.
+priv fn point_name(name: str) -> str fails { Error } {
+    let units = std.utf16.utf8_to_utf16(name).len()
+    if units == 0 || units > 32 { fail .Usage("a savepoint's name needs 1 to 32 characters") }
+    name.clone()
+}
+
+priv fn Client.manage(mut c: Client, command: tds.TransactionCommand) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    asked(try tds.write_transaction(mut body, command, c.headers()))?
+    c.request(.TransactionManager, body.view_of())?
+    let _ = c.collect()?
+}

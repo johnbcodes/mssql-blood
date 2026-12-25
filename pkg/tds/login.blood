@@ -1,0 +1,282 @@
+/// LOGIN7 and the messages that can follow it before the server accepts the login.
+namespace tds
+
+/// TDS 7.4, spoken in the clear or over TLS negotiated inside PRELOGIN.
+pub const TDS_7_4: u32 = 0x7400_0004
+/// TDS 8.0, where TLS wraps the whole connection.
+pub const TDS_8_0: u32 = 0x0800_0000
+/// The ALPN name for TDS 8.0.
+pub const TDS_8_ALPN: str = "tds/8.0"
+
+pub const FEATURE_SESSION_RECOVERY: u8 = 0x01
+pub const FEATURE_FED_AUTH: u8 = 0x02
+pub const FEATURE_COLUMN_ENCRYPTION: u8 = 0x04
+pub const FEATURE_GLOBAL_TRANSACTIONS: u8 = 0x05
+pub const FEATURE_AZURE_SQL: u8 = 0x08
+pub const FEATURE_DATA_CLASSIFICATION: u8 = 0x09
+pub const FEATURE_UTF8: u8 = 0x0A
+pub const FEATURE_DNS_CACHING: u8 = 0x0B
+pub const FEATURE_JSON: u8 = 0x0D
+pub const FEATURE_VECTOR: u8 = 0x0E
+pub const FEATURE_ENHANCED_ROUTING: u8 = 0x0F
+pub const FEATURE_USER_AGENT: u8 = 0x10
+priv const FEATURE_END: u8 = 0xFF
+
+pub const FLAGS1_USE_DB: u8 = 0x20
+/// The login fails if its database cannot be opened.
+pub const FLAGS1_INIT_DB_FATAL: u8 = 0x40
+pub const FLAGS1_LANGUAGE_WARNING: u8 = 0x80
+pub const FLAGS2_INIT_LANGUAGE_FATAL: u8 = 0x01
+pub const FLAGS2_ODBC: u8 = 0x02
+pub const FLAGS2_INTEGRATED_SECURITY: u8 = 0x80
+pub const TYPE_READ_ONLY_INTENT: u8 = 0x20
+pub const FLAGS3_CHANGE_PASSWORD: u8 = 0x01
+pub const FLAGS3_USER_INSTANCE: u8 = 0x04
+pub const FLAGS3_FEATURES: u8 = 0x10
+
+priv const DEFAULT_FLAGS1: u8 = FLAGS1_USE_DB | FLAGS1_INIT_DB_FATAL | FLAGS1_LANGUAGE_WARNING
+priv const DEFAULT_FLAGS2: u8 = FLAGS2_INIT_LANGUAGE_FATAL | FLAGS2_ODBC
+
+/// One feature extension: a client's request in LOGIN7, or a server's answer in FEATUREEXTACK.
+@derive(Eq, Show)
+pub struct Feature { pub id: u8, pub data: Vec<u8> = [] }
+
+/// A SQL login or federated-auth login record.
+pub struct Login {
+    pub tds_version: u32 = TDS_7_4,
+    pub packet_size: u32 = 4096,
+    pub client_version: u32 = 0,
+    pub client_pid: u32 = 0,
+    pub connection_id: u32 = 0,
+    pub flags1: u8 = DEFAULT_FLAGS1,
+    pub flags2: u8 = DEFAULT_FLAGS2,
+    pub type_flags: u8 = 0,
+    /// The change-password and features bits are set from the fields below when written.
+    pub flags3: u8 = 0,
+    pub time_zone: i32 = 0,
+    pub lcid: u32 = 0,
+    pub host_name: str = "",
+    pub user_name: str = "",
+    pub password: std.Redacted<str> = std.Redacted.new(""),
+    pub app_name: str = "",
+    pub server_name: str = "",
+    pub library_name: str = "",
+    pub language: str = "",
+    pub database: str = "",
+    pub client_id: [u8; 6] = [0u8; 6],
+    pub sspi: Vec<u8> = [],
+    pub attach_db_file: str = "",
+    pub new_password: std.Redacted<str> = std.Redacted.new(""),
+    pub features: Vec<Feature> = [],
+}
+
+/// The first feature with this id.
+pub fn Login.feature(l: Login, id: u8) -> Option<Feature> {
+    for f in l.features { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+priv const LOGIN_FIXED_LEN: u64 = 94
+priv const LOGIN_MAX_LEN: u64 = 128 * 1024 - 1
+
+/// Swaps the halves of each byte and flips it with 0xA5. This hides nothing: TLS protects logins.
+priv fn scramble(b: u8) -> u8 { ((b >> 4) | (b << 4)) ^ 0xA5 }
+
+priv fn unscramble(b: u8) -> u8 {
+    let x = b ^ 0xA5
+    (x >> 4) | (x << 4)
+}
+
+/// Empty fields say where they would be: SQL Server refuses a login whose host name, the first
+/// field, does not start right after the fixed part.
+priv fn put_field(mut out: std.bytes.Bytes, mut data: std.bytes.Bytes, s: str, hide: bool, what: str) fails { Error } {
+    let units = std.utf16.utf8_to_utf16(s)
+    let at = LOGIN_FIXED_LEN + data.len()
+    // Past the reach of an offset, an empty field needs none.
+    if units.is_empty() && at > 0xFFFF { out.push_u32_le(0); return }
+    if at > 0xFFFF || units.len() > 0xFFFF { fail .TooLong("LOGIN7 has no room for the $what") }
+    out.push_u16_le(at.to_u16())
+    out.push_u16_le(units.len().to_u16())
+    for u in units {
+        let (lo, hi) = (u.to_u8(), (u >> 8).to_u8())
+        data.push_byte(if hide { scramble(lo) } else { lo })
+        data.push_byte(if hide { scramble(hi) } else { hi })
+    }
+}
+
+/// Appends the LOGIN7 message body.
+pub fn Login.write(l: Login, mut out: std.bytes.Bytes) fails { Error } {
+    let rec = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let flags3 = l.flags3 & (0xFF ^ (FLAGS3_CHANGE_PASSWORD | FLAGS3_FEATURES))
+    if l.new_password.expose().len() > 0 { flags3 = flags3 | FLAGS3_CHANGE_PASSWORD }
+    if !l.features.is_empty() { flags3 = flags3 | FLAGS3_FEATURES }
+    rec.push_u32_le(0)
+    rec.push_u32_le(l.tds_version)
+    rec.push_u32_le(l.packet_size)
+    rec.push_u32_le(l.client_version)
+    rec.push_u32_le(l.client_pid)
+    rec.push_u32_le(l.connection_id)
+    rec.push_byte(l.flags1)
+    rec.push_byte(l.flags2)
+    rec.push_byte(l.type_flags)
+    rec.push_byte(flags3)
+    rec.push_u32_le(l.time_zone.to_u32())
+    rec.push_u32_le(l.lcid)
+    put_field(mut rec, mut data, l.host_name, false, "host name")?
+    put_field(mut rec, mut data, l.user_name, false, "user name")?
+    put_field(mut rec, mut data, l.password.expose(), true, "password")?
+    put_field(mut rec, mut data, l.app_name, false, "application name")?
+    put_field(mut rec, mut data, l.server_name, false, "server name")?
+    // The features entry points at a four-byte offset, which points at the features themselves.
+    let features_ptr = data.len()
+    if l.features.is_empty() {
+        rec.push_u32_le(0)
+    } else {
+        let at = LOGIN_FIXED_LEN + features_ptr
+        if at > 0xFFFF { fail .TooLong("LOGIN7 has no room for the features") }
+        rec.push_u16_le(at.to_u16())
+        rec.push_u16_le(4)
+        data.push_u32_le(0)
+    }
+    put_field(mut rec, mut data, l.library_name, false, "library name")?
+    put_field(mut rec, mut data, l.language, false, "language")?
+    put_field(mut rec, mut data, l.database, false, "database")?
+    rec.push_bytes(l.client_id)
+    let sspi_len = l.sspi.len()
+    if sspi_len == 0 {
+        rec.push_u32_le(0)
+    } else {
+        let at = LOGIN_FIXED_LEN + data.len()
+        if at > 0xFFFF { fail .TooLong("LOGIN7 has no room for the SSPI token") }
+        rec.push_u16_le(at.to_u16())
+        rec.push_u16_le(std.num.min(sspi_len, 0xFFFF).to_u16())
+        data.push_bytes(l.sspi)
+    }
+    put_field(mut rec, mut data, l.attach_db_file, false, "database file")?
+    put_field(mut rec, mut data, l.new_password.expose(), true, "new password")?
+    rec.push_u32_le(if sspi_len > 0xFFFF { std.num.min(sspi_len, LOGIN_MAX_LEN).to_u32() } else { 0 })
+    if !l.features.is_empty() {
+        data.put_u32_le(features_ptr, (LOGIN_FIXED_LEN + data.len()).to_u32())
+        write_features(mut data, l.features)?
+    }
+    let total = LOGIN_FIXED_LEN + data.len()
+    if total > LOGIN_MAX_LEN { fail .TooLong("LOGIN7 is $total bytes; the limit is $LOGIN_MAX_LEN") }
+    rec.put_u32_le(0, total.to_u32())
+    out.push_bytes(rec.view_of())
+    out.push_bytes(data.view_of())
+}
+
+priv fn write_features(mut out: std.bytes.Bytes, features: [Feature]) fails { Error } {
+    for f in features {
+        if f.id == FEATURE_END { fail .Protocol("feature id 255 marks the end of the list") }
+        out.push_byte(f.id)
+        let at = out.len()
+        out.push_u32_le(0)
+        out.push_bytes(f.data)
+        seal_u32(mut out, at, "a feature")?
+    }
+    out.push_byte(FEATURE_END)
+}
+
+priv fn login_slice(body: [u8], at: u64, len: u64, what: str) -> [u8] fails { Error } {
+    if at + len > body.len() { fail .Protocol("the LOGIN7 $what points outside the record") }
+    body[at..at + len]
+}
+
+priv fn get_field(mut r: std.bytes.Reader, body: [u8], what: str) -> str fails { Error } {
+    let at = get_u16(mut r)?.to_u64()
+    let units = get_u16(mut r)?.to_u64()
+    if units == 0 { return "" }
+    utf16_strict(login_slice(body, at, units * 2, what)?, "the LOGIN7 $what")?
+}
+
+priv fn get_secret(mut r: std.bytes.Reader, body: [u8], what: str) -> std.Redacted<str> fails { Error } {
+    let at = get_u16(mut r)?.to_u64()
+    let units = get_u16(mut r)?.to_u64()
+    if units == 0 { return std.Redacted.new("") }
+    let clear = [unscramble(b) for b in login_slice(body, at, units * 2, what)?]
+    std.Redacted.new(utf16_strict(clear, "the LOGIN7 $what")?)
+}
+
+/// Reads a whole LOGIN7 message body.
+pub fn Login.read(body: [u8]) -> Login fails { Error } {
+    try { read_login(body)? } catch { e => fail sealed(e, "LOGIN7") }
+}
+
+priv fn read_login(whole: [u8]) -> Login fails { Error } {
+    let r = std.bytes.Reader.new(whole)
+    let total = get_u32(mut r)?.to_u64()
+    if total < LOGIN_FIXED_LEN || total > whole.len() {
+        fail .Protocol("LOGIN7 says it is $total bytes, but ${whole.len()} arrived")
+    }
+    let body = whole[0..total]
+    let l = Login {}
+    l.tds_version = get_u32(mut r)?
+    l.packet_size = get_u32(mut r)?
+    l.client_version = get_u32(mut r)?
+    l.client_pid = get_u32(mut r)?
+    l.connection_id = get_u32(mut r)?
+    l.flags1 = get_u8(mut r)?
+    l.flags2 = get_u8(mut r)?
+    l.type_flags = get_u8(mut r)?
+    l.flags3 = get_u8(mut r)?
+    l.time_zone = get_u32(mut r)?.to_i32()
+    l.lcid = get_u32(mut r)?
+    l.host_name = get_field(mut r, body, "host name")?
+    l.user_name = get_field(mut r, body, "user name")?
+    l.password = get_secret(mut r, body, "password")?
+    l.app_name = get_field(mut r, body, "application name")?
+    l.server_name = get_field(mut r, body, "server name")?
+    let ptr = get_u16(mut r)?.to_u64()
+    let ptr_len = get_u16(mut r)?
+    if l.flags3 & FLAGS3_FEATURES != 0 && ptr_len > 0 {
+        let at = std.bytes.load_u32_le(login_slice(body, ptr, 4, "feature offset")?, 0).to_u64()
+        if at > total { fail .Protocol("the LOGIN7 features start outside the record") }
+        let f = std.bytes.Reader.new(body[at..])
+        l.features = read_features(mut f)?
+    }
+    l.library_name = get_field(mut r, body, "library name")?
+    l.language = get_field(mut r, body, "language")?
+    l.database = get_field(mut r, body, "database")?
+    let id = get_bytes(mut r, 6)?
+    for i in 0..6 { l.client_id[i] = id[i] }
+    let sspi_at = get_u16(mut r)?.to_u64()
+    let sspi_short = get_u16(mut r)?.to_u64()
+    l.attach_db_file = get_field(mut r, body, "database file")?
+    l.new_password = get_secret(mut r, body, "new password")?
+    let sspi_long = get_u32(mut r)?.to_u64()
+    let sspi_len = if sspi_short == 0xFFFF && sspi_long > 0 { sspi_long } else { sspi_short }
+    if sspi_len > 0 { l.sspi = login_slice(body, sspi_at, sspi_len, "SSPI token")?.to_vec() }
+    l
+}
+
+priv fn read_features(mut r: std.bytes.Reader) -> Vec<Feature> fails { Error } {
+    let out: Vec<Feature> = []
+    loop () {
+        let id = get_u8(mut r)?
+        if id == FEATURE_END { break }
+        let n = get_u32(mut r)?.to_u64()
+        out.push(Feature { id, data: get_bytes(mut r, n)?.to_vec() })
+        continue()
+    }
+    out
+}
+
+/// Appends the body of a federated-auth token message. `token` is the access token in UTF-16LE.
+pub fn write_fed_auth_token(mut out: std.bytes.Bytes, token: [u8]) fails { Error } {
+    if token.len() > 0x7FFF_FFFB { fail .TooLong("the access token is over 2 GB") }
+    out.push_u32_le((token.len() + 4).to_u32())
+    out.push_u32_le(token.len().to_u32())
+    out.push_bytes(token)
+}
+
+/// The access token in a federated-auth token message, ignoring any nonce after it.
+pub fn read_fed_auth_token(body: [u8]) -> Vec<u8> fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    try {
+        let _ = get_u32(mut r)?
+        let n = get_u32(mut r)?.to_u64()
+        get_bytes(mut r, n)?.to_vec()
+    } catch { e => fail sealed(e, "the federated-auth token") }
+}

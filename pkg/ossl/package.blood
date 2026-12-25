@@ -1,0 +1,14 @@
+/// `ossl`: TLS over buffers, on the system's OpenSSL 3. Packages using it need `allow_ffi`.
+Package {
+    name: "ossl"
+    version: "0.1.0"
+    caps: []
+    batches: [
+        Batch { name: "ossl", include: ["pkg/ossl/*.blood"], exclude: ["pkg/ossl/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ossl/*_tests.blood"] }
+    ]
+    ffi: Ffi {
+        symbols: ["bossl_*"]
+        linux: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2"], libs: ["ssl", "crypto"] }
+    }
+}

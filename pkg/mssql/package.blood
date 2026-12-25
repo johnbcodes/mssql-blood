@@ -1,0 +1,16 @@
+/// `mssql`: a SQL Server client. Packages using it need `allow_ffi`, for its TLS.
+Package {
+    name: "mssql"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "tds" }
+        Dep { name: "ossl", allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "mssql_mock", allow_ffi: true }]
+    batches: [
+        Batch { name: "mssql", include: ["pkg/mssql/*.blood"], exclude: ["pkg/mssql/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mssql/*_tests.blood"] }
+    ]
+}

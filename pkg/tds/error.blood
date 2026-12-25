@@ -1,0 +1,14 @@
+/// Failures of the wire format.
+namespace tds
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The input ends too early. A retry can only succeed once it holds at least `need` bytes.
+    Incomplete { need: u64 },
+    /// The peer sent bytes the protocol does not allow.
+    Protocol(str),
+    /// A value does not fit the field that carries it.
+    TooLong(str),
+    /// A part of TDS this package does not read or write.
+    Unsupported(str),
+}

@@ -1,0 +1,56 @@
+/// Where to connect, and how.
+namespace mssql
+
+/// How much of the connection TLS protects.
+@derive(Copy, Eq, Show)
+pub enum Encrypt {
+    /// Everything, with TDS 8.0: TLS comes before the first TDS byte. Needs SQL Server
+    /// 2022 on Windows or 2025 on Linux, with a certificate configured.
+    Strict,
+    /// Everything, with TDS 7.4. The servers that lack TLS are refused.
+    On,
+    /// Only the login, so queries and their results can be read and changed on the way. A server
+    /// may insist on `On`.
+    LoginOnly,
+    /// Nothing. The password can be read on the way.
+    Never,
+}
+
+pub struct Config {
+    /// A name or an address.
+    pub host: str,
+    pub port: u16 = 1433,
+    pub user: str,
+    pub password: std.Redacted<str>,
+    /// The login's own default if empty.
+    pub database: str = "",
+    pub encrypt: Encrypt = .On,
+    pub trust: ossl.Trust = .System,
+    /// The name the certificate must carry, where that is not `host`.
+    pub certificate_host: Option<str> = .None,
+    /// Limits everything `connect` does except looking up `host`. Zero waits as long as it takes.
+    pub connect_timeout: std.time.Duration = std.time.nanos(15_000_000_000),
+    /// The first `Client.timeout`.
+    pub timeout: std.time.Duration = std.time.nanos(30_000_000_000),
+    /// The server may choose another.
+    pub packet_size: u32 = 8000,
+    /// Names this program and this machine in the server's views and logs.
+    pub app_name: str = "mssql-blood",
+    pub workstation: str = "",
+    /// The server's name as the login gives it, where a tunnel makes `host` a different one.
+    pub server_name: Option<str> = .None,
+    /// Asks an availability group for a replica that only reads.
+    pub read_only: bool = false,
+    /// The language of messages. The login's own default if empty.
+    pub language: str = "",
+}
+
+priv fn check_config(c: Config) fails { Error } {
+    if c.host.len == 0 { fail .Usage("the host is empty") }
+    if c.port == 0 { fail .Usage("the port is 0") }
+    if c.user.len == 0 { fail .Usage("the user is empty") }
+    let size = c.packet_size.to_u64()
+    if size < tds.MIN_PACKET_SIZE || size > tds.MAX_PACKET_SIZE {
+        fail .Usage("the packet size must be from ${tds.MIN_PACKET_SIZE} to ${tds.MAX_PACKET_SIZE}")
+    }
+}

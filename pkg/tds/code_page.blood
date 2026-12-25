@@ -1,0 +1,187 @@
+/// The code pages that `varchar` text is stored in. The tables come from SQL Server's own
+/// conversions, so text reads here as it does there.
+namespace tds
+
+pub const CODE_PAGE_UTF8: u16 = 65001
+
+/// Pairs are counted by first byte from 0x81 to 0xFE, then by second byte from 0x40 to 0xFE.
+priv const FIRST_LEAD: u64 = 0x81
+priv const FIRST_TRAIL: u64 = 0x40
+priv const TRAILS: u64 = 191
+priv const PAIRS_PER_PAGE: u64 = 126 * TRAILS
+
+/// Fills `out` with characters written as differences: the generator's `pack` tells how. Zeros
+/// mean nothing.
+priv fn unpack(packed: str, mut out: [u16]) {
+    let i: u64 = 0
+    let at: u64 = 0
+    let last: i64 = 0
+    while i < packed.len {
+        let (kind, j) = read_number(packed, i)
+        i = j
+        if kind > 1 {
+            // A zigzag step from the character after the last one.
+            let z = kind.to_i64() - 1
+            last += 1 + (if z % 2 == 0 { z / 2 } else { -(z + 1) / 2 })
+            out[at] = last.to_u16()
+            at += 1
+            continue
+        }
+        let (n, k) = read_number(packed, i)
+        i = k
+        if kind == 0 {
+            for x in 0..n { out[at + x] = (last + 1).to_u16(); last += 1 }
+        }
+        at += n
+    }
+    assert at == out.len()
+}
+
+/// The number at `at` and where the next one starts.
+priv fn read_number(packed: str, at: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let scale: u64 = 1
+    let i = at
+    loop () {
+        let b = packed.byte(i).to_u64()
+        let digit = if b >= 0x61 { b - 61 } else if b == 0x5F { 63 } else if b >= 0x41 { b - 55 } else if b == 0x2D { 62 } else { b - 48 }
+        i += 1
+        n += (digit % 32) * scale
+        if digit < 32 { break }
+        scale *= 32
+        continue()
+    }
+    (n, i)
+}
+
+@budget(max_steps: 2000000)
+priv fn unpack_singles() -> [u16; 2048] { let out = [0u16; 2048]; unpack(PACKED_SINGLES, mut out); out }
+@budget(max_steps: 40000000)
+priv fn unpack_pairs() -> [u16; 96264] { let out = [0u16; 96264]; unpack(PACKED_PAIRS, mut out); out }
+
+/// What bytes 128 to 255 mean on each page. A double-byte page has only its single bytes here.
+priv const SINGLES: [u16; 2048] = unpack_singles()
+/// What pairs mean on each double-byte page.
+priv const PAIRS: [u16; 96264] = unpack_pairs()
+
+/// The way back for the double-byte pages: `block` has, for each page and high byte of a
+/// character, the number of the 256 entries of `pairs` that hold its pairs. Block 0 is empty.
+priv struct Reverse { block: [u16; 1024], pairs: [u16; 124416] }
+
+@budget(max_steps: 60000000)
+priv fn reverse_pairs() -> Reverse {
+    let out = Reverse { block: [0; 1024], pairs: [0; 124416] }
+    let blocks: u64 = 0
+    let skip: u64 = 0
+    for i in 0..PAIRS.len() {
+        let c = PAIRS[i].to_u64()
+        if c == 0 { continue }
+        let page = i / PAIRS_PER_PAGE
+        let rest = i % PAIRS_PER_PAGE
+        let pair = ((FIRST_LEAD + rest / TRAILS) << 8) | (FIRST_TRAIL + rest % TRAILS)
+        let key = (page << 16) | pair
+        while skip < PASSED_OVER.len() && PASSED_OVER[skip].1.to_u64() < key { skip += 1 }
+        if skip < PASSED_OVER.len() && PASSED_OVER[skip].0.to_u64() <= key { continue }
+        let at = page * 256 + (c >> 8)
+        if out.block[at] == 0 {
+            blocks += 1
+            out.block[at] = blocks.to_u16()
+        }
+        out.pairs[out.block[at].to_u64() * 256 + (c & 255)] = pair.to_u16()
+    }
+    assert blocks == PAIR_BLOCKS
+    out
+}
+
+priv const REVERSE: Reverse = reverse_pairs()
+priv const PAIR_BLOCK: [u16; 1024] = REVERSE.block
+priv const PAIR_CODES: [u16; 124416] = REVERSE.pairs
+
+/// Where a page is in the tables. The first four have pairs.
+priv fn page_index(page: u16) -> Option<u64> {
+    match page {
+        932 => .Some(0), 936 => .Some(1), 949 => .Some(2), 950 => .Some(3), 437 => .Some(4), 850 => .Some(5), 874 => .Some(6),
+        n if n >= 1250 && n <= 1258 => .Some(7 + (n - 1250).to_u64()),
+        _ => .None,
+    }
+}
+
+/// The code pages of the sort ids from the first number to the second.
+priv const SORT_PAGES: [(u8, u8, u16); 13] = [
+    (30, 34, 437), (40, 49, 850), (51, 54, 1252), (55, 61, 850), (81, 96, 1250), (105, 108, 1251), (113, 124, 1253),
+    (129, 130, 1254), (137, 138, 1255), (145, 146, 1256), (153, 160, 1257), (183, 186, 1252), (210, 217, 1252),
+]
+
+/// The code page of this collation's `varchar` text, such as 1252, or 65001 for UTF-8. `None` if
+/// the collation is unknown or is only for `nvarchar`.
+pub fn Collation.code_page(c: Collation) -> Option<u16> {
+    if c.is_utf8() { return .Some(CODE_PAGE_UTF8) }
+    // The old collations named SQL_* have a sort id, which counts for more than the LCID: many
+    // of them claim to be US English.
+    for (first, last, page) in SORT_PAGES { if c.sort_id >= first && c.sort_id <= last { return .Some(page) } }
+    match c.lcid() {
+        0x041E => .Some(874),
+        0x0411 | 0x10411 | 0x40411 => .Some(932),
+        0x0804 | 0x20804 => .Some(936),
+        0x0412 | 0x10412 => .Some(949),
+        0x0404 | 0x0C04 | 0x1404 | 0x21404 | 0x30404 => .Some(950),
+        0x0405 | 0x040E | 0x0415 | 0x0418 | 0x041A | 0x041B | 0x041C | 0x0424 | 0x0442 | 0x081A | 0x141A | 0x1040E => .Some(1250),
+        0x0419 | 0x0422 | 0x042F | 0x043F | 0x0444 | 0x046D | 0x0485 | 0x082C | 0x0C1A | 0x201A => .Some(1251),
+        0x0406 | 0x0409 | 0x040A | 0x040B | 0x040C | 0x040F | 0x0414 | 0x0417 | 0x042E | 0x043B | 0x0452 | 0x0462
+        | 0x047A | 0x047C | 0x047E | 0x0483 | 0x083B | 0x085F | 0x0C0A | 0x10407 | 0x10437 => .Some(1252),
+        0x0408 => .Some(1253),
+        0x041F | 0x042C | 0x0443 => .Some(1254),
+        0x040D => .Some(1255),
+        0x0401 | 0x0420 | 0x0429 | 0x0480 | 0x048C => .Some(1256),
+        0x0425 | 0x0426 | 0x0427 | 0x0827 => .Some(1257),
+        0x042A => .Some(1258),
+        _ => .None,
+    }
+}
+
+/// Reads text in a code page. Bytes that mean nothing fail, or become U+FFFD if `lossy`.
+priv fn decode_page(bytes: [u8], page: u16, lossy: bool) -> str fails { Error } {
+    let .Some(index) = page_index(page) else { fail .Unsupported("code page $page") }
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i].to_u64()
+        let c = b
+        let used: u64 = 1
+        if b >= 0x80 {
+            c = SINGLES[index * 128 + b - 0x80].to_u64()
+            if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {
+                c = PAIRS[index * PAIRS_PER_PAGE + (b - FIRST_LEAD) * TRAILS + bytes[i + 1].to_u64() - FIRST_TRAIL].to_u64()
+                used = 2
+            }
+            if c == 0 {
+                if !lossy { fail .Protocol("a text value is not valid in code page $page") }
+                c = 0xFFFD
+            }
+        }
+        std.text.push_scalar(mut out, c.to_u32())
+        i += used
+    }
+    out
+}
+
+/// Writes text in a code page. Characters it lacks fail.
+priv fn encode_page(s: str, page: u16) -> Vec<u8> fails { Error } {
+    let .Some(index) = page_index(page) else { fail .Unsupported("code page $page") }
+    let out: Vec<u8> = []
+    for scalar: u32 in s.chars() {
+        let c = scalar.to_u64()
+        if c < 0x80 { out.push(c.to_u8()); continue }
+        let code: u64 = 0
+        if c <= 0xFFFF {
+            if index < 4 { code = PAIR_CODES[PAIR_BLOCK[index * 256 + (c >> 8)].to_u64() * 256 + (c & 255)].to_u64() }
+            if code == 0 {
+                for b in 0..128 { if SINGLES[index * 128 + b].to_u64() == c { code = 0x80 + b; break } }
+            }
+        }
+        if code == 0 { fail .Unsupported("the character \"${std.text.from_scalar(scalar)}\" in code page $page") }
+        if code > 0xFF { out.push((code >> 8).to_u8()) }
+        out.push((code & 0xFF).to_u8())
+    }
+    out
+}

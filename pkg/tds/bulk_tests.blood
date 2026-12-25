@@ -1,0 +1,77 @@
+namespace tds
+
+test "a bulk load's bytes" {
+    let out = std.bytes.Bytes.new()
+    let columns: Vec<Column> = [
+        Column { name: "n", info: .int(4), flags: 8 },
+        Column { name: "s", info: .nvarchar_max(), flags: 9 },
+        Column { name: "t", info: TypeInfo { id: .Image, len: 0x7FFF_FFFF }, flags: 9 },
+    ]
+    write_bulk_columns(mut out, columns)?
+    let head = out.len()
+    let rows: Vec<Vec<Value>> = [[.Int(7), .Text(.from_str("é")), .Binary([1])], [.Null, .Text(.from_str("")), .Null], [.Null, .Null, .Binary([])]]
+    for row in rows {
+        start_bulk_row(mut out)
+        for i in 0..3 { write_bulk_value(mut out, row[i], columns[i].info)? }
+    }
+    end_bulk_load(mut out)
+    let all = out.into_vec()
+    let columns_as_sent: [u8] = [
+        0x81, 3, 0,
+        0, 0, 0, 0, 8, 0, 0x26, 4, 1, 0x6E, 0,
+        0, 0, 0, 0, 9, 0, 0xE7, 0xFF, 0xFF, 0x09, 0x04, 0xD0, 0x00, 52, 1, 0x73, 0,
+        // A table name of no letters, then the column's.
+        0, 0, 0, 0, 9, 0, 0x22, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 1, 0x74, 0,
+    ]
+    assert all[0..head] == columns_as_sent
+    // The total length of a `max` value is left open.
+    assert all[head..head + 6] == [0xD1, 4, 7, 0, 0, 0]
+    assert all[head + 6..head + 24] == [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 0xE9, 0, 0, 0, 0, 0]
+    assert all[all.len() - 13..] == [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert read_bulk_load(all)? == BulkLoad { columns: columns.clone(), rows: rows.clone() }
+    for n in 0..all.len() - 12 { assert (try read_bulk_load(all[0..n])) is .Err(.Protocol(_)) }
+}
+
+test "a bulk load needs columns" {
+    assert (try write_bulk_columns(mut std.bytes.Bytes.new(), [])) is .Err(.TooLong(_))
+    assert (try read_bulk_load([0xD1])) is .Err(.Protocol(_))
+}
+
+test "decimals fit other types only exactly" {
+    let price = Decimal { negative: true, lo: 1250, precision: 5, scale: 2 }
+    assert price.fitted(5, 2) == .Some(price)
+    assert price.fitted(10, 4) == .Some(.{ negative: true, lo: 125000, precision: 10, scale: 4 })
+    assert price.fitted(3, 1) == .Some(.{ negative: true, lo: 125, precision: 3, scale: 1 })
+    // -12.5 is not whole, and has three digits.
+    assert price.fitted(5, 0) is .None && price.fitted(2, 1) is .None
+    assert price.fitted(39, 2) is .None && price.fitted(2, 3) is .None && price.fitted(0, 0) is .None
+    assert Decimal.fitted(.{ lo: 0, precision: 1, scale: 0 }, 38, 38) == .Some(.{ lo: 0, precision: 38, scale: 38 })
+    assert Decimal.fitted(.{ lo: 99, precision: 2, scale: 0 }, 2, 0) is .Some(_) && Decimal.fitted(.{ lo: 100, precision: 3, scale: 0 }, 2, 0) is .None
+    // 10^37 in full, and one digit too far.
+    let one = Decimal { lo: 1, precision: 1, scale: 0 }
+    let .Some(wide) = one.fitted(38, 37) else { fail Error.Unsupported("decimal") }
+    assert wide.text() == "1.0000000000000000000000000000000000000"
+    assert wide.fitted(1, 0) == .Some(one)
+    assert one.fitted(38, 38) is .None
+}
+
+test "a decimal survives a wider type" (seed: u64, mut t: std.Tape) {
+    let d = Decimal { negative: t.pick(2) == 1, hi: t.pick(1 << 40), lo: t.pick(1 << 63) * 2 + t.pick(2), precision: 38, scale: t.pick(6).to_u8() }
+    let more = d.scale + t.pick(4).to_u8()
+    if d.fitted(38, more) is .Some(w) {
+        assert w.fitted(38, d.scale) == .Some(d)
+        assert std.text.starts_with(w.text(), d.text())
+    } else { assert more > d.scale }
+}
+
+test "any bytes can be read as a bulk load" (seed: u64, mut t: std.Tape) {
+    // A valid beginning gets further than noise alone.
+    let out = std.bytes.Bytes.new()
+    write_bulk_columns(mut out, [Column { name: "a", info: .int(4) }, Column { name: "b", info: .nvarchar_max() }, Column { name: "c", info: TypeInfo { id: .Image, len: 9 } }])?
+    let bytes = out.into_vec()
+    let changes = t.pick(3)
+    for _i in 0..changes { let at = t.pick(bytes.len()); bytes[at] = t.pick(256).to_u8() }
+    for _i in 0..t.pick(60) { bytes.push(if t.pick(4) == 0 { TOK_ROW } else { t.pick(256).to_u8() }) }
+    let r: Result<BulkLoad, Error> = try read_bulk_load(bytes)
+    if r is .Err(e) { assert !(e is .Incomplete { .. }) }
+}

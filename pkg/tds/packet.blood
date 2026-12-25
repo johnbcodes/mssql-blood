@@ -1,0 +1,206 @@
+/// Packet framing: an 8-byte header on every packet, and messages split across packets.
+namespace tds
+
+pub const HEADER_LEN: u64 = 8
+pub const DEFAULT_PACKET_SIZE: u64 = 4096
+pub const MIN_PACKET_SIZE: u64 = 512
+pub const MAX_PACKET_SIZE: u64 = 32767
+
+pub const STATUS_END: u8 = 0x01
+pub const STATUS_IGNORE: u8 = 0x02
+pub const STATUS_RESET: u8 = 0x08
+pub const STATUS_RESET_KEEP_TRANSACTION: u8 = 0x10
+
+@derive(Copy, Eq, Show)
+pub enum PacketType {
+    SqlBatch,
+    RpcRequest,
+    TabularResult,
+    Attention,
+    BulkLoad,
+    FedAuthToken,
+    TransactionManager,
+    Login7,
+    Sspi,
+    Prelogin,
+}
+
+pub fn PacketType.to_u8(t: PacketType) -> u8 {
+    match t {
+        .SqlBatch => 0x01,
+        .RpcRequest => 0x03,
+        .TabularResult => 0x04,
+        .Attention => 0x06,
+        .BulkLoad => 0x07,
+        .FedAuthToken => 0x08,
+        .TransactionManager => 0x0E,
+        .Login7 => 0x10,
+        .Sspi => 0x11,
+        .Prelogin => 0x12,
+    }
+}
+
+pub fn PacketType.from_u8(b: u8) -> Option<PacketType> {
+    match b {
+        0x01 => .Some(.SqlBatch),
+        0x03 => .Some(.RpcRequest),
+        0x04 => .Some(.TabularResult),
+        0x06 => .Some(.Attention),
+        0x07 => .Some(.BulkLoad),
+        0x08 => .Some(.FedAuthToken),
+        0x0E => .Some(.TransactionManager),
+        0x10 => .Some(.Login7),
+        0x11 => .Some(.Sspi),
+        0x12 => .Some(.Prelogin),
+        _ => .None,
+    }
+}
+
+/// What a request asks the server to do with session state before running.
+@derive(Copy, Eq, Show)
+pub enum Reset { Keep, Reset, ResetKeepTransaction }
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub kind: PacketType,
+    pub status: u8,
+    /// Packet length, header included.
+    pub len: u16,
+    pub spid: u16 = 0,
+    pub packet_id: u8 = 0,
+    pub window: u8 = 0,
+}
+
+pub fn Header.is_end(h: Header) -> bool { h.status & STATUS_END != 0 }
+
+pub fn Header.write(h: Header, mut out: std.bytes.Bytes) {
+    out.push_byte(h.kind.to_u8())
+    out.push_byte(h.status)
+    out.push_u16_be(h.len)
+    out.push_u16_be(h.spid)
+    out.push_byte(h.packet_id)
+    out.push_byte(h.window)
+}
+
+/// Reads one header. An unknown type or a length below 8 fails `Protocol`.
+pub fn Header.read(mut r: std.bytes.Reader) -> Header fails { Error } {
+    let raw = get_u8(mut r)?
+    let .Some(kind) = PacketType.from_u8(raw) else { fail .Protocol("unknown packet type $raw") }
+    let status = get_u8(mut r)?
+    let len = get_u16_be(mut r)?
+    if len.to_u64() < HEADER_LEN { fail .Protocol("packet length $len is shorter than its header") }
+    let spid = get_u16_be(mut r)?
+    let packet_id = get_u8(mut r)?
+    let window = get_u8(mut r)?
+    Header { kind, status, len, spid, packet_id, window }
+}
+
+/// Appends `body` to `out` as one message, in packets of at most `packet_size` bytes. Packet ids
+/// count from 1 and wrap. An empty body is one bare header, which is how Attention is sent.
+/// `packet_size` is clamped to the range TDS allows.
+pub fn write_message(mut out: std.bytes.Bytes, kind: PacketType, body: [u8], packet_size: u64, reset: Reset) {
+    let _ = write_packets(mut out, kind, body, packet_size, reset, 1, true)
+}
+
+/// Appends part of a message, for one sent in stages. Packet ids start at `first_id`, and only a
+/// part with `end` set finishes the message. Returns the id the next part starts at.
+pub fn write_packets(
+    mut out: std.bytes.Bytes, kind: PacketType, body: [u8], packet_size: u64, reset: Reset, first_id: u8, end: bool,
+) -> u8 {
+    let room = std.num.max(MIN_PACKET_SIZE, std.num.min(packet_size, MAX_PACKET_SIZE)) - HEADER_LEN
+    let first: u8 = match reset {
+        .Keep => 0,
+        .Reset => STATUS_RESET,
+        .ResetKeepTransaction => STATUS_RESET_KEEP_TRANSACTION,
+    }
+    loop (at: u64 = 0, id: u8 = first_id, status: u8 = first) {
+        let n = std.num.min(room, body.len() - at)
+        let last = at + n == body.len()
+        let mark: u8 = if last && end { STATUS_END } else { 0 }
+        Header { kind, status: status | mark, len: (n + HEADER_LEN).to_u16(), packet_id: id }.write(mut out)
+        out.push_bytes(body[at..at + n])
+        if last { break id.wrapping_add(1) }
+        continue(at + n, id.wrapping_add(1), 0)
+    }
+}
+
+@derive(Eq, Show)
+pub struct Packet { pub header: Header, pub payload: Vec<u8> }
+
+/// Cuts a byte stream into packets. Push whatever arrives, then call `next` until it is empty.
+pub struct PacketReader { priv buf: std.bytes.Bytes }
+
+pub fn PacketReader.new() -> PacketReader { PacketReader { buf: std.bytes.Bytes.new() } }
+
+pub fn PacketReader.push(mut p: PacketReader, bytes: [u8]) { p.buf.push_bytes(bytes) }
+
+/// Bytes pushed but not yet returned.
+pub fn PacketReader.pending(p: PacketReader) -> u64 { p.buf.len() }
+
+pub fn PacketReader.next(mut p: PacketReader) -> Option<Packet> fails { Error } {
+    if p.buf.len() < HEADER_LEN { return .None }
+    let r = std.bytes.Reader.new(p.buf.view_of())
+    let header = Header.read(mut r)?
+    let total = header.len.to_u64()
+    if p.buf.len() < total { return .None }
+    let payload = p.buf.view_range(HEADER_LEN, total).to_vec()
+    p.buf.consume(total)
+    .Some(Packet { header, payload })
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: PacketType,
+    pub reset: Reset = .Keep,
+    pub body: Vec<u8> = [],
+    /// The sender gave up on the message with the ignore bit. The body may be cut short and must
+    /// not be run, but a server still answers it.
+    pub withdrawn: bool = false,
+}
+
+/// Joins packets into whole messages, up to `limit` body bytes each.
+pub struct MessageReader {
+    priv packets: PacketReader,
+    priv body: std.bytes.Bytes,
+    priv open: Option<(PacketType, Reset)>,
+    priv limit: u64,
+}
+
+pub fn MessageReader.new(limit: u64) -> MessageReader {
+    MessageReader { packets: PacketReader.new(), body: std.bytes.Bytes.new(), open: .None, limit }
+}
+
+pub fn MessageReader.push(mut m: MessageReader, bytes: [u8]) { m.packets.push(bytes) }
+
+/// True between messages, when the stream may end cleanly.
+pub fn MessageReader.is_idle(m: MessageReader) -> bool {
+    m.open is .None && m.packets.pending() == 0
+}
+
+pub fn MessageReader.next(mut m: MessageReader) -> Option<Message> fails { Error } {
+    while m.packets.next()? is .Some(p) {
+        let h = p.header
+        let (kind, reset) = match m.open {
+            .Some((kind, reset)) => {
+                if kind != h.kind { fail .Protocol("a $kind message continues with a ${h.kind} packet") }
+                (kind, reset)
+            }
+            .None => (h.kind, reset_of(h.status)?),
+        }
+        m.open = .Some((kind, reset))
+        if m.body.len() + p.payload.len() > m.limit { fail .TooLong("$kind message is over ${m.limit} bytes") }
+        m.body.push_bytes(p.payload)
+        if !h.is_end() { continue }
+        m.open = .None
+        let body = std.mem.replace(mut m.body, std.bytes.Bytes.new()).into_vec()
+        return .Some(Message { kind, reset, body, withdrawn: h.status & STATUS_IGNORE != 0 })
+    }
+    .None
+}
+
+priv fn reset_of(status: u8) -> Reset fails { Error } {
+    let plain = status & STATUS_RESET != 0
+    let keep = status & STATUS_RESET_KEEP_TRANSACTION != 0
+    if plain && keep { fail .Protocol("both connection reset bits are set") }
+    if plain { .Reset } else if keep { .ResetKeepTransaction } else { .Keep }
+}

@@ -1,0 +1,160 @@
+/// PRELOGIN: the option exchange before TLS and login. Client and server send the same shape.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum Encryption { Off, On, NotSupported, Required }
+
+pub fn Encryption.to_u8(e: Encryption) -> u8 {
+    match e { .Off => 0, .On => 1, .NotSupported => 2, .Required => 3 }
+}
+
+pub fn Encryption.from_u8(b: u8) -> Option<Encryption> {
+    match b {
+        0 => .Some(.Off),
+        1 => .Some(.On),
+        2 => .Some(.NotSupported),
+        3 => .Some(.Required),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Version { pub major: u8 = 0, pub minor: u8 = 0, pub build: u16 = 0, pub sub_build: u16 = 0 }
+
+/// Ids a client sends so its connection can be found in server traces.
+@derive(Copy, Eq)
+pub struct TraceId { pub connection: std.Uuid, pub activity: std.Uuid, pub sequence: u32 }
+
+/// Options left at `None` are not sent.
+@derive(Eq)
+pub struct Prelogin {
+    pub version: Version = .{},
+    pub encryption: Option<Encryption> = .None,
+    /// A client sends the instance name and a NUL; a server answers one byte, 0 for a match.
+    pub instance: Option<Vec<u8>> = .None,
+    pub thread_id: Option<u32> = .None,
+    pub mars: Option<bool> = .None,
+    pub trace_id: Option<TraceId> = .None,
+    pub fed_auth_required: Option<bool> = .None,
+    pub nonce: Option<[u8; 32]> = .None,
+}
+
+priv const OPT_VERSION: u8 = 0
+priv const OPT_ENCRYPTION: u8 = 1
+priv const OPT_INSTANCE: u8 = 2
+priv const OPT_THREAD_ID: u8 = 3
+priv const OPT_MARS: u8 = 4
+priv const OPT_TRACE_ID: u8 = 5
+priv const OPT_FED_AUTH: u8 = 6
+priv const OPT_NONCE: u8 = 7
+priv const OPT_END: u8 = 0xFF
+
+priv fn flag(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+/// Appends the message body.
+pub fn Prelogin.write(p: Prelogin, mut out: std.bytes.Bytes) fails { Error } {
+    let data = std.bytes.Bytes.new()
+    // Each entry: option id, then where its data ends.
+    let ends: Vec<(u8, u64)> = []
+    data.push_byte(p.version.major)
+    data.push_byte(p.version.minor)
+    data.push_u16_be(p.version.build)
+    data.push_u16_be(p.version.sub_build)
+    ends.push((OPT_VERSION, data.len()))
+    if p.encryption is .Some(e) {
+        data.push_byte(e.to_u8())
+        ends.push((OPT_ENCRYPTION, data.len()))
+    }
+    if p.instance is .Some(name) {
+        data.push_bytes(name)
+        ends.push((OPT_INSTANCE, data.len()))
+    }
+    if p.thread_id is .Some(id) {
+        data.push_u32_be(id)
+        ends.push((OPT_THREAD_ID, data.len()))
+    }
+    if p.mars is .Some(on) {
+        data.push_byte(flag(on))
+        ends.push((OPT_MARS, data.len()))
+    }
+    if p.trace_id is .Some(t) {
+        put_guid(mut data, t.connection)
+        put_guid(mut data, t.activity)
+        data.push_u32_le(t.sequence)
+        ends.push((OPT_TRACE_ID, data.len()))
+    }
+    if p.fed_auth_required is .Some(on) {
+        data.push_byte(flag(on))
+        ends.push((OPT_FED_AUTH, data.len()))
+    }
+    if p.nonce is .Some(n) {
+        data.push_bytes(n)
+        ends.push((OPT_NONCE, data.len()))
+    }
+    let base = ends.len() * 5 + 1
+    if base + data.len() > 0xFFFF { fail .TooLong("PRELOGIN is over 65535 bytes") }
+    let start = 0u64
+    for (id, end) in ends {
+        out.push_byte(id)
+        out.push_u16_be((base + start).to_u16())
+        out.push_u16_be((end - start).to_u16())
+        start = end
+    }
+    out.push_byte(OPT_END)
+    out.push_bytes(data.view_of())
+}
+
+/// Reads a whole message body. Unknown options are skipped; offsets are followed and checked.
+pub fn Prelogin.read(body: [u8]) -> Prelogin fails { Error } {
+    try { read_prelogin(body)? } catch { e => fail sealed(e, "PRELOGIN") }
+}
+
+priv fn read_prelogin(body: [u8]) -> Prelogin fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let p = Prelogin {}
+    loop () {
+        let id = get_u8(mut r)?
+        if id == OPT_END { break }
+        let at = get_u16_be(mut r)?.to_u64()
+        let len = get_u16_be(mut r)?.to_u64()
+        if at + len > body.len() { fail .Protocol("PRELOGIN option $id points outside the message") }
+        let d = std.bytes.Reader.new(body[at..at + len])
+        match id {
+            OPT_VERSION => {
+                p.version = Version {
+                    major: get_u8(mut d)?, minor: get_u8(mut d)?, build: get_u16_be(mut d)?, sub_build: get_u16_be(mut d)?,
+                }
+            }
+            OPT_ENCRYPTION => {
+                let raw = get_u8(mut d)?
+                let .Some(e) = Encryption.from_u8(raw) else { fail .Protocol("unknown PRELOGIN encryption value $raw") }
+                p.encryption = .Some(e)
+            }
+            OPT_INSTANCE => { p.instance = .Some(rest_of(d).to_vec()) }
+            // A server answers with this option present but empty.
+            OPT_THREAD_ID => { if len > 0 { p.thread_id = .Some(get_u32_be(mut d)?) } }
+            OPT_MARS => { if len > 0 { p.mars = .Some(get_u8(mut d)? == 1) } }
+            OPT_TRACE_ID => {
+                if len > 0 {
+                    p.trace_id = .Some(TraceId {
+                        connection: get_guid(get_bytes(mut d, 16)?),
+                        activity: get_guid(get_bytes(mut d, 16)?),
+                        sequence: get_u32(mut d)?,
+                    })
+                }
+            }
+            OPT_FED_AUTH => { if len > 0 { p.fed_auth_required = .Some(get_u8(mut d)? == 1) } }
+            OPT_NONCE => {
+                if len > 0 {
+                    let n = [0u8; 32]
+                    let src = get_bytes(mut d, 32)?
+                    for i in 0..32 { n[i] = src[i] }
+                    p.nonce = .Some(n)
+                }
+            }
+            _ => {}
+        }
+        continue()
+    }
+    p
+}

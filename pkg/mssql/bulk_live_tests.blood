@@ -1,0 +1,178 @@
+/// Bulk copy against a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+priv fn wide(s: str) -> tds.Value { .Text(.from_str(s)) }
+
+/// The first value of the first row, as a number.
+priv fn count_of(mut c: Client, sql: str) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if one(c.batch(sql)?) is .Int(n) { n } else { fail .Protocol("not an int: $sql") }
+}
+
+@tag("live") test "live: a bulk copy of every type" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let columns = "a bit, b tinyint, c smallint, d int, e bigint, f real, g float, h decimal(5, 2), i decimal(38, 10), j numeric(18, 0), k smallmoney, l money, m date, n time(0), o time(7), p datetime2(3), q datetime2(7), r datetimeoffset(5), s smalldatetime, t datetime, u uniqueidentifier, v char(5), w varchar(20), x varchar(max), y nchar(5), z nvarchar(20), aa nvarchar(max), ab binary(4), ac varbinary(20), ad varbinary(max), ae text, af ntext, ag image, ah xml, ai sql_variant, aj hierarchyid, ak geography, al varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8"
+        let values = "1, 255, -32768, -2147483648, -9223372036854775808, -1.5, 1e300, -123.45, 1234567890123456789012345678.0123456789, -999999999999999999, -214748.3648, 922337203685477.5807, '9999-12-31', '23:59:59', '23:59:59.9999999', '2024-02-29 12:34:56.789', '0001-01-01', '2024-02-29 12:34:56.78901 +05:30', '2079-06-06 23:59', '9999-12-31 23:59:59.997', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 'ab', 'é€', REPLICATE(CAST('é' AS varchar(max)), 100000), N'ł', N'żółć 🦀', REPLICATE(CAST(N'日本' AS nvarchar(max)), 100000), 0x01, 0x0102, CAST(REPLICATE(CAST('x' AS varchar(max)), 300000) AS varbinary(max)), 'é', N'ł', 0x0102, N'<a b=\"ł\">é</a>', CAST(1.50 AS decimal(5, 2)), '/1/2/', geography::Point(47, -122, 4326), N'ł🦀'"
+        // The same table twice: every column nullable, and none.
+        let strict: Vec<str> = []
+        for x in std.text.split(std.text.replace(columns, "(38, 10)", "(38;10)"), ", ") { strict.push(x.clone()) }
+        let not_null = std.text.replace(std.text.replace(std.text.join(strict, " NOT NULL, "), "decimal(5 NOT NULL, 2)", "decimal(5, 2)"), "numeric(18 NOT NULL, 0)", "numeric(18, 0)")
+        for (definition, rows) in [(columns.clone(), "($values), (${std.text.join(["NULL" for _i in 0..38], ", ")})"), ("${std.text.replace(not_null, "(38;10)", "(38, 10)")} NOT NULL", "($values)")] {
+            let _ = c.batch("DROP TABLE IF EXISTS #from, #to; CREATE TABLE #from ($definition); CREATE TABLE #to ($definition); INSERT #from VALUES $rows")?
+            let source = c.batch("SELECT * FROM #from")?.sets[0].rows.clone()
+            assert c.bulk_copy("#to", .{}, source)? == source.len()
+            assert c.batch("SELECT * FROM #to")?.sets[0].rows == source
+            // The server cannot compare these types until they are something else.
+            let compared = "a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, CAST(v AS varbinary(5)), CAST(w AS varbinary(20)), CAST(x AS varbinary(max)), CAST(y AS varbinary(10)), CAST(z AS varbinary(40)), CAST(aa AS varbinary(max)), ab, ac, ad, CAST(CAST(ae AS varchar(max)) AS varbinary(max)), CAST(CAST(af AS nvarchar(max)) AS varbinary(max)), CAST(ag AS varbinary(max)), CAST(ah AS nvarchar(max)), ai, SQL_VARIANT_PROPERTY(ai, 'Scale'), aj, CAST(ak AS varbinary(max)), CAST(al AS varbinary(20))"
+            assert count_of(mut c, "SELECT COUNT(*) FROM (SELECT $compared FROM #from INTERSECT SELECT $compared FROM #to) x (${std.text.join(["c$i" for i in 0..39], ", ")})")? == source.len().to_i32()
+        }
+    }
+}
+
+@tag("live") test "live: a bulk copy of json and vectors" {
+    provide { Real } {
+        if major()? < 17 { return }
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE TABLE #from (j json, v vector(3)); CREATE TABLE #to (j json, v vector(3)); INSERT #from VALUES (N'{\"a\":\"é🦀\"}', '[1, -2.5, 3]'), (NULL, NULL)")?
+        let source = c.batch("SELECT * FROM #from")?.sets[0].rows.clone()
+        assert c.bulk_copy("#to", .{}, source)? == 2
+        assert c.batch("SELECT * FROM #to")?.sets[0].rows == source
+        assert c.bulk_copy("#to", .{ columns: ["j"] }, [[wide("[1]")]])? == 1
+        assert count_of(mut c, "SELECT COUNT(*) FROM #to WHERE CAST(j AS nvarchar(max)) = N'[1]'")? == 1
+    }
+}
+
+@tag("live") test "live: bulk copied text keeps its letters in every collation" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        for (collation, text) in [
+            ("Japanese_90_CI_AS", "日本ｱ"), ("SQL_Latin1_General_CP437_CI_AS", "é█"), ("SQL_Latin1_General_CP1253_CI_AS", "Ωμέγα"), ("Cyrillic_General_CI_AS", "Привет"),
+            ("Chinese_PRC_CI_AS", "中文€"), ("Hebrew_CI_AS", "שלום"), ("Latin1_General_100_CI_AS_SC_UTF8", "żółć 🦀"), ("SQL_Latin1_General_CP1_CI_AS", "é€"),
+        ] {
+            // `text` cannot be UTF-8.
+            let old = if std.text.ends_with(collation, "UTF8") { "varchar(max)" } else { "text" }
+            let _ = c.batch("DROP TABLE IF EXISTS #t; CREATE TABLE #t (a varchar(30) COLLATE $collation, b char(20) COLLATE $collation, n int, c varchar(max) COLLATE $collation, d $old COLLATE $collation)")?
+            assert c.bulk_copy("#t", .{}, [[wide(text), wide(text), .Int(1), wide(text), wide(text)]])? == 1
+            let row = c.batch("SELECT CAST(a AS nvarchar(30)), RTRIM(CAST(b AS nvarchar(30))), CAST(c AS nvarchar(30)), CAST(CAST(d AS varchar(max)) AS nvarchar(30)) FROM #t")?.sets[0].rows[0].clone()
+            for v in row { assert text_of(v) == text }
+        }
+        assert (try c.bulk_copy("#t", .{ columns: ["a"] }, [[wide("日")]])) is .Err(.Usage(_))
+    }
+}
+
+@tag("live") test "live: a failed batch leaves nothing, and those before it stay" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("CREATE TABLE #t (n int PRIMARY KEY)")?
+        let rows: Vec<Vec<tds.Value>> = [[.Int(i.to_i32())] for i in 0..50000]
+        rows.push([.Int(45000)])
+        assert (try c.bulk_copy("#t", .{ batch_rows: 20000 }, rows)) is .Err(e) && e.number() == .Some(2627)
+        assert c.copied == 40000 && count_of(mut c, "SELECT COUNT(*) FROM #t")? == 40000
+        // Without batches it is all or nothing.
+        let _ = c.batch("TRUNCATE TABLE #t")?
+        assert (try c.bulk_copy("#t", .{}, rows)) is .Err(_)
+        assert c.copied == 0 && count_of(mut c, "SELECT COUNT(*) FROM #t")? == 0
+        // Given up halfway, with much of it sent.
+        let _ = c.start_bulk("#t", .{ batch_rows: 150000 })?
+        for i in 0..290000 { c.bulk_row([.Int(i.to_i32())])? }
+        c.cancel()?
+        assert c.copied == 150000 && count_of(mut c, "SELECT COUNT(*) FROM #t")? == 150000
+        // A transaction around it has the last word.
+        c.begin(.ReadCommitted)?
+        assert c.bulk_copy("#t", .{ batch_rows: 1 }, [[.Int(-1)], [.Int(-2)]])? == 2
+        c.rollback()?
+        assert count_of(mut c, "SELECT COUNT(*) FROM #t")? == 150000
+    }
+}
+
+@tag("live") test "live: bulk copy options" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("DROP TABLE IF EXISTS mssql_blood_bulk, mssql_blood_log; CREATE TABLE mssql_blood_log (n int); CREATE TABLE mssql_blood_bulk (id int IDENTITY(10, 1), n int NOT NULL DEFAULT 7, m int DEFAULT 8, twice AS (n * 2), v rowversion, CHECK (n < 100))")?
+        let _ = c.batch("CREATE TRIGGER mssql_blood_trigger ON mssql_blood_bulk AFTER INSERT AS INSERT mssql_blood_log SELECT n FROM inserted UNION ALL SELECT n FROM inserted")?
+        let table = "dbo.mssql_blood_bulk"
+        assert [x.name.clone() for x in c.start_bulk(table, .{})?] == ["n", "m"]
+        c.bulk_row([.Null, .Null])?
+        // Nobody checks this one.
+        c.bulk_row([.Int(100), .Int(1)])?
+        assert c.finish_bulk()? == 2
+        assert c.bulk_copy(table, .{ keep_identity: true, keep_nulls: true, fire_triggers: true, lock_table: true }, [[.Int(3), .Int(5), .Null]])? == 1
+        assert c.bulk_copy(table, .{ columns: ["m"] }, [[.Int(9)]])? == 1
+        let r = c.batch("SELECT id, n, m FROM mssql_blood_bulk ORDER BY id")?
+        assert r.sets[0].rows == [[.Int(3), .Int(5), .Null], [.Int(10), .Int(7), .Int(8)], [.Int(11), .Int(100), .Int(1)], [.Int(12), .Int(7), .Int(9)]]
+        assert count_of(mut c, "SELECT COUNT(*) FROM mssql_blood_log WHERE n = 5")? == 2 && count_of(mut c, "SELECT COUNT(*) FROM mssql_blood_log")? == 2
+        assert (try c.bulk_copy(table, .{ check_constraints: true }, [[.Int(100), .Int(1)]])) is .Err(e) && e.number() == .Some(547)
+        assert (try c.bulk_copy(table, .{ keep_nulls: true }, [[.Null, .Int(1)]])) is .Err(e) && e.number() == .Some(515)
+        assert (try c.bulk_copy(table, .{ columns: ["nobody"] }, [])) is .Err(e) && e.number() == .Some(207)
+        assert (try c.bulk_copy("nowhere", .{}, [])) is .Err(e) && e.number() == .Some(208)
+        for name in ["twice", "v", "id"] { assert (try c.bulk_copy(table, .{ columns: [name.clone()] }, [])) is .Err(.Usage(_)) }
+        let _ = c.batch("DROP TABLE mssql_blood_bulk, mssql_blood_log; CREATE TABLE #u (n int PRIMARY KEY WITH (IGNORE_DUP_KEY = ON))")?
+        assert c.bulk_copy("#u", .{}, [[.Int(1)], [.Int(1)], [.Int(2)]])? == 2
+    }
+}
+
+@tag("live") test "live: bulk copy finds tables by any name" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("DROP DATABASE IF EXISTS [mssql blood.names]; CREATE DATABASE [mssql blood.names] COLLATE Japanese_90_CI_AS")?
+        let _ = c.batch("CREATE TABLE [mssql blood.names].dbo.[odd.]] 'name'] ([a]], b] varchar(9), [select] int)")?
+        let _ = c.batch("USE [mssql blood.names]; EXEC('CREATE VIEW dbo.seen AS SELECT * FROM [odd.]] ''name'']'); EXEC('CREATE SYNONYM dbo.other FOR [odd.]] ''name'']'); USE master")?
+        for name in ["[mssql blood.names].dbo.[odd.]] 'name']", "\"mssql blood.names\"..\"odd.] 'name'\"", "[mssql blood.names].dbo.seen", "[mssql blood.names].dbo.other"] {
+            assert c.bulk_copy(name, .{ columns: ["select", "a], b"] }, [[.Int(1), wide("日本")]])? == 1
+        }
+        assert count_of(mut c, "SELECT COUNT(*) FROM [mssql blood.names].dbo.seen WHERE [a]], b] = N'日本'")? == 4
+        let _ = c.batch("DROP DATABASE [mssql blood.names]")?
+    }
+}
+
+@tag("live") test "live: a bulk copy that waits too long" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let other = connect(config)?
+        defer other.close()
+        let _ = c.batch("DROP TABLE IF EXISTS mssql_blood_slow; CREATE TABLE mssql_blood_slow (n int)")?
+        let _ = c.start_bulk("mssql_blood_slow", .{})?
+        c.bulk_row([.Int(1)])?
+        other.begin(.ReadCommitted)?
+        let _ = other.batch("INSERT mssql_blood_slow WITH (TABLOCKX) VALUES (0)")?
+        c.timeout = std.time.millis(300)
+        assert (try c.finish_bulk()) is .Err(.Timeout) && c.is_open()
+        other.commit()?
+        c.timeout = std.time.millis(0)
+        assert count_of(mut c, "SELECT COUNT(*) FROM mssql_blood_slow")? == 1
+        assert c.bulk_copy("mssql_blood_slow", .{}, [[.Int(2)]])? == 1
+        let _ = c.batch("DROP TABLE mssql_blood_slow")?
+    }
+}
+
+@tag("live") test "live: a bulk copy into views and graph tables" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("DROP VIEW IF EXISTS mssql_blood_view; DROP TABLE IF EXISTS mssql_blood_edge, mssql_blood_node, mssql_blood_base; CREATE TABLE mssql_blood_base (id int IDENTITY, n int, f float, twice AS (n * 2)); CREATE TABLE mssql_blood_node (n int) AS NODE; CREATE TABLE mssql_blood_edge (w int) AS EDGE")?
+        let _ = c.batch("CREATE VIEW mssql_blood_view AS SELECT id, n, twice, n + 1 AS more, f FROM mssql_blood_base")?
+        assert c.bulk_copy("mssql_blood_view", .{}, [[.Int(1), .Real(0.5)]])? == 1
+        // The server refuses this number, and the connection lives on.
+        assert (try c.bulk_copy("mssql_blood_view", .{}, [[.Int(1), .Float(0.0 / 0.0)]])) is .Err(.Server(_))
+        assert c.bulk_copy("mssql_blood_node", .{}, [[.Int(1)], [.Int(2)]])? == 2
+        let ids = c.batch("SELECT $$node_id FROM mssql_blood_node ORDER BY n")?.sets[0].rows.clone()
+        assert c.bulk_copy("mssql_blood_edge", .{}, [[ids[0][0].clone(), ids[1][0].clone(), .Int(9)]])? == 1
+        assert count_of(mut c, "SELECT a.n * 100 + e.w * 10 + b.n FROM mssql_blood_node a, mssql_blood_edge e, mssql_blood_node b WHERE MATCH(a-(e)->b)")? == 192
+        let _ = c.batch("DROP VIEW mssql_blood_view; DROP TABLE mssql_blood_edge, mssql_blood_node, mssql_blood_base")?
+    }
+}

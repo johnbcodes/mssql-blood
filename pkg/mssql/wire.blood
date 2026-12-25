@@ -1,0 +1,195 @@
+/// A socket that carries TDS packets, through TLS or not. Every wait has a deadline and ends when
+/// the task's scope is cancelled.
+namespace mssql
+
+priv const READS: u8 = 1
+priv const WRITES: u8 = 2
+/// How much of an answer may pile up while a request is still being sent.
+priv const READ_AHEAD: u64 = 1024 * 1024
+priv const READ_CHUNK: u64 = 65536
+
+priv linear struct Wire {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    /// Prepared when the settings allow TLS, and in use while `secure` is true.
+    tls: Option<ossl.Tls>,
+    secure: bool = false,
+    watched: u8 = READS,
+    /// Bytes as they arrived.
+    raw: std.bytes.Bytes,
+    /// Bytes ready to go.
+    tx: std.bytes.Bytes,
+    packets: tds.PacketReader,
+    /// The server has said that nothing follows.
+    ended: bool = false,
+}
+
+priv fn wire_close(move w: Wire) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+    let Wire { fd, poller, tls, .. } = move w
+    if move tls is .Some(t) { t.close() }
+    let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The moment `d` from now, or `None` for no limit when `d` is zero.
+priv fn deadline_in(d: std.time.Duration) -> Option<u64> needs { std.sys.Clock } {
+    if d.ns <= 0 { .None } else { .Some(std.sys.Clock.now().saturating_add(d.ns.to_u64())) }
+}
+
+/// The time left, or a failure once there is none.
+priv fn left_until(deadline: Option<u64>) -> Option<u64> needs { std.sys.Clock } fails { Error } {
+    let .Some(end) = deadline else { return .None }
+    let now = std.sys.Clock.now()
+    if now >= end { fail .Timeout }
+    .Some(end - now)
+}
+
+priv fn interest_in(watched: u8) -> std.sys.Interest {
+    match watched {
+        READS => .of(.Readable),
+        WRITES => .of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+}
+
+/// Sleeps until the socket is ready for one of `wanted`.
+priv fn wire_wait(mut w: Wire, wanted: u8, deadline: Option<u64>) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if w.watched != wanted {
+        sys(try std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), .{ raw: 0 }, interest_in(wanted)))?
+        w.watched = wanted
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while events.is_empty() {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let left = left_until(deadline)?
+        let _ = sys(try std.sys.Poll.wait(mut w.poller, mut events, left))?
+    }
+}
+
+/// Sends what the socket takes for now.
+priv fn wire_flush(mut w: Wire) needs { std.sys.Net } fails { Error } {
+    while w.tx.len() > 0 {
+        let n = try { std.sys.Net.send_from(w.fd, w.tx, 0)? } catch {
+            std.sys.IoError { kind, path } => { if kind is .WouldBlock { return }; fail .Io(.{ kind, path: path.clone() }) }
+        }
+        w.tx.consume(n)
+    }
+}
+
+/// Appends what has arrived to `raw`. False if that is nothing yet.
+priv fn wire_receive(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    if w.ended { fail .Closed }
+    let n = try { std.sys.Net.recv_upto(w.fd, mut w.raw, READ_CHUNK)? } catch {
+        std.sys.IoError { kind, path } => { if kind is .WouldBlock { return false }; fail .Io(.{ kind, path: path.clone() }) }
+    }
+    if n == 0 { w.ended = true; fail .Closed }
+    true
+}
+
+/// Turns raw bytes into packets.
+priv fn wire_decode(mut w: Wire) needs { std.sys.Net, ossl.Native } fails { Error } {
+    if w.raw.len() == 0 { return }
+    if w.secure && w.tls is .Some(t) {
+        let data = std.bytes.Bytes.new()
+        tls(try t.feed(w.raw.view_of()))?
+        if !tls(try t.read(mut data))? { w.ended = true }
+        w.packets.push(data.view_of())
+        // TLS sometimes has to answer by itself.
+        t.drain(mut w.tx)
+    } else {
+        w.packets.push(w.raw.view_of())
+    }
+    w.raw.clear()
+    wire_flush(mut w)?
+}
+
+/// The next packet from the server.
+priv fn wire_next(mut w: Wire, deadline: Option<u64>) -> tds.Packet
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    while true {
+        if wire(try w.packets.next())? is .Some(p) { return move p }
+        if wire_receive(mut w)? { wire_decode(mut w)? } else { wire_wait(mut w, READS, deadline)? }
+    }
+    fail .Closed
+}
+
+/// A whole message, for the small ones that open a connection.
+priv fn wire_message(mut w: Wire, deadline: Option<u64>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let body: Vec<u8> = []
+    while true {
+        let p = wire_next(mut w, deadline)?
+        body.append_copy(p.payload)
+        if p.header.is_end() { break }
+        if body.len() > READ_AHEAD { fail .Protocol("the server's greeting does not end") }
+    }
+    body
+}
+
+/// Sends everything queued. Answers that arrive meanwhile are kept, since a server may stop
+/// reading until its own words are heard.
+priv fn wire_send_all(mut w: Wire, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    while true {
+        wire_flush(mut w)?
+        if w.tx.len() == 0 { return }
+        let room = w.packets.pending() < READ_AHEAD
+        wire_wait(mut w, if room { READS | WRITES } else { WRITES }, deadline)?
+        if room && wire_receive(mut w)? { wire_decode(mut w)? }
+    }
+}
+
+priv fn wire_send(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, deadline: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let _ = wire_send_part(mut w, kind, body, packet_size, 1, true, deadline)?
+}
+
+/// Sends part of a message. The first packet gets the id `first`, and the next part starts with
+/// the id this returns. Only the last part has `end`.
+priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, first: u8, end: bool, deadline: Option<u64>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let next = tds.write_packets(mut out, kind, body, packet_size, .Keep, first, end)
+    if w.secure && w.tls is .Some(t) {
+        // One write per packet: SQL Server hangs up when a TLS record holds parts of two.
+        let all = out.view_of()
+        let at: u64 = 0
+        while at < all.len() {
+            let len = (all[at + 2].to_u64() << 8) | all[at + 3].to_u64()
+            tls(try t.write(all[at..at + len]))?
+            at += len
+        }
+        t.drain(mut w.tx)
+    } else {
+        w.tx.push_bytes(out.view_of())
+    }
+    wire_send_all(mut w, deadline)?
+    next
+}
+
+/// Runs the TLS handshake: straight on the socket for TDS 8.0, or `wrapped` in PRELOGIN packets.
+priv fn wire_shake(mut w: Wire, wrapped: bool, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    while true {
+        let records = std.bytes.Bytes.new()
+        let step: Result<bool, ossl.Error> = match w.tls { .Some(t) => try t.handshake(), .None => .Ok(false) }
+        // A failed handshake leaves an alert that tells the server why.
+        if w.tls is .Some(t) { t.drain(mut records) }
+        if records.len() > 0 {
+            if wrapped { tds.write_message(mut w.tx, .Prelogin, records.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }
+            else { w.tx.push_bytes(records.view_of()) }
+        }
+        if step is .Err(_) { let _: Result<(), Error> = try wire_flush(mut w) }
+        if tls(move step)? { wire_send_all(mut w, deadline)?; w.secure = true; return }
+        wire_send_all(mut w, deadline)?
+        let got: Vec<u8> = []
+        if wrapped {
+            let p = wire_next(mut w, deadline)?
+            if p.header.kind is .Prelogin | .TabularResult { got = p.payload.clone() }
+            else { fail .Protocol("a ${p.header.kind} message interrupts the TLS handshake") }
+        } else {
+            while !wire_receive(mut w)? { wire_wait(mut w, READS, deadline)? }
+            got = w.raw.view_of().to_vec()
+            w.raw.clear()
+        }
+        if w.tls is .Some(t) { tls(try t.feed(got))? }
+    }
+}

@@ -1,0 +1,194 @@
+namespace tds
+
+priv fn encoded(v: Value, t: TypeInfo) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    v.write(mut out, t)?
+    out.into_vec()
+}
+
+priv fn decoded(b: [u8], t: TypeInfo) -> Value fails { Error } {
+    let r = std.bytes.Reader.new(b)
+    let v = Value.read(mut r, t)?
+    assert r.is_empty()
+    v
+}
+
+priv fn info_round_trips(t: TypeInfo) -> bool fails { Error } {
+    let out = std.bytes.Bytes.new()
+    t.write(mut out)?
+    let r = std.bytes.Reader.new(out.view_of())
+    let got = TypeInfo.read(mut r)?
+    got == t && r.is_empty()
+}
+
+/// The type and value survive a trip, and so does NULL where the type allows it.
+priv fn keeps(t: TypeInfo, v: Value) fails { Error } {
+    assert info_round_trips(t)?
+    let wire = encoded(v, t)?
+    assert decoded(wire, t)? == v
+    if !(shape_of(t) is .Fixed(_)) { assert decoded(encoded(.Null, t)?, t)? == .Null }
+}
+
+test "type ids map both ways" {
+    let known = 0u64
+    for b in 0u64..256 {
+        if TypeId.from_u8(b.to_u8()) is .Some(t) { assert t.to_u8() == b.to_u8(); known += 1 }
+    }
+    assert known == 38
+}
+
+test "numbers" {
+    keeps(.fixed(.Int1), .TinyInt(255))?
+    keeps(.fixed(.Int2), .SmallInt(-2))?
+    keeps(.fixed(.Int4), .Int(-3))?
+    keeps(.fixed(.Int8), .BigInt(std.i64.MIN))?
+    keeps(.fixed(.Bit), .Bit(true))?
+    keeps(.fixed(.Float4), .Real(1.5))?
+    keeps(.fixed(.Float8), .Float(-2.25))?
+    keeps(.int(8), .BigInt(-1))?
+    keeps(.int(4), .Int(std.i32.MIN))?
+    keeps(.bit(), .Bit(false))?
+    keeps(.float(8), .Float(0.1))?
+    keeps(TypeInfo { id: .MoneyN, len: 8 }, .Money(-12_345_678_901))?
+    keeps(.fixed(.SmallMoney), .SmallMoney(-5))?
+    // Money sends its high half first.
+    assert encoded(.Money(1), .fixed(.Money))? == [0, 0, 0, 0, 1, 0, 0, 0]
+}
+
+test "decimals" {
+    let t = TypeInfo.decimal(38, 10)
+    keeps(t, .Decimal(Decimal { negative: true, hi: 5_421_010_862_427_522_170, lo: 687_399_551_400_673_279, precision: 38, scale: 10 }))?
+    assert encoded(.Decimal(Decimal { lo: 1250, precision: 9, scale: 2 }), .decimal(9, 2))? == [5, 1, 0xE2, 4, 0, 0]
+    assert Decimal { negative: true, lo: 1250, precision: 9, scale: 2 }.text() == "-12.50"
+    assert Decimal { lo: 5, precision: 5, scale: 3 }.text() == "0.005"
+    assert Decimal { lo: 0, precision: 5, scale: 0 }.text() == "0"
+    // 2^64 and 10^38 - 1.
+    assert Decimal { hi: 1, lo: 0, precision: 38, scale: 0 }.text() == "18446744073709551616"
+    assert Decimal { hi: 5_421_010_862_427_522_170, lo: 687_399_551_400_673_279, precision: 38, scale: 0 }.text()
+        == "99999999999999999999999999999999999999"
+}
+
+test "dates and times" {
+    keeps(.fixed(.SmallDateTime), .SmallDateTime { days: 1, minutes: 2 })?
+    keeps(TypeInfo { id: .DateTimeN, len: 8 }, .DateTime { days: -53_690, ticks: 300 })?
+    keeps(TypeInfo { id: .DateN, len: 3 }, .Date(3_652_058))?
+    for s in 0u64..8 {
+        let scale = s.to_u8()
+        // One second before midnight is exact at every scale.
+        let ticks = 863_990_000_000u64
+        keeps(.time(.TimeN, scale), .Time(ticks))?
+        keeps(.time(.DateTime2N, scale), .DateTime2 { days: 738_000, ticks })?
+        keeps(.time(.DateTimeOffsetN, scale), .DateTimeOffset { days: 738_000, ticks, offset: -330 })?
+    }
+    assert encoded(.Time(10_000_000), .time(.TimeN, 0))? == [3, 1, 0, 0]
+}
+
+test "text and bytes" {
+    keeps(.nvarchar(10), .Text(.from_str("héllo 🩸")))?
+    keeps(.nvarchar_max(), .Text(.from_str("héllo")))?
+    keeps(.nvarchar_max(), .Text(.from_str("")))?
+    keeps(.varchar(5, .latin1()), .Text(.CodePage { bytes: [104, 233], collation: .latin1() }))?
+    let utf8 = Collation { info: 0x0400_0409, sort_id: 0 }
+    assert utf8.is_utf8() && utf8.lcid() == 0x409
+    keeps(.varchar(8, utf8), .Text(.Utf8([0xC3, 0xA9])))?
+    keeps(.varbinary(4), .Binary([1, 2, 3, 4]))?
+    keeps(.varbinary_max(), .Binary([]))?
+    keeps(TypeInfo { id: .Image, len: 100 }, .Binary([5]))?
+    keeps(TypeInfo { id: .NText, len: 100, collation: .latin1() }, .Text(.from_str("old")))?
+    keeps(TypeInfo { id: .Guid, len: 16 }, .Guid(std.Uuid { hi: 0x0011_2233_4455_6677, lo: 0x8899_AABB_CCDD_EEFF }))?
+    keeps(TypeInfo { id: .Xml, len: MAX_LEN }, .Xml([60, 0]))?
+    keeps(TypeInfo { id: .Xml, len: MAX_LEN, names: ["db", "dbo", "schema"] }, .Xml([60, 0]))?
+    keeps(TypeInfo { id: .Json, len: MAX_LEN }, .Json([123, 125]))?
+    keeps(TypeInfo { id: .Udt, len: MAX_LEN, names: ["db", "sys", "geography", "Microsoft.SqlServer.Types"] }, .Binary([1]))?
+    assert Text.from_str("héllo 🩸").text()? == "héllo 🩸"
+}
+
+test "vectors" {
+    let v = Vector.from_f32s([1.0, -0.5])
+    assert v.to_f32s() == [1.0, -0.5]
+    let t = TypeInfo { id: .Vector, len: 16 }
+    assert encoded(.Vector(v.clone()), t)?[0..10].to_vec() == [16, 0, 0xA9, 1, 2, 0, 0, 0, 0, 0]
+    keeps(t, .Vector(v))?
+    assert Vector { element: 1, data: [0x00, 0x3C] }.to_f32s() == [1.0]
+}
+
+test "sql_variant keeps the stored type" {
+    let t = TypeInfo { id: .Variant, len: 8009 }
+    let held: Vec<(TypeInfo, Value)> = [
+        (TypeInfo.fixed(.Int4), Value.Int(7)),
+        (TypeInfo.nvarchar(20), Value.Text(.from_str("in a variant"))),
+        (TypeInfo.decimal(18, 2), Value.Decimal(Decimal { lo: 99, precision: 18, scale: 2 })),
+        (TypeInfo.time(.DateTime2N, 3), Value.DateTime2 { days: 5, ticks: 10_000 }),
+        (TypeInfo { id: .Guid, len: 16 }, Value.Guid(std.Uuid { hi: 1, lo: 2 })),
+        (TypeInfo.varbinary(8), Value.Binary([1, 2])),
+    ]
+    for (info, value) in held {
+        keeps(t, .Variant(Box.new(Variant { info: info.clone(), value: value.clone() })))?
+    }
+    // int 7: length 6, type 0x38, no properties.
+    assert encoded(.Variant(Box.new(Variant { info: .fixed(.Int4), value: .Int(7) })), t)? == [6, 0, 0, 0, 0x38, 0, 7, 0, 0, 0]
+}
+
+test "chunked values join their chunks" {
+    let t = TypeInfo.varbinary_max()
+    let known: Vec<u8> = [3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 3, 0, 0, 0, 0]
+    assert decoded(known, t)? == .Binary([1, 2, 3])
+    let unknown: Vec<u8> = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0, 9, 0, 0, 0, 0]
+    assert decoded(unknown, t)? == .Binary([9])
+    known[0] = 4
+    assert read_failure(known, t) is .Some(.Protocol(_))
+}
+
+priv fn read_failure(b: [u8], t: TypeInfo) -> Option<Error> {
+    try { let _ = decoded(b, t)?; .None } catch { e => .Some(e) }
+}
+
+priv fn write_failure(v: Value, t: TypeInfo) -> Option<Error> {
+    try { let _ = encoded(v, t)?; .None } catch { e => .Some(e) }
+}
+
+test "malformed values are refused" {
+    assert read_failure([3, 1, 2, 3], .int(4)) is .Some(.Protocol(_))
+    assert read_failure([5, 0, 0, 0, 0, 0], .time(.TimeN, 0)) is .Some(.Protocol(_))
+    // 86400 seconds, and day 2^24 - 1.
+    assert read_failure([3, 0x80, 0x51, 1], .time(.TimeN, 0)) is .Some(.Protocol(_))
+    assert read_failure([3, 0xFF, 0xFF, 0xFF], TypeInfo { id: .DateN, len: 3 }) is .Some(.Protocol(_))
+    // A chunked length over 2 GB.
+    assert read_failure([0, 0, 0, 0, 1, 0, 0, 0], .varbinary_max()) is .Some(.Protocol(_))
+    // A variant shorter than its own header, and one holding a variant.
+    let variant = TypeInfo { id: .Variant, len: 8009 }
+    assert read_failure([1, 0, 0, 0, 0x38], variant) is .Some(.Protocol(_))
+    assert read_failure([2, 0, 0, 0, 0x62, 0], variant) is .Some(.Protocol(_))
+    assert read_failure([4, 0, 0, 0, 0x38, 0, 1, 2], variant) is .Some(.Protocol(_))
+    // Input that merely stops asks for more.
+    assert read_failure([4, 1, 2], .int(4)) == .Some(.Incomplete { need: 5 })
+}
+
+test "a value its type cannot hold is refused" {
+    assert write_failure(.Null, .fixed(.Int4)) is .Some(.Protocol(_))
+    assert write_failure(.Int(1), .nvarchar(5)) is .Some(.Protocol(_))
+    assert write_failure(.SmallInt(1), .fixed(.Int4)) is .Some(.Protocol(_))
+    assert write_failure(.Text(.from_str("four")), .nvarchar(3)) is .Some(.TooLong(_))
+    assert write_failure(.BigInt(1), .int(4)) is .Some(.TooLong(_))
+    assert write_failure(.Time(1), .time(.TimeN, 3)) is .Some(.TooLong(_))
+    assert write_failure(.Decimal(Decimal { lo: 1 << 40, precision: 9, scale: 0 }), .decimal(9, 0)) is .Some(.TooLong(_))
+    assert write_failure(.Text(.Utf8([65])), .varchar(5, .latin1())) is .Some(.Protocol(_))
+}
+
+test "random bytes never trap a value reader" (seed: u64, mut t: std.Tape) {
+    let types = [
+        TypeInfo.int(8), TypeInfo.nvarchar(20), TypeInfo.nvarchar_max(), TypeInfo.decimal(38, 4), TypeInfo.time(.DateTimeOffsetN, 7),
+        TypeInfo { id: .Variant, len: 8009 }, TypeInfo { id: .Vector, len: 16 }, TypeInfo { id: .Image, len: 9 }, TypeInfo { id: .Guid, len: 16 },
+    ]
+    for _i in 0..20 {
+        let b = [t.pick(256).to_u8() for _j in 0..t.pick(40)]
+        // Small lengths reach deeper than random ones.
+        if b.len() > 3 { b[0] = t.pick(20).to_u8(); b[1] = 0; b[2] = 0; b[3] = 0 }
+        for info in types {
+            let r = std.bytes.Reader.new(b)
+            let _ = try { let _ = Value.read(mut r, info)?; true } catch { _ => false }
+        }
+        let r = std.bytes.Reader.new(b)
+        let _ = try { let _ = TypeInfo.read(mut r)?; true } catch { _ => false }
+    }
+}

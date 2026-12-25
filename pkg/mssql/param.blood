@@ -1,0 +1,137 @@
+/// Parameters of queries and procedures.
+namespace mssql
+
+/// The most UTF-16 units and bytes that fit types other than `max` ones.
+priv const NVARCHAR_UNITS: u64 = 4000
+priv const NARROW_BYTES: u64 = 8000
+
+/// A named value. The `@` before the name may be left out.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str,
+    pub info: tds.TypeInfo,
+    pub value: tds.Value = .Null,
+    /// The server sends back what the parameter holds in the end.
+    pub output: bool = false,
+}
+
+pub fn Param.bit(name: str, v: bool) -> Param { Param { name: name.clone(), info: .bit(), value: .Bit(v) } }
+pub fn Param.int(name: str, v: i32) -> Param { Param { name: name.clone(), info: .int(4), value: .Int(v) } }
+pub fn Param.bigint(name: str, v: i64) -> Param { Param { name: name.clone(), info: .int(8), value: .BigInt(v) } }
+pub fn Param.float(name: str, v: f64) -> Param { Param { name: name.clone(), info: .float(8), value: .Float(v) } }
+pub fn Param.guid(name: str, v: std.Uuid) -> Param {
+    Param { name: name.clone(), info: tds.TypeInfo { id: .Guid, len: 16 }, value: .Guid(v) }
+}
+
+pub fn Param.decimal(name: str, v: tds.Decimal) -> Param {
+    Param { name: name.clone(), info: .decimal(v.precision, v.scale), value: .Decimal(v) }
+}
+
+/// `nvarchar(4000)`, or `nvarchar(max)` for longer text. The size does not follow the text, so
+/// the server can reuse its plan.
+pub fn Param.text(name: str, v: str) -> Param {
+    let text = tds.Text.from_str(v)
+    let long = text.bytes().len() > NVARCHAR_UNITS * 2
+    Param { name: name.clone(), info: if long { .nvarchar_max() } else { .nvarchar(NVARCHAR_UNITS.to_u32()) }, value: .Text(move text) }
+}
+
+/// `varchar(8000)`, or `varchar(max)` for longer text. It suits `varchar` columns better than
+/// `text`, which can keep the server from using an index on them. Pass the client's `collation`,
+/// which is the database's: the server converts any other to that one. Fails if the collation's
+/// code page lacks a character.
+pub fn Param.varchar(name: str, v: str, collation: tds.Collation) -> Param fails { Error } {
+    let text = asked(try tds.Text.encode(v, collation))?
+    let size = if text.bytes().len() > NARROW_BYTES { tds.MAX_LEN } else { NARROW_BYTES.to_u32() }
+    Param { name: name.clone(), info: .varchar(size, collation), value: .Text(move text) }
+}
+
+/// `varbinary(8000)`, or `varbinary(max)` for more bytes.
+pub fn Param.bytes(name: str, v: [u8]) -> Param {
+    let long = v.len() > NARROW_BYTES
+    Param { name: name.clone(), info: if long { .varbinary_max() } else { .varbinary(NARROW_BYTES.to_u32()) }, value: .Binary(v.to_vec()) }
+}
+
+/// NULL, which still has a type.
+pub fn Param.null(name: str, info: tds.TypeInfo) -> Param { Param { name: name.clone(), info: info.clone() } }
+
+/// The same parameter, to be sent back.
+pub fn Param.out(move p: Param) -> Param {
+    p.output = true
+    move p
+}
+
+priv fn at_name(name: str) -> str { if std.text.starts_with(name, "@") { name.clone() } else { "@$name" } }
+
+/// Names go into the text of a declaration, so only plain ones may pass.
+priv fn checked_name(name: str) -> str fails { Error } {
+    let full = at_name(name)
+    let bytes = std.bytes.of_str(full)
+    let plain = bytes.len() > 1 && bytes.len() <= 128
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        let letter = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F || b >= 0x80
+        if !letter && !(b >= 0x30 && b <= 0x39) && b != 0x23 && b != 0x24 { plain = false }
+    }
+    if !plain { fail .Usage("$full is not a parameter name") }
+    full
+}
+
+priv fn argument(p: Param) -> tds.Parameter fails { Error } {
+    tds.Parameter { name: checked_name(p.name)?, status: if p.output { tds.PARAM_OUTPUT } else { 0 }, info: p.info.clone(), value: p.value.clone() }
+}
+
+/// An unnamed argument of a system procedure.
+priv fn text_argument(s: str) -> tds.Parameter {
+    tds.Parameter { info: .nvarchar_max(), value: .Text(.from_str(s)) }
+}
+
+/// Such as `@id int, @name nvarchar(4000)`.
+priv fn declarations(params: [Param]) -> str fails { Error } {
+    let out = ""
+    for p in params {
+        if out.len > 0 { out.push(", ") }
+        out.push(checked_name(p.name)?)
+        out.push(" ")
+        out.push(sql_type(p.info)?)
+        if p.output { out.push(" OUTPUT") }
+    }
+    out
+}
+
+/// The type as SQL writes it.
+priv fn sql_type(t: tds.TypeInfo) -> str fails { Error } {
+    let size = if t.len == tds.MAX_LEN { "max" } else { "${t.len}" }
+    match t.id {
+        .BitN | .Bit => "bit",
+        .IntN => match t.len { 1 => "tinyint", 2 => "smallint", 4 => "int", _ => "bigint" },
+        .Int1 => "tinyint",
+        .Int2 => "smallint",
+        .Int4 => "int",
+        .Int8 => "bigint",
+        .FloatN => if t.len == 4 { "real" } else { "float" },
+        .Float4 => "real",
+        .Float8 => "float",
+        .DecimalN | .NumericN => "decimal(${t.precision}, ${t.scale})",
+        .MoneyN => if t.len == 4 { "smallmoney" } else { "money" },
+        .Money => "money",
+        .SmallMoney => "smallmoney",
+        .DateTimeN => if t.len == 4 { "smalldatetime" } else { "datetime" },
+        .DateTime => "datetime",
+        .SmallDateTime => "smalldatetime",
+        .DateN => "date",
+        .TimeN => "time(${t.scale})",
+        .DateTime2N => "datetime2(${t.scale})",
+        .DateTimeOffsetN => "datetimeoffset(${t.scale})",
+        .Guid => "uniqueidentifier",
+        .NVarChar => if t.len == tds.MAX_LEN { "nvarchar(max)" } else { "nvarchar(${t.len / 2})" },
+        .NChar => "nchar(${t.len / 2})",
+        .VarChar => "varchar($size)",
+        .Char => "char($size)",
+        .VarBinary => "varbinary($size)",
+        .Binary => "binary($size)",
+        .Xml => "xml",
+        .Json => "json",
+        .Variant => "sql_variant",
+        id => fail .Usage("a query parameter cannot be $id"),
+    }
+}

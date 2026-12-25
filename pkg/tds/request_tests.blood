@@ -1,0 +1,66 @@
+namespace tds
+
+priv fn rpc_body(calls: [RpcCall]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_rpc(mut out, calls, RequestHeaders {})?
+    out.into_vec()
+}
+
+test "rpc calls keep their parameters" {
+    let calls = [
+        RpcCall {
+            procedure: .Id(PROC_PREP_EXEC),
+            params: [
+                Parameter { status: PARAM_OUTPUT, info: .int(4), value: .Null },
+                Parameter { info: .nvarchar(20), value: .Text(.from_str("@p int")) },
+                Parameter { info: .nvarchar_max(), value: .Text(.from_str("SELECT @p")) },
+                Parameter { name: "@p", info: .int(4), value: .Int(7) },
+            ],
+        },
+        RpcCall { procedure: .Name("dbo.touch"), options: 2 },
+    ]
+    let got = read_rpc(rpc_body(calls)?)?
+    assert got.headers == .Some(RequestHeaders {})
+    assert got.calls == calls
+    assert got.calls[0].procedure.name() == .Some("sp_prepexec")
+}
+
+test "an rpc's bytes" {
+    let body = rpc_body([RpcCall { procedure: .Id(10), params: [Parameter { info: .int(4), value: .Int(1) }] }])?
+    assert body[22..].to_vec() == [0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0x26, 4, 4, 1, 0, 0, 0]
+}
+
+test "a trailing mark after the last call is fine" {
+    let body = rpc_body([RpcCall { procedure: .Name("p") }])?
+    body.push(0xFF)
+    assert read_rpc(body)?.calls.len() == 1
+}
+
+test "transaction requests round trip" {
+    let commands: Vec<TransactionCommand> = [
+        .Begin(NewTransaction { isolation: .Snapshot, name: "tran" }),
+        .Commit { name: "", next: .None },
+        .Rollback { name: "tran", next: .Some(NewTransaction { isolation: .ReadCommitted }) },
+        .Save("point"),
+        .Other { kind: 0, data: [0, 0] },
+    ]
+    for c in commands {
+        let out = std.bytes.Bytes.new()
+        write_transaction(mut out, c, RequestHeaders { descriptor: 9 })?
+        assert read_transaction(out.view_of())? == TransactionRequest { headers: .Some(RequestHeaders { descriptor: 9 }), command: c.clone() }
+    }
+    // Lengths of names count bytes, not characters.
+    let out = std.bytes.Bytes.new()
+    write_transaction(mut out, .Save("ab"), RequestHeaders {})?
+    assert out.view_of()[22..].to_vec() == [9, 0, 4, 97, 0, 98, 0]
+}
+
+test "damaged requests never trap" (seed: u64, mut t: std.Tape) {
+    let rpc = rpc_body([RpcCall { procedure: .Name("p"), params: [Parameter { name: "@a", info: .nvarchar(9), value: .Text(.from_str("text")) }] }])?
+    let cut = t.pick(rpc.len())
+    for _i in 0..t.pick(4) { rpc[t.pick(rpc.len())] = t.pick(256).to_u8() }
+    let sealed_rpc = try { let _ = read_rpc(rpc[0..cut])?; true } catch { Error.Incomplete { .. } => false, _ => true }
+    let sealed_transaction = try { let _ = read_transaction(rpc)?; true } catch { Error.Incomplete { .. } => false, _ => true }
+    // A whole message that ends early is damaged, never a request for more bytes.
+    assert sealed_rpc && sealed_transaction
+}

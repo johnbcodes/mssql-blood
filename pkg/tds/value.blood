@@ -1,0 +1,598 @@
+/// Column values, and how each type stores them.
+namespace tds
+
+/// Text as the server stores it. The bytes are kept, since they need not be valid, and `text`
+/// converts them.
+@derive(Eq, Show)
+pub enum Text { Utf16(Vec<u8>), Utf8(Vec<u8>), CodePage { bytes: Vec<u8>, collation: Collation } }
+
+/// `s` for an `nchar`, `nvarchar` or `ntext` column.
+pub fn Text.from_str(s: str) -> Text {
+    let b = std.bytes.Bytes.new()
+    let _ = put_utf16(mut b, s)
+    .Utf16(b.into_vec())
+}
+
+pub fn Text.bytes(t: Text) -> [u8] {
+    match t { .Utf16(b) => b, .Utf8(b) => b, .CodePage { bytes, .. } => bytes }
+}
+
+/// `s` for a `varchar`, `char` or `text` column with this collation. Fails `Unsupported` if the
+/// collation has no code page or the code page lacks a character. The server would put a similar
+/// letter or `?` in its place.
+pub fn Text.encode(s: str, collation: Collation) -> Text fails { Error } {
+    match collation.code_page() {
+        .Some(CODE_PAGE_UTF8) => .Utf8(std.bytes.of_str(s)),
+        .Some(page) => .CodePage { bytes: encode_page(s, page)?, collation },
+        .None => fail no_page(collation),
+    }
+}
+
+priv fn no_page(c: Collation) -> Error { .Unsupported("text with LCID ${c.lcid()} and sort id ${c.sort_id}") }
+
+/// The text, or `Protocol` if the bytes are not valid in their encoding.
+pub fn Text.text(t: Text) -> str fails { Error } {
+    match t {
+        .Utf16(b) => utf16_strict(b, "a text value")?,
+        .Utf8(b) => std.bytes.to_str(b) ?? { fail .Protocol("a text value is not valid UTF-8") },
+        .CodePage { bytes, collation } => {
+            let .Some(page) = collation.code_page() else { fail no_page(collation) }
+            decode_page(bytes, page, false)?
+        }
+    }
+}
+
+/// The text, with U+FFFD for whatever is not valid.
+pub fn Text.text_lossy(t: Text) -> str {
+    match t {
+        .Utf16(b) => utf16_text(b),
+        .Utf8(b) => std.text.from_utf8_lossy(b),
+        // Without a code page only ASCII is certain.
+        .CodePage { bytes, collation } => decode_page(bytes, collation.code_page() ?? 0, true) ?? ascii_only(bytes),
+    }
+}
+
+priv fn ascii_only(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { std.text.push_scalar(mut out, if b < 0x80 { b.to_u32() } else { 0xFFFD }) }
+    out
+}
+
+/// A `decimal` or `numeric`: `magnitude / 10^scale`, with the 128-bit magnitude in two halves.
+@derive(Copy, Eq, Show)
+pub struct Decimal { pub negative: bool = false, pub hi: u64 = 0, pub lo: u64, pub precision: u8, pub scale: u8 }
+
+/// The exact value, such as `-12.50`.
+pub fn Decimal.text(d: Decimal) -> str {
+    let limbs = [(d.hi >> 32), d.hi & 0xFFFF_FFFF, (d.lo >> 32), d.lo & 0xFFFF_FFFF]
+    // Digits from the lowest up, always enough for the scale and one more.
+    let digits: Vec<u8> = []
+    while digits.len() <= d.scale.to_u64() || limbs[0] | limbs[1] | limbs[2] | limbs[3] != 0 {
+        let rem = 0u64
+        for i in 0..4 {
+            let cur = (rem << 32) | limbs[i]
+            limbs[i] = cur / 10
+            rem = cur % 10
+        }
+        digits.push(rem.to_u8())
+    }
+    let out = if d.negative { "-" } else { "" }
+    for i in 0..digits.len() {
+        let at = digits.len() - 1 - i
+        out.push_u64(digits[at].to_u64())
+        if at == d.scale.to_u64() && at > 0 { out.push(".") }
+    }
+    out
+}
+
+/// The powers of ten that fit 128 bits, as high and low halves.
+priv const POWERS_OF_TEN: [(u64, u64); 39] = powers_of_ten()
+
+priv fn powers_of_ten() -> [(u64, u64); 39] {
+    let out = [(0u64, 1u64); 39]
+    for i in 1..39 { out[i] = times_ten(out[i - 1].0, out[i - 1].1) }
+    out
+}
+
+/// For products that stay below 10^38.
+priv fn times_ten(hi: u64, lo: u64) -> (u64, u64) {
+    let low = (lo & 0xFFFF_FFFF) * 10
+    let high = (lo >> 32) * 10 + (low >> 32)
+    (hi * 10 + (high >> 32), (high << 32) | (low & 0xFFFF_FFFF))
+}
+
+priv fn less_than_power(hi: u64, lo: u64, digits: u8) -> bool {
+    let (h, l) = POWERS_OF_TEN[digits.to_u64()]
+    hi < h || (hi == h && lo < l)
+}
+
+/// The same number as a `decimal(precision, scale)`, or `None` if that cannot hold it exactly.
+pub fn Decimal.fitted(d: Decimal, precision: u8, scale: u8) -> Option<Decimal> {
+    if precision == 0 || precision > 38 || scale > precision { return .None }
+    let (hi, lo, at) = (d.hi, d.lo, d.scale)
+    if hi == 0 && lo == 0 { at = scale }
+    while at < scale {
+        if !less_than_power(hi, lo, 37) { return .None }
+        let (h, l) = times_ten(hi, lo)
+        hi = h
+        lo = l
+        at += 1
+    }
+    while at > scale {
+        let limbs = [hi >> 32, hi & 0xFFFF_FFFF, lo >> 32, lo & 0xFFFF_FFFF]
+        let rem = 0u64
+        for i in 0..4 {
+            let cur = (rem << 32) | limbs[i]
+            limbs[i] = cur / 10
+            rem = cur % 10
+        }
+        if rem != 0 { return .None }
+        hi = (limbs[0] << 32) | limbs[1]
+        lo = (limbs[2] << 32) | limbs[3]
+        at -= 1
+    }
+    if !less_than_power(hi, lo, precision) { return .None }
+    .Some(Decimal { negative: d.negative, hi, lo, precision, scale })
+}
+
+/// A `vector`: little-endian floats of 4 bytes (`element` 0) or 2 bytes (`element` 1).
+@derive(Eq, Show)
+pub struct Vector { pub element: u8 = 0, pub data: Vec<u8> }
+
+pub fn Vector.from_f32s(xs: [f32]) -> Vector {
+    let b = std.bytes.Bytes.new()
+    for x in xs { b.push_u32_le(x.to_bits()) }
+    Vector { data: b.into_vec() }
+}
+
+pub fn Vector.to_f32s(v: Vector) -> Vec<f32> {
+    if v.element == 0 {
+        [std.f32.from_bits(std.bytes.load_u32_le(v.data, i * 4)) for i in 0..v.data.len() / 4]
+    } else {
+        [std.f16.from_bits(std.bytes.load_u16_le(v.data, i * 2)).to_f32() for i in 0..v.data.len() / 2]
+    }
+}
+
+/// A `sql_variant` value and the type it was stored with.
+@derive(Eq, Show)
+pub struct Variant { pub info: TypeInfo, pub value: Value }
+
+/// One column value. Dates count days from 0001-01-01 and clock times count 100 ns ticks from
+/// midnight, except in the two older types.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bit(bool),
+    TinyInt(u8),
+    SmallInt(i16),
+    Int(i32),
+    BigInt(i64),
+    Real(f32),
+    Float(f64),
+    Decimal(Decimal),
+    /// Ten-thousandths of a unit.
+    SmallMoney(i32),
+    /// Ten-thousandths of a unit.
+    Money(i64),
+    /// Days from 1900-01-01.
+    SmallDateTime { days: u16, minutes: u16 },
+    /// Days from 1900-01-01 and 1/300 second ticks.
+    DateTime { days: i32, ticks: u32 },
+    Date(u32),
+    Time(u64),
+    DateTime2 { days: u32, ticks: u64 },
+    /// `days` and `ticks` are UTC; `offset` is the local zone's minutes from it.
+    DateTimeOffset { days: u32, ticks: u64, offset: i16 },
+    Guid(std.Uuid),
+    Text(Text),
+    Binary(Vec<u8>),
+    /// UTF-16LE, sometimes with a byte order mark.
+    Xml(Vec<u8>),
+    /// UTF-8.
+    Json(Vec<u8>),
+    Vector(Vector),
+    Variant(Box<Variant>),
+}
+
+priv const TICKS_PER_DAY: u64 = 864_000_000_000
+/// 9999-12-31.
+priv const MAX_DAYS: u32 = 3_652_058
+/// SQL Server's 2 GB value limit.
+priv const MAX_VALUE_LEN: u64 = 0x7FFF_FFFF
+priv const CHUNKED_NULL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const CHUNKED_UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+/// Reads one value of type `t`, as rows and return values carry it.
+pub fn Value.read(mut r: std.bytes.Reader, t: TypeInfo) -> Value fails { Error } {
+    match shape_of(t) {
+        .Fixed(n) => read_data(get_bytes(mut r, n.to_u64())?, t)?,
+        .Byte => {
+            let n = get_u8(mut r)?.to_u64()
+            if n == 0 { return .Null }
+            read_data(get_bytes(mut r, n)?, t)?
+        }
+        .Short => {
+            let n = get_u16(mut r)?.to_u64()
+            if n == 0xFFFF { return .Null }
+            read_data(get_bytes(mut r, n)?, t)?
+        }
+        .Chunked => {
+            if get_chunks(mut r)? is .Some(bytes) { bytes_value(move bytes, t) } else { .Null }
+        }
+        .TextPointer => {
+            let ptr = get_u8(mut r)?.to_u64()
+            if ptr == 0 { return .Null }
+            // The text pointer, then an 8-byte timestamp.
+            let _ = get_bytes(mut r, ptr + 8)?
+            let n = get_u32(mut r)?.to_u64()
+            if n > MAX_VALUE_LEN { fail .Protocol("a ${t.id} value of $n bytes is over 2 GB") }
+            bytes_value(get_bytes(mut r, n)?.to_vec(), t)
+        }
+        .Variant => {
+            let n = get_u32(mut r)?.to_u64()
+            if n == 0 { return .Null }
+            if n > MAX_VALUE_LEN { fail .Protocol("a sql_variant of $n bytes is over 2 GB") }
+            let body = get_bytes(mut r, n)?
+            try { read_variant(body)? } catch { e => fail sealed(e, "a sql_variant") }
+        }
+    }
+}
+
+/// Joins a chunked value. The chunks are walked before any are copied, so retrying after
+/// `Incomplete` costs little.
+priv fn get_chunks(mut r: std.bytes.Reader) -> Option<Vec<u8>> fails { Error } {
+    let total = get_u64(mut r)?
+    if total == CHUNKED_NULL { return .None }
+    if total != CHUNKED_UNKNOWN && total > MAX_VALUE_LEN { fail .Protocol("a value of $total bytes is over 2 GB") }
+    let scan = std.bytes.Reader.new(rest_of(r))
+    let base = r.pos()
+    let sum = 0u64
+    loop () {
+        let .Some(n) = scan.u32_le() else { fail .Incomplete { need: base + scan.pos() + 4 } }
+        if n == 0 { break }
+        sum += n.to_u64()
+        if sum > MAX_VALUE_LEN { fail .Protocol("a chunked value is over 2 GB") }
+        let .Some(_) = scan.skip(n.to_u64()) else { fail .Incomplete { need: base + scan.pos() + n.to_u64() } }
+        continue()
+    }
+    if total != CHUNKED_UNKNOWN && total != sum { fail .Protocol("a value of $total bytes arrived as $sum") }
+    let out = std.bytes.Bytes.with_capacity(sum)
+    loop () {
+        let n = get_u32(mut r)?.to_u64()
+        if n == 0 { break }
+        out.push_bytes(get_bytes(mut r, n)?)
+        continue()
+    }
+    .Some(out.into_vec())
+}
+
+/// Wraps the bytes of a type that is all bytes.
+priv fn bytes_value(move bytes: Vec<u8>, t: TypeInfo) -> Value {
+    match t.id {
+        .NVarChar | .NChar | .NText => .Text(.Utf16(move bytes)),
+        .VarChar | .Char | .Text => {
+            if t.collation.is_utf8() { .Text(.Utf8(move bytes)) }
+            else { .Text(.CodePage { bytes: move bytes, collation: t.collation }) }
+        }
+        .Xml => .Xml(move bytes),
+        .Json => .Json(move bytes),
+        _ => .Binary(move bytes),
+    }
+}
+
+priv fn bad_len(t: TypeInfo, n: u64) -> Error { .Protocol("a ${t.id} value cannot be $n bytes") }
+
+/// Reads a non-NULL value from exactly its own bytes.
+priv fn read_data(d: [u8], t: TypeInfo) -> Value fails { Error } {
+    let n = d.len()
+    match t.id {
+        .Null => .Null,
+        .Int1 | .Int2 | .Int4 | .Int8 | .IntN => match n {
+            1 => .TinyInt(d[0]),
+            2 => .SmallInt(std.bytes.load_u16_le(d, 0).to_i16()),
+            4 => .Int(std.bytes.load_u32_le(d, 0).to_i32()),
+            8 => .BigInt(std.bytes.load_u64_le(d, 0).to_i64()),
+            _ => fail bad_len(t, n),
+        },
+        .Bit | .BitN => { if n != 1 { fail bad_len(t, n) }; .Bit(d[0] != 0) }
+        .Float4 | .Float8 | .FloatN => match n {
+            4 => .Real(std.f32.from_bits(std.bytes.load_u32_le(d, 0))),
+            8 => .Float(std.f64.from_bits(std.bytes.load_u64_le(d, 0))),
+            _ => fail bad_len(t, n),
+        },
+        .SmallMoney | .Money | .MoneyN => match n {
+            4 => .SmallMoney(std.bytes.load_u32_le(d, 0).to_i32()),
+            // The high half comes first.
+            8 => .Money(((std.bytes.load_u32_le(d, 0).to_u64() << 32) | std.bytes.load_u32_le(d, 4).to_u64()).to_i64()),
+            _ => fail bad_len(t, n),
+        },
+        .SmallDateTime | .DateTime | .DateTimeN => match n {
+            4 => .SmallDateTime { days: std.bytes.load_u16_le(d, 0), minutes: std.bytes.load_u16_le(d, 2) },
+            8 => .DateTime { days: std.bytes.load_u32_le(d, 0).to_i32(), ticks: std.bytes.load_u32_le(d, 4) },
+            _ => fail bad_len(t, n),
+        },
+        .DateN => { if n != 3 { fail bad_len(t, n) }; .Date(read_days(d)?) }
+        .TimeN | .DateTime2N | .DateTimeOffsetN => read_time(d, t)?,
+        .Guid => { if n != 16 { fail bad_len(t, n) }; .Guid(get_guid(d)) }
+        .DecimalN | .NumericN => {
+            if n < 2 || n > 17 { fail bad_len(t, n) }
+            let (lo, hi) = (0u64, 0u64)
+            for i in 1..n {
+                let b = d[i].to_u64()
+                if i <= 8 { lo = lo | (b << ((i - 1) * 8)) } else { hi = hi | (b << ((i - 9) * 8)) }
+            }
+            .Decimal(Decimal { negative: d[0] == 0, hi, lo, precision: t.precision, scale: t.scale })
+        }
+        .Vector => read_vector(d, t)?,
+        .VarBinary | .Binary | .VarChar | .Char | .NVarChar | .NChar | .Udt | .Xml | .Json | .Text | .NText | .Image =>
+            bytes_value(d.to_vec(), t),
+        .Variant => fail .Protocol("a sql_variant cannot hold another"),
+    }
+}
+
+priv fn read_days(d: [u8]) -> u32 fails { Error } {
+    let days = d[0].to_u32() | (d[1].to_u32() << 8) | (d[2].to_u32() << 16)
+    if days > MAX_DAYS { fail .Protocol("day $days is past 9999-12-31") }
+    days
+}
+
+/// Ticks in one unit of a time's last digit.
+priv fn ticks_per_unit(scale: u8) -> u64 {
+    let n = 1u64
+    for _i in scale.to_u64()..7 { n *= 10 }
+    n
+}
+
+priv fn read_time(d: [u8], t: TypeInfo) -> Value fails { Error } {
+    if d.len() != time_type_len(t.id, t.scale).to_u64() { fail bad_len(t, d.len()) }
+    let clock = clock_len(t.scale).to_u64()
+    let raw = 0u64
+    for i in 0..clock { raw = raw | (d[i].to_u64() << (i * 8)) }
+    let unit = ticks_per_unit(t.scale)
+    if raw >= TICKS_PER_DAY / unit { fail .Protocol("a ${t.id} value is past midnight") }
+    let ticks = raw * unit
+    match t.id {
+        .DateTime2N => .DateTime2 { days: read_days(d[clock..])?, ticks },
+        .DateTimeOffsetN => .DateTimeOffset {
+            days: read_days(d[clock..])?, ticks, offset: std.bytes.load_u16_le(d, clock + 3).to_i16(),
+        },
+        _ => .Time(ticks),
+    }
+}
+
+priv const VECTOR_FORMAT: u8 = 0xA9
+priv const VECTOR_VERSION: u8 = 1
+priv const VECTOR_HEADER_LEN: u64 = 8
+
+priv fn element_len(element: u8) -> u64 fails { Error } {
+    match element { 0 => 4, 1 => 2, _ => fail .Unsupported("vector element type $element") }
+}
+
+priv fn read_vector(d: [u8], t: TypeInfo) -> Value fails { Error } {
+    if d.len() < VECTOR_HEADER_LEN { fail bad_len(t, d.len()) }
+    if d[0] != VECTOR_FORMAT || d[1] != VECTOR_VERSION { fail .Unsupported("vector layout ${d[0]}.${d[1]}") }
+    if d[4] != t.element { fail .Protocol("a vector's element type differs from its column's") }
+    let count = std.bytes.load_u16_le(d, 2).to_u64()
+    if d.len() != VECTOR_HEADER_LEN + count * element_len(t.element)? { fail bad_len(t, d.len()) }
+    .Vector(Vector { element: t.element, data: d[VECTOR_HEADER_LEN..].to_vec() })
+}
+
+/// Base type, property length, properties, then the value with no length of its own.
+priv fn read_variant(body: [u8]) -> Value fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let raw = get_u8(mut r)?
+    let .Some(id) = TypeId.from_u8(raw) else { fail .Unsupported("sql_variant base type $raw") }
+    let t = TypeInfo { id }
+    let props_len = get_u8(mut r)?.to_u64()
+    let p = std.bytes.Reader.new(get_bytes(mut r, props_len)?)
+    match id {
+        .TimeN | .DateTime2N | .DateTimeOffsetN => {
+            t.scale = get_u8(mut p)?
+            if t.scale > 7 { fail .Protocol("$id scale ${t.scale} is over 7") }
+            t.len = time_type_len(id, t.scale)
+        }
+        .DecimalN | .NumericN => {
+            t.precision = get_u8(mut p)?
+            t.scale = get_u8(mut p)?
+            check_decimal(t.precision, t.scale)?
+            t.len = decimal_len(t.precision)
+        }
+        .VarBinary | .Binary => t.len = get_u16(mut p)?.to_u32(),
+        .VarChar | .Char | .NVarChar | .NChar => {
+            t.collation = get_collation(mut p)?
+            t.len = get_u16(mut p)?.to_u32()
+        }
+        .Guid => t.len = 16,
+        .DateN => t.len = 3,
+        .Int1 | .Bit | .Int2 | .Int4 | .Int8 | .SmallDateTime | .DateTime | .Float4 | .Float8 | .Money | .SmallMoney => {}
+        _ => fail .Protocol("a sql_variant cannot hold $id"),
+    }
+    expect_end(p, "a sql_variant's properties")?
+    let d = rest_of(r)
+    if shape_of(t) is .Fixed(n) { if d.len() != n.to_u64() { fail bad_len(t, d.len()) } }
+    let value = read_data(d, t)?
+    .Variant(Box.new(Variant { info: move t, value: move value }))
+}
+
+/// Appends one value of type `t`. A value the type cannot hold fails `Protocol`, and one that is
+/// too wide fails `TooLong`. After a failure the output may hold part of the value.
+pub fn Value.write(v: Value, mut out: std.bytes.Bytes, t: TypeInfo) fails { Error } {
+    match shape_of(t) {
+        .Fixed(n) => {
+            let at = out.len()
+            write_data(mut out, v, t)?
+            if out.len() - at != n.to_u64() { fail mismatch(v, t) }
+        }
+        .Byte => {
+            let at = out.len()
+            out.push_byte(0)
+            if v is .Null { return }
+            write_data(mut out, v, t)?
+            let n = out.len() - at - 1
+            if n > t.len.to_u64() { fail .TooLong("a value of $n bytes in a ${t.len}-byte ${t.id}") }
+            out.set(at, n.to_u8())
+        }
+        .Short => {
+            if v is .Null { out.push_u16_le(0xFFFF); return }
+            let at = out.len()
+            out.push_u16_le(0)
+            write_data(mut out, v, t)?
+            let n = out.len() - at - 2
+            if n > t.len.to_u64() { fail .TooLong("a value of $n bytes in a ${t.len}-byte ${t.id}") }
+            seal_u16(mut out, at, "a value")?
+        }
+        .Chunked => {
+            if v is .Null { out.push_u64_le(CHUNKED_NULL); return }
+            let at = out.len()
+            out.push_u64_le(0)
+            out.push_u32_le(0)
+            write_data(mut out, v, t)?
+            let n = out.len() - at - 12
+            if n > MAX_VALUE_LEN { fail .TooLong("a value is over 2 GB") }
+            out.put_u64_le(at, n)
+            // An empty value has only the zero that ends the chunks.
+            if n > 0 {
+                out.put_u32_le(at + 8, n.to_u32())
+                out.push_u32_le(0)
+            }
+        }
+        .TextPointer => {
+            if v is .Null { out.push_byte(0); return }
+            out.push_byte(16)
+            for _i in 0..3 { out.push_u64_le(0) }
+            let at = out.len()
+            out.push_u32_le(0)
+            write_data(mut out, v, t)?
+            seal_u32(mut out, at, "a value")?
+        }
+        .Variant => match v {
+            .Null => out.push_u32_le(0),
+            .Variant(b) => {
+                let at = out.len()
+                out.push_u32_le(0)
+                for x in b.view_of() { write_variant(mut out, x)? }
+                seal_u32(mut out, at, "a sql_variant")?
+            }
+            _ => fail mismatch(v, t),
+        },
+    }
+}
+
+priv fn mismatch(v: Value, t: TypeInfo) -> Error {
+    if v is .Null { .Protocol("${t.id} cannot be NULL") } else { .Protocol("a ${t.id} column cannot hold this value") }
+}
+
+priv fn write_variant(mut out: std.bytes.Bytes, x: Variant) fails { Error } {
+    let t = x.info
+    if x.value is .Null { fail .Protocol("a NULL sql_variant has no type") }
+    out.push_byte(t.id.to_u8())
+    match t.id {
+        .TimeN | .DateTime2N | .DateTimeOffsetN => {
+            out.push_byte(1)
+            out.push_byte(t.scale)
+        }
+        .DecimalN | .NumericN => {
+            out.push_byte(2)
+            out.push_byte(t.precision)
+            out.push_byte(t.scale)
+        }
+        .VarBinary | .Binary => {
+            out.push_byte(2)
+            put_len(mut out, t)?
+        }
+        .VarChar | .Char | .NVarChar | .NChar => {
+            out.push_byte(7)
+            put_collation(mut out, t.collation)
+            put_len(mut out, t)?
+        }
+        .Guid | .DateN | .Int1 | .Bit | .Int2 | .Int4 | .Int8 | .SmallDateTime | .DateTime | .Float4 | .Float8 | .Money
+        | .SmallMoney => out.push_byte(0),
+        _ => fail .Protocol("a sql_variant cannot hold ${t.id}"),
+    }
+    write_data(mut out, x.value, t)?
+}
+
+/// Appends a non-NULL value's own bytes, after checking that the type can hold it.
+priv fn write_data(mut out: std.bytes.Bytes, v: Value, t: TypeInfo) fails { Error } {
+    match v {
+        .Null => { if t.id != .Null { fail mismatch(v, t) } }
+        .TinyInt(x) if t.id is .Int1 | .IntN => out.push_byte(x),
+        .SmallInt(x) if t.id is .Int2 | .IntN => out.push_u16_le(x.to_u16()),
+        .Int(x) if t.id is .Int4 | .IntN => out.push_u32_le(x.to_u32()),
+        .BigInt(x) if t.id is .Int8 | .IntN => out.push_u64_le(x.to_u64()),
+        .Bit(x) if t.id is .Bit | .BitN => out.push_byte(flag(x)),
+        .Real(x) if t.id is .Float4 | .FloatN => out.push_u32_le(x.to_bits()),
+        .Float(x) if t.id is .Float8 | .FloatN => out.push_u64_le(x.to_bits()),
+        .SmallMoney(x) if t.id is .SmallMoney | .MoneyN => out.push_u32_le(x.to_u32()),
+        .Money(x) if t.id is .Money | .MoneyN => {
+            out.push_u32_le((x.to_u64() >> 32).to_u32())
+            out.push_u32_le(x.to_u32())
+        }
+        .SmallDateTime { days, minutes } if t.id is .SmallDateTime | .DateTimeN => {
+            out.push_u16_le(days)
+            out.push_u16_le(minutes)
+        }
+        .DateTime { days, ticks } if t.id is .DateTime | .DateTimeN => {
+            out.push_u32_le(days.to_u32())
+            out.push_u32_le(ticks)
+        }
+        .Date(days) if t.id == .DateN => put_days(mut out, days)?,
+        .Time(ticks) if t.id == .TimeN => put_clock(mut out, ticks, t.scale)?,
+        .DateTime2 { days, ticks } if t.id == .DateTime2N => {
+            put_clock(mut out, ticks, t.scale)?
+            put_days(mut out, days)?
+        }
+        .DateTimeOffset { days, ticks, offset } if t.id == .DateTimeOffsetN => {
+            put_clock(mut out, ticks, t.scale)?
+            put_days(mut out, days)?
+            out.push_u16_le(offset.to_u16())
+        }
+        .Guid(u) if t.id == .Guid => put_guid(mut out, u),
+        .Decimal(d) if t.id is .DecimalN | .NumericN => {
+            if d.scale != t.scale { fail .Protocol("a decimal of scale ${d.scale} in a column of scale ${t.scale}") }
+            out.push_byte(flag(!d.negative))
+            let n = decimal_len(t.precision).to_u64() - 1
+            for i in 0..16 {
+                let b = (if i < 8 { d.lo >> (i * 8) } else { d.hi >> ((i - 8) * 8) }).to_u8()
+                if i < n { out.push_byte(b) } else if b != 0 { fail .TooLong("a decimal needs more than ${t.precision} digits") }
+            }
+        }
+        .Text(x) if is_text(t.id) => {
+            let fits = match x {
+                .Utf16(_) => t.id is .NVarChar | .NChar | .NText,
+                .Utf8(_) => t.id is .VarChar | .Char | .Text && t.collation.is_utf8(),
+                .CodePage { collation, .. } => t.id is .VarChar | .Char | .Text && collation == t.collation,
+            }
+            if !fits { fail .Protocol("a ${t.id} column uses another text encoding") }
+            out.push_bytes(x.bytes())
+        }
+        .Binary(b) if t.id is .VarBinary | .Binary | .Image | .Udt => out.push_bytes(b),
+        .Xml(b) if t.id == .Xml => out.push_bytes(b),
+        .Json(b) if t.id == .Json => out.push_bytes(b),
+        .Vector(x) if t.id == .Vector && x.element == t.element => {
+            let size = element_len(x.element)?
+            let count = x.data.len() / size
+            if x.data.len() % size != 0 || count > 0xFFFF { fail .Protocol("a vector has a partial or missing element") }
+            out.push_byte(VECTOR_FORMAT)
+            out.push_byte(VECTOR_VERSION)
+            out.push_u16_le(count.to_u16())
+            out.push_byte(x.element)
+            for _i in 0..3 { out.push_byte(0) }
+            out.push_bytes(x.data)
+        }
+        _ => fail mismatch(v, t),
+    }
+}
+
+priv fn put_days(mut out: std.bytes.Bytes, days: u32) fails { Error } {
+    if days > MAX_DAYS { fail .TooLong("day $days is past 9999-12-31") }
+    out.push_u24_le(days)
+}
+
+priv fn put_clock(mut out: std.bytes.Bytes, ticks: u64, scale: u8) fails { Error } {
+    if ticks >= TICKS_PER_DAY { fail .TooLong("a time of $ticks ticks is past midnight") }
+    let unit = ticks_per_unit(scale)
+    if ticks % unit != 0 { fail .TooLong("a time has more than $scale fraction digits") }
+    let raw = ticks / unit
+    for i in 0..clock_len(scale).to_u64() { out.push_byte((raw >> (i * 8)).to_u8()) }
+}
