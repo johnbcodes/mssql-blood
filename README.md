@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -29,6 +29,11 @@ let r = c.query("SELECT name FROM people WHERE id = @id", [mssql.Param.int("id",
 
 let rows: Vec<Vec<tds.Value>> = [[.Int(8), .Text(.from_str("Ada"))]]
 let _ = c.bulk_copy("dbo.people", .{ columns: ["id", "name"] }, rows)?
+
+// CREATE TYPE dbo.id_list AS TABLE (id int)
+let ids = c.table("dbo.id_list", [])?
+ids.add([.Int(7)])?
+let found = c.query("SELECT p.name FROM people p JOIN @ids i ON i.id = p.id", [mssql.Param.table("ids", ids)])?
 ```
 
 ## Develop
@@ -50,7 +55,7 @@ dev/sql-server.sh stop
 - [x] Wire format, mock server, SQL logins, TLS, queries, transactions
 - [x] Collations and code pages
 - [x] Bulk copy
-- [ ] Table-valued parameters
+- [x] Table-valued parameters
 - [ ] Microsoft Entra tokens
 - [ ] Always Encrypted
 - [ ] Kerberos

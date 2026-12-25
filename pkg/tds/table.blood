@@ -1,0 +1,123 @@
+/// Table-valued parameters: a whole table as one argument of an RPC.
+namespace tds
+
+/// The column is left out of the rows, and the server fills it as an INSERT without it would.
+pub const COLUMN_DEFAULT: u16 = 0x0200
+
+priv const TYPE_TABLE: u8 = 0xF3
+priv const NO_TABLE: u16 = 0xFFFF
+priv const TABLE_END: u8 = 0x00
+priv const TABLE_ROW: u8 = 0x01
+priv const TABLE_ORDER_UNIQUE: u8 = 0x10
+priv const TABLE_COLUMN_ORDER: u8 = 0x11
+/// The most columns a table type can have.
+pub const MAX_TABLE_COLUMNS: u64 = 1024
+
+/// Rows for a parameter of a table type. They are kept as they go over the wire, which is much
+/// smaller than as values.
+@derive(Eq, Show)
+pub struct Table {
+    /// Every column of the type, in its order. Names do not travel.
+    pub columns: Vec<Column>,
+    priv rows: u64 = 0,
+    priv data: Vec<u8> = [],
+}
+
+/// A table of rows that are written already: for each `start_table_row`, then `write_bulk_value`
+/// for every column but those marked `COLUMN_DEFAULT`.
+pub fn Table.of_rows(move columns: Vec<Column>, rows: u64, move data: Vec<u8>) -> Table {
+    Table { columns: move columns, rows, data: move data }
+}
+
+/// The number of rows.
+pub fn Table.len(t: Table) -> u64 { t.rows }
+
+/// Appends what comes before the values of a row.
+pub fn start_table_row(mut out: std.bytes.Bytes) { out.push_byte(TABLE_ROW) }
+
+/// The rows as values, for a server.
+pub fn Table.values(t: Table) -> Vec<Vec<Value>> fails { Error } {
+    let r = std.bytes.Reader.new(t.data)
+    let out: Vec<Vec<Value>> = []
+    for _i in 0..t.rows { out.push(read_table_row(mut r, t.columns)?) }
+    out
+}
+
+/// Reads a row and the mark before it.
+priv fn read_table_row(mut r: std.bytes.Reader, columns: [Column]) -> Vec<Value> fails { Error } {
+    let mark = get_u8(mut r)?
+    if mark != TABLE_ROW { fail .Protocol("a table cannot hold token $mark") }
+    let row: Vec<Value> = []
+    for i in 0..columns.len() {
+        if columns[i].flags & COLUMN_DEFAULT != 0 { continue }
+        let v = Value.read(mut r, columns[i].info)?
+        row.push(move v)
+    }
+    row
+}
+
+/// `names` are the type's database, schema and own name. The server takes no database.
+priv fn write_table(mut out: std.bytes.Bytes, names: [str], v: Value) fails { Error } {
+    if names.len() != 3 || names[2].is_empty() { fail .Protocol("a table type needs its database, schema and own name") }
+    out.push_byte(TYPE_TABLE)
+    for n in names { put_b_varchar(mut out, n, "a table type's name")? }
+    match v {
+        .Null => {
+            out.push_u16_le(NO_TABLE)
+            out.push_byte(TABLE_END)
+        }
+        .Table(t) => {
+            let n = t.columns.len()
+            if n == 0 || n > MAX_TABLE_COLUMNS { fail .TooLong("$n columns; a table type has 1 to $MAX_TABLE_COLUMNS") }
+            out.push_u16_le(n.to_u16())
+            for c in t.columns {
+                out.push_u32_le(c.user_type)
+                out.push_u16_le(c.flags)
+                c.info.write(mut out)?
+                out.push_byte(0)
+            }
+            out.push_byte(TABLE_END)
+            out.push_bytes(t.data)
+        }
+        _ => fail .Protocol("a table parameter needs a table"),
+    }
+    out.push_byte(TABLE_END)
+}
+
+/// Reads what follows the type id: the type's names and the table.
+priv fn read_table(mut r: std.bytes.Reader) -> (Vec<str>, Value) fails { Error } {
+    let names: Vec<str> = [get_b_varchar(mut r)?, get_b_varchar(mut r)?, get_b_varchar(mut r)?]
+    let count = get_u16(mut r)?
+    let columns: Vec<Column> = []
+    if count != NO_TABLE {
+        if count.to_u64() > MAX_TABLE_COLUMNS { fail .Protocol("a table of $count columns") }
+        for _i in 0..count.to_u64() {
+            let user_type = get_u32(mut r)?
+            let flags = get_u16(mut r)?
+            let info = TypeInfo.read(mut r)?
+            if info.id is .Text | .NText | .Image { fail .Unsupported("a ${info.id} column in a table") }
+            columns.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type })
+        }
+    }
+    while true {
+        // Hints on how the rows are sorted, or on which column each value is for.
+        match get_u8(mut r)? {
+            TABLE_END => break,
+            TABLE_ORDER_UNIQUE => { let n = get_u16(mut r)?.to_u64(); let _ = get_bytes(mut r, n * 3)? }
+            TABLE_COLUMN_ORDER => fail .Unsupported("a table with its columns in another order"),
+            kind => fail .Protocol("a table cannot hold token $kind"),
+        }
+    }
+    let rest = rest_of(r)
+    let scan = std.bytes.Reader.new(rest)
+    let rows: u64 = 0
+    while scan.peek_u8() is .Some(TABLE_ROW) {
+        let _ = read_table_row(mut scan, columns)?
+        rows += 1
+    }
+    let len = scan.pos()
+    let data = get_bytes(mut r, len)?.to_vec()
+    let end = get_u8(mut r)?
+    if end != TABLE_END { fail .Protocol("a table cannot hold token $end") }
+    (move names, if count == NO_TABLE { .Null } else { .Table(Table { columns: move columns, rows, data: move data }) })
+}

@@ -20,6 +20,8 @@ pub struct Connection {
     pub token: Option<Vec<u8>> = .None,
     /// The transaction headers of the batches and procedure calls that had them.
     pub requests: Vec<tds.RequestHeaders> = [],
+    /// The procedure calls, with all their arguments.
+    pub calls: Vec<tds.RpcCall> = [],
     pub transactions: Vec<tds.TransactionCommand> = [],
     /// What was bulk loaded. The mock takes any rows, whether or not an INSERT BULK came first.
     pub loads: Vec<tds.BulkLoad> = [],
@@ -237,6 +239,7 @@ priv fn call(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fails { t
             }
             text.push("\n")
         }
+        s.record.calls.append_move(move request.calls)
     } catch {
         // Not a kind of parameter `tds` can read. The query is still in there as UTF-16, at an
         // even or an odd offset.

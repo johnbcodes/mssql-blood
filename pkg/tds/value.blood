@@ -192,6 +192,8 @@ pub enum Value {
     Json(Vec<u8>),
     Vector(Vector),
     Variant(Box<Variant>),
+    /// Only for a parameter of a table type.
+    Table(Table),
 }
 
 priv const TICKS_PER_DAY: u64 = 864_000_000_000
@@ -228,6 +230,7 @@ pub fn Value.read(mut r: std.bytes.Reader, t: TypeInfo) -> Value fails { Error }
             if n > MAX_VALUE_LEN { fail .Protocol("a ${t.id} value of $n bytes is over 2 GB") }
             bytes_value(get_bytes(mut r, n)?.to_vec(), t)
         }
+        .Table => fail .Unsupported("a table here"),
         .Variant => {
             let n = get_u32(mut r)?.to_u64()
             if n == 0 { return .Null }
@@ -327,6 +330,7 @@ priv fn read_data(d: [u8], t: TypeInfo) -> Value fails { Error } {
         .VarBinary | .Binary | .VarChar | .Char | .NVarChar | .NChar | .Udt | .Xml | .Json | .Text | .NText | .Image =>
             bytes_value(d.to_vec(), t),
         .Variant => fail .Protocol("a sql_variant cannot hold another"),
+        .Table => fail .Unsupported("a table here"),
     }
 }
 
@@ -465,6 +469,7 @@ pub fn Value.write(v: Value, mut out: std.bytes.Bytes, t: TypeInfo) fails { Erro
             write_data(mut out, v, t)?
             seal_u32(mut out, at, "a value")?
         }
+        .Table => fail .Protocol("only a parameter can be a table"),
         .Variant => match v {
             .Null => out.push_u32_le(0),
             .Variant(b) => {

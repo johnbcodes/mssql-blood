@@ -1,0 +1,99 @@
+/// Tables as parameters against `mssql_mock`.
+namespace mssql
+
+priv fn table_script() -> mssql_mock.Script fails { tds.Error } {
+    let script = mssql_mock.Script.new()?
+    script.on("DECLARE @t [dbo].[it]]ems]; SELECT TOP (0) * FROM @t", mssql_mock.Response.rows([
+        tds.Column { name: "id", info: .fixed(.Int4), flags: tds.COLUMN_IDENTITY },
+        tds.Column { name: "n", info: .fixed(.Int4), flags: 8 },
+        tds.Column { name: "s", info: .varchar(10, .{ info: 0x0411 }), flags: 9 },
+        tds.Column { name: "S", info: .decimal(5, 2), flags: 9 },
+        tds.Column { name: "sum", info: .int(4), flags: 0x21 },
+        tds.Column { name: "x", info: tds.TypeInfo { id: .Xml, len: tds.MAX_LEN }, flags: 11 },
+        tds.Column { name: "v", info: tds.TypeInfo { id: .Binary, len: 8 }, flags: 8, user_type: 80 },
+    ], []))?
+    script
+}
+
+priv fn calls_of(state: std.sync.Mutex<mssql_mock.State>) -> Vec<tds.RpcCall> { state.with { mut s => s.connections[0].calls.clone() } }
+
+test "a table goes out as its type has it" {
+    provide { Machine } {
+        with_client<Error>(table_script()?) { mut c, state =>
+            let t = c.table("dbo.[it]]ems]", [])?
+            assert [x.name.clone() for x in t.columns] == ["n", "s", "S", "x"]
+            t.add([.TinyInt(7), .Text(.from_str("日本")), .Int(3), .Text(.from_str("<a/>"))])?
+            t.add([.Null, .Null, .Null, .Null])?
+            assert t.len() == 2
+            let _ = c.call("p", [Param.table("rows", t), Param.int("k", 1)])?
+            let p = calls_of(state)[0].params[0].clone()
+            assert p.name == "@rows" && p.status == 0 && p.info.names == ["", "dbo", "it]ems"]
+            let .Table(sent) = p.value else { fail Error.Protocol("no table") }
+            let d = tds.COLUMN_DEFAULT
+            assert [x.flags for x in sent.columns] == [d, 1, 1, 1, d, 1, d]
+            // The server takes xml only as text here.
+            assert sent.columns[1].info == .int(4) && sent.columns[5].info.id is .NVarChar
+            let japanese = tds.Text.CodePage { bytes: [0x93, 0xFA, 0x96, 0x7B], collation: .{ info: 0x0411 } }
+            assert asked(try sent.values())? == [
+                [.Int(7), .Text(japanese), .Decimal(tds.Decimal { lo: 300, precision: 5, scale: 2 }), .Text(.from_str("<a/>"))],
+                [.Null, .Null, .Null, .Null],
+            ]
+        }?
+    }
+}
+
+test "a table filled in another order" {
+    provide { Machine } {
+        with_client<Error>(table_script()?) { mut c, state =>
+            // The exact name wins over one in another case.
+            let t = c.table("dbo.[it]]ems]", ["S", "N"])?
+            assert [x.name.clone() for x in t.columns] == ["S", "n"]
+            t.add([.Int(3), .Int(4)])?
+            let _ = c.call("p", [Param.table("rows", t)])?
+            // Used again: with more rows, and with none.
+            t.add([.Int(5), .Int(6)])?
+            let _ = c.call("p", [Param.table("rows", t)])?
+            t.clear()
+            assert t.len() == 0
+            let _ = c.call("p", [Param.table("rows", t)])?
+            let got: Vec<Vec<i32>> = []
+            for call in calls_of(state) {
+                let .Table(sent) = call.params[0].value else { fail Error.Protocol("no table") }
+                let d = tds.COLUMN_DEFAULT
+                assert [x.flags for x in sent.columns] == [d, 1, d, 1, d, d, d]
+                got.push([if r[0] is .Int(n) { n } else { 0 } for r in asked(try sent.values())?])
+            }
+            assert got == [[4], [4, 6], []]
+        }?
+    }
+}
+
+test "table rows that do not fit are left out" {
+    provide { Machine } {
+        with_client<Error>(table_script()?) { mut c, state =>
+            let t = c.table("dbo.[it]]ems]", ["s", "n"])?
+            t.add([.Text(.from_str("a")), .Int(1)])?
+            assert (try t.add([.Int(1)])) is .Err(.Usage(why)) && why == "row 2: 1 values for 2 columns"
+            // The first of the type's columns fits here, the second does not.
+            assert (try t.add([.Text(.from_str("far too long")), .Int(2)])) is .Err(.Usage(why)) && std.text.starts_with(why, "row 2: column \"s\": ")
+            assert (try t.add([.Text(.from_str("é")), .Int(2)])) is .Err(.Usage(_))
+            t.add([.Text(.from_str("b")), .Int(3)])?
+            let _ = c.call("p", [Param.table("rows", t)])?
+            let .Table(sent) = calls_of(state)[0].params[0].value.clone() else { fail Error.Protocol("no table") }
+            assert t.len() == 2 && [r[0].clone() for r in asked(try sent.values())?] == [.Int(1), .Int(3)]
+        }?
+    }
+}
+
+test "tables and columns that cannot be" {
+    provide { Machine } {
+        with_client<Error>(table_script()?) { mut c, state =>
+            for name in ["", "a.b.c", "db..t", "a]"] { assert (try c.table(name, [])) is .Err(.Usage(_)) }
+            for name in ["id", "sum", "v", "nope"] { assert (try c.table("dbo.[it]]ems]", [name.clone()])) is .Err(.Usage(_)) }
+            assert (try c.table("dbo.[it]]ems]", ["n", "N"])) is .Err(.Usage(_))
+            let t = c.table("dbo.[it]]ems]", [])?
+            assert (try c.call("p", [Param.table("rows", t).out()])) is .Err(.Usage(_))
+            assert calls_of(state).is_empty() && c.batch("SELECT 1")?.sets.len() == 1
+        }?
+    }
+}

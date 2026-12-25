@@ -1,0 +1,113 @@
+namespace tds
+
+priv fn sample_columns() -> Vec<Column> { [
+    Column { info: .int(4), flags: COLUMN_NULLABLE },
+    Column { info: .int(8), flags: COLUMN_DEFAULT },
+    Column { info: .nvarchar_max(), flags: COLUMN_NULLABLE },
+] }
+
+priv fn sample_rows() -> Vec<Vec<Value>> { [[.Int(7), .Text(.from_str("é"))], [.Null, .Null]] }
+
+priv fn table_of(columns: [Column], rows: [Vec<Value>]) -> Table fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        start_table_row(mut out)
+        let next: u64 = 0
+        for c in columns {
+            if c.flags & COLUMN_DEFAULT != 0 { continue }
+            write_bulk_value(mut out, row[next], c.info)?
+            next += 1
+        }
+    }
+    Table.of_rows(columns.to_vec(), rows.len(), out.into_vec())
+}
+
+priv fn table_call(names: [str], move value: Value) -> RpcCall {
+    RpcCall { procedure: .Id(10), params: [
+        Parameter { name: "@t", info: TypeInfo { id: .Table, names: names.to_vec() }, value: move value },
+        Parameter { info: .int(4), value: .Int(1) },
+    ] }
+}
+
+test "a table's bytes" {
+    let table = table_of(sample_columns(), sample_rows())?
+    assert table.len() == 2 && table.values()? == sample_rows()
+    let call = table_call(["", "dbo", "t"], .Table(move table))
+    let body = rpc_body([call.clone()])?
+    let as_sent: [u8] = [
+        2, 0x40, 0, 0x74, 0, 0,
+        0xF3, 0, 3, 0x64, 0, 0x62, 0, 0x6F, 0, 1, 0x74, 0,
+        3, 0,
+        0, 0, 0, 0, 1, 0, 0x26, 4, 0,
+        0, 0, 0, 0, 0, 2, 0x26, 8, 0,
+        0, 0, 0, 0, 1, 0, 0xE7, 0xFF, 0xFF, 0x09, 0x04, 0xD0, 0x00, 52, 0,
+        0,
+        1, 4, 7, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 0xE9, 0, 0, 0, 0, 0,
+        1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0,
+        // The next parameter.
+        0, 0, 0x26, 4, 4, 1, 0, 0, 0,
+    ]
+    assert body[28..] == as_sent
+    assert read_rpc(body)?.calls == [move call]
+    for n in 28..body.len() { if n != 28 && n != body.len() - 9 { assert (try read_rpc(body[0..n])) is .Err(.Protocol(_)) } }
+}
+
+test "tables without rows, and none at all" {
+    let empty = table_call(["", "", "t"], .Table(table_of(sample_columns(), [])?))
+    let none = table_call(["", "dbo", "t"], .Null)
+    let body = rpc_body([empty.clone(), none.clone()])?
+    assert read_rpc(body)?.calls == [move empty, none.clone()]
+    let alone = rpc_body([move none])?
+    // No columns, no hints, no rows.
+    assert alone[46..50] == [0xFF, 0xFF, 0, 0]
+}
+
+test "hints about a table's rows are skipped" {
+    let body = rpc_body([table_call(["", "", "t"], .Table(table_of([Column { info: .int(4) }], [[.Int(5)]])?))])?
+    // After the only column's description.
+    let at: u64 = 28 + 6 + 6 + 2 + 9
+    assert body[at..at + 2] == [0, 1]
+    let hinted = body[0..at].to_vec()
+    hinted.push_bytes([0x10, 1, 0, 1, 0, 5])
+    hinted.push_bytes(body[at..])
+    assert read_rpc(hinted)?.calls == read_rpc(body)?.calls
+    let reordered = body[0..at].to_vec()
+    reordered.push_bytes([0x11, 1, 0, 1, 0])
+    reordered.push_bytes(body[at..])
+    assert (try read_rpc(reordered)) is .Err(.Unsupported(_))
+}
+
+test "tables that cannot be sent" {
+    let one = table_of([Column { info: .int(4) }], [])?
+    assert (try rpc_body([table_call(["", "", ""], .Table(one.clone()))])) is .Err(.Protocol(_))
+    assert (try rpc_body([table_call(["t"], .Table(one.clone()))])) is .Err(.Protocol(_))
+    assert (try rpc_body([table_call(["", "", "t"], .Int(1))])) is .Err(.Protocol(_))
+    assert (try rpc_body([table_call(["", "", "t"], .Table(.of_rows([], 0, [])))])) is .Err(.TooLong(_))
+    let many = [Column { info: .int(4) } for _i in 0..1025]
+    assert (try rpc_body([table_call(["", "", "t"], .Table(.of_rows(many[0..1024].to_vec(), 0, [])))])) is .Ok(_)
+    assert (try rpc_body([table_call(["", "", "t"], .Table(.of_rows(move many, 0, [])))])) is .Err(.TooLong(_))
+    // Nor anywhere but in a parameter.
+    let out = std.bytes.Bytes.new()
+    assert (try TypeInfo.write(TypeInfo { id: .Table }, mut out)) is .Err(.Protocol(_))
+    assert (try Value.write(.Table(move one), mut out, .int(4))) is .Err(.Protocol(_))
+}
+
+test "any bytes can be read as a table" (seed: u64, mut t: std.Tape) {
+    let body = rpc_body([table_call(["", "dbo", "t"], .Table(table_of(sample_columns(), sample_rows())?))])?
+    let cut = if t.pick(2) == 0 { body.len() } else { 29 + t.pick(body.len() - 29) }
+    let bytes = body[0..cut].to_vec()
+    for _i in 0..t.pick(4) { bytes[28 + t.pick(cut - 28)] = t.pick(256).to_u8() }
+    for _i in 0..t.pick(40) { bytes.push(if t.pick(3) == 0 { 1 } else { t.pick(256).to_u8() }) }
+    match try read_rpc(bytes) {
+        .Err(e) => assert !(e is .Incomplete { .. }),
+        // What was read makes sense, and can be sent on.
+        .Ok(r) => for c in r.calls { for p in c.params { if p.value is .Table(table) {
+            assert table.values()?.len() == table.len()
+            if table.columns.len() > 0 && !p.info.names[2].is_empty() {
+                let again = read_rpc(rpc_body([table_call(p.info.names, p.value.clone())])?)?
+                assert again.calls[0].params[0].value is .Table(same) && same.values()?.len() == table.len()
+            }
+        } } },
+    }
+}

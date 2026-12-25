@@ -1,0 +1,116 @@
+/// Tables as parameters against a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+/// Runs `body` in a new database, for types cannot be temporary, and removes it afterwards.
+@inline priv fn in_new_database<E>(name: str, body: |mut Client| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error, E } {
+    let .Some(config) = real(.On) else { return }
+    let c = connect(config)?
+    defer c.close()
+    let _ = c.batch("DROP DATABASE IF EXISTS $name; CREATE DATABASE $name")?
+    let _ = c.batch("USE $name")?
+    defer { let _ = try c.batch("USE master; DROP DATABASE $name") }
+    body(mut c)?
+}
+
+@tag("live") test "live: a table of every type" {
+    provide { Real } {
+        in_new_database<Error>("blood_tvp_types") { mut c =>
+            let columns = "a bit, b tinyint, c smallint, d int, e bigint, f real, g float, h decimal(5, 2), i decimal(38, 10), j numeric(18, 0), k smallmoney, l money, m date, n time(0), o time(7), p datetime2(3), q datetime2(7), r datetimeoffset(5), s smalldatetime, t datetime, u uniqueidentifier, v char(5), w varchar(20), x varchar(max), y nchar(5), z nvarchar(20), aa nvarchar(max), ab binary(4), ac varbinary(20), ad varbinary(max), ae text, af ntext, ag image, ah xml, ai sql_variant, aj hierarchyid, ak geography, al varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8, am char(4) COLLATE Japanese_90_CI_AS"
+            let values = "1, 255, -32768, -2147483648, -9223372036854775808, -1.5, 1e300, -123.45, 1234567890123456789012345678.0123456789, -999999999999999999, -214748.3648, 922337203685477.5807, '9999-12-31', '23:59:59', '23:59:59.9999999', '2024-02-29 12:34:56.789', '0001-01-01', '2024-02-29 12:34:56.78901 +05:30', '2079-06-06 23:59', '9999-12-31 23:59:59.997', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 'ab', 'é€', REPLICATE(CAST('é' AS varchar(max)), 100000), N'ł', N'żółć 🦀', REPLICATE(CAST(N'日本' AS nvarchar(max)), 100000), 0x01, 0x0102, CAST(REPLICATE(CAST('x' AS varchar(max)), 300000) AS varbinary(max)), 'é', N'ł', 0x0102, N'<a b=\"ł\">é</a>', CAST(1.50 AS decimal(5, 2)), '/1/2/', geography::Point(47, -122, 4326), N'ł🦀', N'日'"
+            let _ = c.batch("CREATE TYPE dbo.every AS TABLE ($columns); CREATE TABLE kept ($columns); INSERT kept VALUES ($values), (${std.text.join(["NULL" for _i in 0..39], ", ")})")?
+            let source = c.batch("SELECT * FROM kept")?.sets[0].rows.clone()
+            let t = c.table("dbo.every", [])?
+            for row in source { t.add(row)? }
+            assert c.query("SELECT * FROM @t", [Param.table("t", t)])?.sets[0].rows == source
+            // The server agrees, for what it can compare.
+            let compared = "a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, CAST(v AS varbinary(5)), CAST(w AS varbinary(20)), CAST(x AS varbinary(max)), CAST(y AS varbinary(10)), CAST(z AS varbinary(40)), CAST(aa AS varbinary(max)), ab, ac, ad, CAST(CAST(ae AS varchar(max)) AS varbinary(max)), CAST(CAST(af AS nvarchar(max)) AS varbinary(max)), CAST(ag AS varbinary(max)), CAST(ah AS nvarchar(max)), ai, SQL_VARIANT_PROPERTY(ai, 'Scale'), aj, CAST(ak AS varbinary(max)), CAST(al AS varbinary(20)), CAST(am AS varbinary(4))"
+            let same = c.query("SELECT COUNT(*) FROM (SELECT $compared FROM @t INTERSECT SELECT $compared FROM kept) x (${std.text.join(["c$i" for i in 0..40], ", ")})", [Param.table("t", t)])?
+            assert one(same) == .Int(2)
+        }?
+    }
+}
+
+@tag("live") test "live: a table of json and vectors" {
+    provide { Real } {
+        if major()? < 17 { return }
+        in_new_database<Error>("blood_tvp_json") { mut c =>
+            let _ = c.batch("CREATE TYPE dbo.js AS TABLE (j json, v vector(3))")?
+            let source = c.batch("SELECT CAST(N'{\"a\":\"é🦀\"}' AS json), CAST('[1, -2.5, 3]' AS vector(3)) UNION ALL SELECT NULL, NULL")?.sets[0].rows.clone()
+            let t = c.table("dbo.js", [])?
+            for row in source { t.add(row)? }
+            assert c.query("SELECT * FROM @t", [Param.table("t", t)])?.sets[0].rows == source
+        }?
+    }
+}
+
+@tag("live") test "live: tables in queries, procedures and prepared statements" {
+    provide { Real } {
+        in_new_database<Error>("blood_tvp_calls") { mut c =>
+            for sql in [
+                "CREATE SCHEMA odd", "CREATE TYPE odd.[a ]].b] AS TABLE (id int IDENTITY(10, 1), n int NOT NULL DEFAULT 7, m int DEFAULT 8, two AS (n * 2), v rowversion)",
+                "CREATE PROCEDURE total @by int, @rows odd.[a ]].b] READONLY, @sum int OUTPUT AS SELECT @sum = SUM(n * @by) FROM @rows",
+            ] { let _ = c.batch(sql)? }
+            let all = "SELECT id, n, m, two FROM @t ORDER BY id"
+            let t = c.table("odd.[a ]].b]", [])?
+            assert [x.name.clone() for x in t.columns] == ["n", "m"]
+            assert c.query(all, [Param.table("t", t)])?.sets[0].rows.is_empty()
+            t.add([.Int(1), .Int(2)])?
+            t.add([.Int(3), .Null])?
+            let filled: Vec<Vec<tds.Value>> = [[.Int(10), .Int(1), .Int(2), .Int(2)], [.Int(11), .Int(3), .Null, .Int(6)]]
+            assert c.query(all, [Param.table("t", t)])?.sets[0].rows == filled
+            assert c.call("total", [Param.int("by", 10), Param.table("rows", t), Param.int("sum", 0).out()])?.output("sum") == .Some(.Int(40))
+            // Left out, a table parameter is empty.
+            assert c.call("total", [Param.int("by", 10), Param.int("sum", 0).out()])?.output("sum") == .Some(.Null)
+            // Columns that are not listed get their defaults, in any order.
+            let m = c.table("odd.[a ]].b]", ["M"])?
+            m.add([.Int(5)])?
+            assert c.query(all, [Param.table("t", m)])?.sets[0].rows == [[.Int(10), .Int(7), .Int(5), .Int(14)]]
+            let mn = c.table("odd.[a ]].b]", ["m", "n"])?
+            mn.add([.Int(5), .Int(6)])?
+            assert c.query(all, [Param.table("t", mn)])?.sets[0].rows == [[.Int(10), .Int(6), .Int(5), .Int(12)]]
+
+            let p = c.prepare("SELECT SUM(n) + @more FROM @t", [Param.table("t", t), Param.int("more", 0)])?
+            assert one(c.run(p, [Param.table("t", t), Param.int("more", 100)])?) == .Int(104)
+            assert one(c.run(p, [Param.table("t", mn), Param.int("more", 1)])?) == .Int(7)
+            c.unprepare(p)?
+            // Two in one query.
+            assert one(c.query("SELECT COUNT(*) FROM @a CROSS JOIN @b", [Param.table("a", t), Param.table("b", t)])?) == .Int(4)
+        }?
+    }
+}
+
+@tag("live") test "live: tables the server refuses" {
+    provide { Real } {
+        in_new_database<Error>("blood_tvp_refused") { mut c =>
+            let _ = c.batch("CREATE TYPE dbo.keyed AS TABLE (n int NOT NULL PRIMARY KEY, CHECK (n < 100))")?
+            assert (try c.table("dbo.nothing", [])) is .Err(e) && e.number() is .Some(_)
+            assert (try c.table("nothing", [])) is .Err(e) && e.number() is .Some(_)
+            let cases: Vec<(Vec<tds.Value>, u32)> = [([.Int(2), .Int(2)], 2627), ([.Int(200)], 547), ([.Null], 515)]
+            for (values, number) in cases {
+                let t = c.table("dbo.keyed", [])?
+                for v in values { t.add([v.clone()])? }
+                assert (try c.query("SELECT COUNT(*) FROM @t", [Param.table("t", t)])) is .Err(e) && e.number() == .Some(number)
+                assert one(c.batch("SELECT 1")?) == .Int(1)
+            }
+            // Changed since the table was made.
+            let old = c.table("dbo.keyed", [])?
+            old.add([.Int(1)])?
+            let _ = c.batch("DROP TYPE dbo.keyed; CREATE TYPE dbo.keyed AS TABLE (n int, m int)")?
+            assert (try c.query("SELECT COUNT(*) FROM @t", [Param.table("t", old)])) is .Err(e) && e.number() is .Some(_)
+            assert one(c.batch("SELECT 1")?) == .Int(1)
+        }?
+    }
+}
+
+@tag("live") test "live: large tables" {
+    provide { Real } {
+        in_new_database<Error>("blood_tvp_large") { mut c =>
+            let _ = c.batch("CREATE TYPE dbo.big AS TABLE (n int, s nvarchar(40), x nvarchar(max))")?
+            let t = c.table("dbo.big", [])?
+            for i in 0..100000 { t.add([.Int(i.to_i32()), .Text(.from_str("row $i é")), if i % 1000 == 0 { .Text(.from_str(std.text.repeat("日", 20000))) } else { .Null }])? }
+            let r = c.query("SELECT COUNT(*), SUM(CAST(n AS bigint)), SUM(CASE WHEN s = CONCAT(N'row ', n, N' é') THEN 1 END), SUM(LEN(x)) FROM @t", [Param.table("t", t)])?
+            assert r.sets[0].rows[0] == [.Int(100000), .BigInt(4999950000), .Int(100000), .BigInt(2000000)]
+        }?
+    }
+}

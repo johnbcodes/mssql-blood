@@ -117,7 +117,8 @@ pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std
     expect_loading(c)?
     c.load.seen += 1
     let at = c.load.body.len()
-    if put_row(mut c.load.body, row, c.load.columns) is .Some(why) {
+    tds.start_bulk_row(mut c.load.body)
+    if put_values(mut c.load.body, row, c.load.columns, []) is .Some(why) {
         c.load.body.truncate(at)
         fail .Usage("row ${c.load.seen}: $why")
     }
@@ -181,14 +182,16 @@ priv fn send_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Poll, s
     asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns))?
 }
 
-/// Returns what is wrong with the row, if anything. Part of it may be in `out` then.
-priv fn put_row(mut out: std.bytes.Bytes, row: [tds.Value], columns: [tds.Column]) -> Option<str> {
+/// Appends a value for each column, converted to its type. The value for column `i` is number
+/// `from[i]` in the row, or number `i` if `from` is empty. Returns what is wrong with the row, if
+/// anything, and part of it may be in `out` then.
+priv fn put_values(mut out: std.bytes.Bytes, row: [tds.Value], columns: [tds.Column], from: [u64]) -> Option<str> {
     if row.len() != columns.len() { return .Some("${row.len()} values for ${columns.len()} columns") }
-    tds.start_bulk_row(mut out)
     for i in 0..row.len() {
+        let at = if from.is_empty() { i } else { from[i] }
         let info = columns[i].info
         let done: Result<(), tds.Error> = try {
-            if converted(row[i], info)? is .Some(v) { tds.write_bulk_value(mut out, v, info)? } else { tds.write_bulk_value(mut out, row[i], info)? }
+            if converted(row[at], info)? is .Some(v) { tds.write_bulk_value(mut out, v, info)? } else { tds.write_bulk_value(mut out, row[at], info)? }
         }
         if done is .Err(e) { return .Some("column \"${columns[i].name}\": ${wire_text(e)}") }
     }
@@ -313,9 +316,14 @@ priv fn bracketed(name: str) -> str { "[${std.text.replace(name, "]", "]]")}]" }
 @derive(Copy, Eq)
 priv enum NamePart { Start, Plain, Quoted(u32), MaybeOver(u32), Over }
 
-/// A table's name with every part in brackets, so that nothing but a name gets into a statement.
+/// A name with every part in brackets, so that nothing but a name gets into a statement.
 priv fn quoted_name(name: str) -> str fails { Error } {
-    let out = ""
+    std.text.join([if p.is_empty() { "" } else { bracketed(p) } for p in name_parts(name)?], ".")
+}
+
+/// The parts of a name as SQL writes it. Those in the middle can be empty, as in `db..people`.
+priv fn name_parts(name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
     let part = ""
     let at: NamePart = .Start
     for ch: u32 in name.chars() {
@@ -328,8 +336,7 @@ priv fn quoted_name(name: str) -> str fails { Error } {
             .Quoted(close) => if ch == close { at = .MaybeOver(close) } else { std.text.push_scalar(mut part, ch) },
             _ if ch == 0x2E => {
                 let whole = if at is .Plain { std.text.trim(part) } else { part.clone() }
-                if !whole.is_empty() { out.push(bracketed(whole)) }
-                out.push(".")
+                out.push(move whole)
                 part = ""
                 at = .Start
             }
@@ -338,14 +345,14 @@ priv fn quoted_name(name: str) -> str fails { Error } {
             .Start if ch == 0x22 => at = .Quoted(0x22),
             .Over if ch == 0x20 => {}
             _ => {
-                if at is .Over || ch == 0x5B || ch == 0x5D || ch == 0x22 { fail .Usage("$name is not a table's name") }
+                if at is .Over || ch == 0x5B || ch == 0x5D || ch == 0x22 { fail .Usage("\"$name\" is not a name") }
                 std.text.push_scalar(mut part, ch)
                 at = .Plain
             }
         }
     }
     let whole = if at is .Plain { std.text.trim(part) } else { part.clone() }
-    if at is .Quoted(_) || whole.is_empty() { fail .Usage("$name is not a table's name") }
-    out.push(bracketed(whole))
+    if at is .Quoted(_) || whole.is_empty() { fail .Usage("\"$name\" is not a name") }
+    out.push(move whole)
     out
 }

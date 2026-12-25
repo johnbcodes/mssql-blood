@@ -1,0 +1,106 @@
+/// Tables as parameters: many rows for one query or procedure.
+namespace mssql
+
+/// Rows of a table type, for `Param.table`. It holds them ready to send. For a great many rows,
+/// `bulk_copy` into a temporary table is lighter.
+pub struct Table {
+    /// What a row has to fill, in order.
+    pub columns: Vec<tds.Column>,
+    priv schema: str,
+    priv name: str,
+    /// Every column of the type as it is sent, in the type's order.
+    priv wire: Vec<tds.Column>,
+    /// Those that rows fill, also in the type's order, and which value of a row is for each.
+    priv filled: Vec<tds.Column>,
+    priv from: Vec<u64>,
+    priv body: std.bytes.Bytes,
+    priv rows: u64 = 0,
+}
+
+/// An empty table of a type made with `CREATE TYPE .. AS TABLE`, whose columns the server is asked
+/// for. Keep it, or a clone, to save asking again.
+///
+///     let ids = c.table("dbo.id_list", [])?
+///     ids.add([.Int(7)])?
+///     let r = c.query("SELECT p.* FROM people p JOIN @ids i ON i.id = p.id", [Param.table("ids", ids)])?
+///
+/// `columns` are those that each row fills, in this order; the others get their defaults. An empty
+/// list means every column that takes values, in the type's order. The type has to be in the
+/// current database.
+pub fn Client.table(mut c: Client, type_name: str, columns: [str]) -> Table
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let parts = name_parts(type_name)?
+    if parts.len() > 2 { fail .Usage("a table type has to be in the current database, so $type_name can only have a schema and a name") }
+    let target = quoted_name(type_name)?
+    let all = one_set(c.batch("DECLARE @t $target; SELECT TOP (0) * FROM @t")?)?.columns.clone()
+    let order: Vec<u64> = []
+    for wanted in columns {
+        let at = column_named(all, wanted) ?? { fail .Usage("$target has no column \"$wanted\"") }
+        if !takes_values(all[at]) { fail .Usage("the server fills the column \"${all[at].name}\" by itself") }
+        for o in order { if o == at { fail .Usage("the column \"$wanted\" is listed twice") } }
+        order.push(at)
+    }
+    if columns.is_empty() { for i in 0..all.len() { if takes_values(all[i]) { order.push(i) } } }
+
+    let t = Table {
+        columns: [all[i].clone() for i in order], schema: if parts.len() == 2 { parts[0].clone() } else { "" }, name: parts[parts.len() - 1].clone(),
+        wire: [], filled: [], from: [], body: std.bytes.Bytes.new(),
+    }
+    for i in 0..all.len() {
+        let col = tds.Column { name: all[i].name.clone(), info: table_type(all[i].info, c.collation)?, flags: tds.COLUMN_NULLABLE }
+        let source: Option<u64> = .None
+        for k in 0..order.len() { if order[k] == i { source = .Some(k) } }
+        match source {
+            .Some(k) => { t.from.push(k); t.filled.push(col.clone()) }
+            .None => col.flags = tds.COLUMN_DEFAULT,
+        }
+        t.wire.push(move col)
+    }
+    t
+}
+
+/// Adds a row. Values convert as for `bulk_copy`, but NULL is always NULL and never a default. A
+/// row that does not fit fails with `Usage` and is left out.
+pub fn Table.add(mut t: Table, row: [tds.Value]) fails { Error } {
+    let at = t.body.len()
+    tds.start_table_row(mut t.body)
+    if put_values(mut t.body, row, t.filled, t.from) is .Some(why) {
+        t.body.truncate(at)
+        fail .Usage("row ${t.rows + 1}: $why")
+    }
+    t.rows += 1
+}
+
+/// The number of rows.
+pub fn Table.len(t: Table) -> u64 { t.rows }
+
+/// Removes the rows and keeps the columns.
+pub fn Table.clear(mut t: Table) {
+    t.body.clear()
+    t.rows = 0
+}
+
+/// The column's place: the one with just this name, or else in any case.
+priv fn column_named(all: [tds.Column], name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].name == name { return .Some(i) } }
+    let wanted = std.text.upper(name)
+    for i in 0..all.len() { if std.text.upper(all[i].name) == wanted { return .Some(i) } }
+    .None
+}
+
+/// Computed and identity columns are not marked as writable. Unlike in a bulk copy, there is no way
+/// to give the identity column's values.
+priv fn takes_values(c: tds.Column) -> bool {
+    c.flags & COLUMN_WRITABLE != 0 && c.user_type != USER_TYPE_ROWVERSION
+}
+
+/// The type that a column's values are sent as.
+priv fn table_type(t: tds.TypeInfo, collation: tds.Collation) -> tds.TypeInfo fails { Error } {
+    match t.id {
+        // The server turns these into the old types.
+        .Text => .varchar(tds.MAX_LEN, t.collation),
+        .NText => .nvarchar_max(),
+        .Image => .varbinary_max(),
+        _ => bulk_type(t, collation)?.1,
+    }
+}

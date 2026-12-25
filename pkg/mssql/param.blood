@@ -51,6 +51,12 @@ pub fn Param.bytes(name: str, v: [u8]) -> Param {
     Param { name: name.clone(), info: if long { .varbinary_max() } else { .varbinary(NARROW_BYTES.to_u32()) }, value: .Binary(v.to_vec()) }
 }
 
+/// The rows of a table type. The table can be used again, also with more rows.
+pub fn Param.table(name: str, t: Table) -> Param {
+    let info = tds.TypeInfo { id: .Table, names: ["", t.schema.clone(), t.name.clone()] }
+    Param { name: name.clone(), info: move info, value: .Table(tds.Table.of_rows(t.wire.clone(), t.rows, t.body.view_of().to_vec())) }
+}
+
 /// NULL, which still has a type.
 pub fn Param.null(name: str, info: tds.TypeInfo) -> Param { Param { name: name.clone(), info: info.clone() } }
 
@@ -77,6 +83,7 @@ priv fn checked_name(name: str) -> str fails { Error } {
 }
 
 priv fn argument(p: Param) -> tds.Parameter fails { Error } {
+    if p.output && p.info.id is .Table { fail .Usage("the table ${at_name(p.name)} cannot be sent back") }
     tds.Parameter { name: checked_name(p.name)?, status: if p.output { tds.PARAM_OUTPUT } else { 0 }, info: p.info.clone(), value: p.value.clone() }
 }
 
@@ -132,6 +139,10 @@ priv fn sql_type(t: tds.TypeInfo) -> str fails { Error } {
         .Xml => "xml",
         .Json => "json",
         .Variant => "sql_variant",
+        .Table => {
+            let owner = if t.names[1].is_empty() { "" } else { "${bracketed(t.names[1])}." }
+            "$owner${bracketed(t.names[2])} READONLY"
+        }
         id => fail .Usage("a query parameter cannot be $id"),
     }
 }

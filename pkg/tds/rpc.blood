@@ -75,6 +75,7 @@ pub fn write_rpc(mut out: std.bytes.Bytes, calls: [RpcCall], headers: RequestHea
             if std.utf16.utf8_to_utf16(p.name).len() > 128 { fail .TooLong("a parameter name is over 128 characters") }
             put_b_varchar(mut out, p.name, "a parameter name")?
             out.push_byte(p.status)
+            if p.info.id is .Table { write_table(mut out, p.info.names, p.value)?; continue }
             p.info.write(mut out)?
             p.value.write(mut out, p.info)?
         }
@@ -116,6 +117,11 @@ priv fn read_parameter(mut r: std.bytes.Reader) -> Parameter fails { Error } {
     let name = get_b_varchar(mut r)?
     let status = get_u8(mut r)?
     if status & PARAM_ENCRYPTED != 0 { fail .Unsupported("an encrypted parameter") }
+    if r.peek_u8() is .Some(TYPE_TABLE) {
+        let _ = get_u8(mut r)?
+        let (names, value) = read_table(mut r)?
+        return Parameter { name: move name, status, info: TypeInfo { id: .Table, names: move names }, value: move value }
+    }
     let info = TypeInfo.read(mut r)?
     if info.id is .Text | .NText | .Image | .Variant { fail .Unsupported("a ${info.id} parameter") }
     let value = Value.read(mut r, info)?
