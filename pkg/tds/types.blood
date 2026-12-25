@@ -243,8 +243,6 @@ priv fn shape_of(t: TypeInfo) -> Shape {
     }
 }
 
-priv fn is_text(id: TypeId) -> bool { id is .VarChar | .Char | .NVarChar | .NChar | .Text | .NText }
-
 /// Reads a type id and its TYPE_INFO.
 pub fn TypeInfo.read(mut r: std.bytes.Reader) -> TypeInfo fails { Error } {
     let raw = get_u8(mut r)?

@@ -118,6 +118,18 @@ The targets follow those of mssql-rs and start from its seeds, which are the unc
 
 This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a package of its own, such as `libclang-rt-21-dev` for Clang 21.
 
+### Mutation testing
+
+[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. Its settings are in `pathogen.json`, and so far cover only `pkg/tds`.
+
+```sh
+pathogen                                          # tests every change; allow half an hour or more
+pathogen pkg/tds/rpc.blood:60-80                  # only some lines
+pathogen pkg/tds/rpc.blood:67 --accept "REASON"   # the change does no harm, so stop counting it
+```
+
+What was accepted, and why, is in `pathogen-accepted.json`.
+
 ## TODO
 
 **Client**
@@ -147,7 +159,8 @@ This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a pa
 - [x] Fuzz testing with libFuzzer
 - [ ] A fuzz target for DER keys, once there is Always Encrypted
 - [ ] Fault-injection testing with [crip](https://github.com/drj613/crip)
-- [ ] Mutation testing with [pathogen](https://github.com/drj613/pathogen)
+- [x] Mutation testing of `tds` with [pathogen](https://github.com/drj613/pathogen)
+- [ ] Mutation testing of the other packages
 
 ## License
 

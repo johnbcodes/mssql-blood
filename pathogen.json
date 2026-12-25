@@ -1,0 +1,8 @@
+{
+    "mutate": ["pkg/tds"],
+    "tests": ["pkg/tds"],
+    "ignoreCalls": ["Protocol", "TooLong", "Unsupported"],
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "incremental": true,
+    "reporters": ["text", "json"]
+}

@@ -133,6 +133,7 @@ test "version 1 data classification has no ranks" {
     r.classification = 1
     r.push(w.view_of())
     assert r.next()? == .Some(.DataClassification(d))
+    r.finish()?
 }
 
 priv fn failure(wire: [u8]) -> Option<Error> {
@@ -178,4 +179,152 @@ test "a row must match its columns" {
     w.push(.Columns([Column { info: .int(4) }]))?
     let wide = try { w.push(.Row([.Null, .Null]))?; false } catch { Error.Protocol(_) => true, _ => false }
     assert wide
+}
+
+test "ranks are the server's numbers" { assert [RANK_NOT_SET, RANK_NONE, RANK_LOW, RANK_MEDIUM, RANK_HIGH, RANK_CRITICAL] == [-1i32, 0, 10, 20, 30, 40] }
+
+test "columns can come from elsewhere, and go away" {
+    let row = written([.Columns([Column { info: .int(4) }]), .Row([.Int(1)])])?[12..].to_vec()
+    let r = TokenReader.new()
+    r.set_columns([Column { info: .int(4) }])
+    r.push(row)
+    assert r.next()? == .Some(.Row([.Int(1)]))
+    // NoColumns also ends the result set before it.
+    r.push([0x81, 0xFF, 0xFF])
+    assert r.next()? == .Some(.NoColumns) && r.columns().is_empty()
+    r.push(row)
+    assert (try r.next()) is .Err(.Protocol(_))
+}
+
+test "a single byte after a token" {
+    // One that starts a token, and one that cannot.
+    let done = written([.Done(.{})])?
+    done.push(0xFD)
+    assert failure(done) is .Some(.Protocol(_))
+    let _ = done.pop()?
+    done.push(0)
+    assert failure(done) is .Some(.Unsupported(_))
+}
+
+test "sparse rows of eight, of seventeen and of no columns" {
+    for n in [8u64, 17] {
+        let columns = [Column { info: .int(4) } for _i in 0..n]
+        let row: Vec<Value> = [if i == n - 1 { Value.Null } else { Value.Int(5) } for i in 0..n]
+        let w = TokenWriter.new()
+        w.push(.Columns(columns))?
+        let start = w.view_of().len()
+        w.push_sparse_row(row)?
+        assert w.view_of().len() == start + 1 + (if n == 8 { 1 } else { 3 }) + (n - 1) * 5
+        let r = TokenReader.new()
+        r.push(w.view_of())
+        let _ = r.next()?
+        assert r.next()? == .Some(.Row(row))
+        r.finish()?
+        assert (try w.push_sparse_row([.Null])) is .Err(.Protocol(_))
+    }
+    let empty = TokenWriter.new()
+    assert (try empty.push_sparse_row([])) is .Err(.Protocol(_)) && (try empty.push(.Row([]))) is .Err(.Protocol(_))
+    assert failure([0xD2, 0]) is .Some(.Protocol(_))
+}
+
+test "encrypted columns and values are refused" {
+    let column = Column { info: .int(4), flags: COLUMN_ENCRYPTED }
+    assert failure(written([.Columns([column])])?) is .Some(.Unsupported(_))
+    assert failure(written([.ReturnValue(ReturnValue { flags: COLUMN_ENCRYPTED, info: .int(4), value: .Null })])?) is .Some(.Unsupported(_))
+}
+
+test "a feature's answer has at most 1024 bytes" {
+    let ok: Token = .FeatureExtAck([Feature { id: 1, data: Vec.filled(1024, 0u8) }])
+    assert failure(written([ok])?) is .None
+    assert failure(written([.FeatureExtAck([Feature { id: 1, data: Vec.filled(1025, 0u8) }])])?) is .Some(.Protocol(_))
+}
+
+test "a packet size may be left empty" {
+    let r = TokenReader.new()
+    r.push([0xE3, 3, 0, 4, 0, 0])
+    assert r.next()? == .Some(.EnvChange(.PacketSize { new: 0, old: 0 }))
+}
+
+priv fn routed(server: u64, database: u64) -> Option<Error> fails { Error } {
+    failure(written([.EnvChange(.Routing { server: std.text.repeat("s", server), port: 1433, database: .Some(std.text.repeat("d", database)) })])?)
+}
+
+test "the limits of routing" {
+    assert routed(1, 1)? is .None && routed(1024, 128)? is .None
+    for (server, database) in [(0u64, 1u64), (1025, 1), (1, 0), (1, 129)] { assert routed(server, database)? is .Some(.Protocol(_)) }
+    // A byte too many inside the routing data.
+    assert failure([0xE3, 12, 0, 20, 7, 0, 0, 1, 0, 1, 0, 65, 0, 0, 0]) is .None
+    assert failure([0xE3, 13, 0, 20, 8, 0, 0, 1, 0, 1, 0, 65, 0, 9, 0, 0]) is .Some(.Protocol(_))
+}
+
+test "only the lowest bit makes a session recoverable" {
+    for (status, recoverable) in [(0u8, false), (1, true), (2, false), (3, true)] {
+        let r = TokenReader.new()
+        r.push([0xE4, 5, 0, 0, 0, 7, 0, 0, 0, status])
+        assert r.next()? == .Some(.SessionState(SessionState { sequence: 7, recoverable }))
+    }
+}
+
+test "classifications must point into their lists" {
+    let label = ClassificationName { name: "n", id: "i" }
+    for (index, fits) in [(0u16, true), (1, false)] {
+        let d = DataClassification { labels: [label.clone()], columns: [[Sensitivity { label: .Some(index) }]] }
+        assert (d.of_column(0)[0].label is .Some(_)) == fits
+        let r = TokenReader.new()
+        r.classification = 2
+        r.push(written([.DataClassification(d)])?)
+        assert if fits { (try r.next()) is .Ok(_) } else { (try r.next()) is .Err(.Protocol(_)) }
+    }
+}
+
+test "the bytes of changes with only one value" {
+    // Those that begin something send the transaction as the new value, the others as the old one.
+    let cases: Vec<(EnvChange, Vec<u8>)> = [
+        (.RollbackTransaction(1), [10, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0]), (.EnlistTransaction(1), [11, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (.DefectTransaction(1), [12, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0]), (.TransactionEnded(1), [17, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0]),
+        (.ConnectionReset, [18, 0, 0]), (.MirroringPartner("m"), [13, 1, 109, 0, 0]), (.UserInstance("u"), [19, 1, 117, 0, 0]),
+    ]
+    for (change, bytes) in cases { assert written([.EnvChange(change.clone())])?[3..].to_vec() == bytes }
+}
+
+test "a server can send any bytes" {
+    let w = TokenWriter.new()
+    assert w.classification == 2
+    w.push_raw([1, 2, 3])
+    assert w.into_vec() == [1, 2, 3]
+}
+
+/// Whether a token is refused for its length.
+priv fn too_long(move t: Token) -> bool { (try written([move t])) is .Err(.TooLong(_)) }
+
+test "what is too long for a token" {
+    let (most, more) = (std.text.repeat("x", 32_767), std.text.repeat("x", 32_768))
+    let info = FedAuthInfo { sts_url: most.clone(), spn: most }
+    let r = TokenReader.new()
+    r.push(written([.FedAuthInfo(info.clone())])?)
+    assert r.next()? == .Some(.FedAuthInfo(info))
+    assert too_long(.FedAuthInfo(FedAuthInfo { sts_url: more.clone() })) && too_long(.FedAuthInfo(FedAuthInfo { spn: more }))
+    // A two-byte length, for the bytes of a whole token.
+    assert !too_long(.Sspi(Vec.filled(65_535, 0u8))) && too_long(.Sspi(Vec.filled(65_536, 0u8)))
+    let column = Column { info: TypeInfo { id: .Image, len: 1 }, table: Vec.filled(255, "") }
+    assert !too_long(.Columns([column.clone()]))
+    column.table.push("")
+    assert too_long(.Columns([column]))
+}
+
+test "what is too long for a data classification" {
+    // The count 65535 is left out, since that index means none.
+    let name = ClassificationName { name: "", id: "" }
+    let names = Vec.filled(65_534, name)
+    assert !too_long(.DataClassification(DataClassification { labels: names.clone() }))
+    names.push(ClassificationName { name: "", id: "" })
+    assert too_long(.DataClassification(DataClassification { info_types: names }))
+    let columns: Vec<Vec<Sensitivity>> = [[] for _i in 0..65_535]
+    assert !too_long(.DataClassification(DataClassification { columns: columns.clone() }))
+    columns.push([])
+    assert too_long(.DataClassification(DataClassification { columns }))
+    let props = Vec.filled(65_535, Sensitivity {})
+    assert !too_long(.DataClassification(DataClassification { columns: [props.clone()] }))
+    props.push(.{})
+    assert too_long(.DataClassification(DataClassification { columns: [props] }))
 }

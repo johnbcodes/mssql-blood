@@ -10,3 +10,4 @@
 /fuzz/build/
 /fuzz/corpus/
 /fuzz/artifacts/
+/pathogen-report/

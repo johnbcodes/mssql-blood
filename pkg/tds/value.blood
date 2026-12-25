@@ -110,7 +110,6 @@ priv fn less_than_power(hi: u64, lo: u64, digits: u8) -> bool {
 pub fn Decimal.fitted(d: Decimal, precision: u8, scale: u8) -> Option<Decimal> {
     if precision == 0 || precision > 38 || scale > precision { return .None }
     let (hi, lo, at) = (d.hi, d.lo, d.scale)
-    if hi == 0 && lo == 0 { at = scale }
     while at < scale {
         if !less_than_power(hi, lo, 37) { return .None }
         let (h, l) = times_ten(hi, lo)
@@ -422,11 +421,7 @@ priv fn read_variant(body: [u8]) -> Value fails { Error } {
 /// too wide fails `TooLong`. After a failure the output may hold part of the value.
 pub fn Value.write(v: Value, mut out: std.bytes.Bytes, t: TypeInfo) fails { Error } {
     match shape_of(t) {
-        .Fixed(n) => {
-            let at = out.len()
-            write_data(mut out, v, t)?
-            if out.len() - at != n.to_u64() { fail mismatch(v, t) }
-        }
+        .Fixed(_) => write_data(mut out, v, t)?,
         .Byte => {
             let at = out.len()
             out.push_byte(0)
@@ -562,7 +557,7 @@ priv fn write_data(mut out: std.bytes.Bytes, v: Value, t: TypeInfo) fails { Erro
                 if i < n { out.push_byte(b) } else if b != 0 { fail .TooLong("a decimal needs more than ${t.precision} digits") }
             }
         }
-        .Text(x) if is_text(t.id) => {
+        .Text(x) => {
             let fits = match x {
                 .Utf16(_) => t.id is .NVarChar | .NChar | .NText,
                 .Utf8(_) => t.id is .VarChar | .Char | .Text && t.collation.is_utf8(),
@@ -577,7 +572,7 @@ priv fn write_data(mut out: std.bytes.Bytes, v: Value, t: TypeInfo) fails { Erro
         .Vector(x) if t.id == .Vector && x.element == t.element => {
             let size = element_len(x.element)?
             let count = x.data.len() / size
-            if x.data.len() % size != 0 || count > 0xFFFF { fail .Protocol("a vector has a partial or missing element") }
+            if x.data.len() % size != 0 { fail .Protocol("a vector has a partial element") }
             out.push_byte(VECTOR_FORMAT)
             out.push_byte(VECTOR_VERSION)
             out.push_u16_le(count.to_u16())

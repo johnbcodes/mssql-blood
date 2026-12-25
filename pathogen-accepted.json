@@ -1,0 +1,1044 @@
+{
+  "accepted": [
+    {
+      "file": "pkg/tds/bulk.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, c.name, \"a column name\")?",
+      "after": "put_b_varchar(mut out, c.name, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "4674d5e932b1ad40949739caa12c80fc"
+    },
+    {
+      "file": "pkg/tds/bulk.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_load(body)? } catch { e => fail sealed(e, \"a bulk load\") }",
+      "after": "try { read_load(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "868250ade15c86e5da5744907bbc1190"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if code == 0 {",
+      "after": "if true {",
+      "reason": "no character is both a byte and a pair of one page, as a test checks",
+      "key": "2037b6a6a3e910db433221acd9f00db9"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if c == 0 { continue }",
+      "after": "if c == 1 { continue }",
+      "reason": "encode_page never looks up U+0000, which is ASCII",
+      "key": "20b9f1efaa81f0518696035a36fb838d"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "EqualityOperator",
+      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "after": "if c == 0 && index <= 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "reason": "pages without pairs give every byte a meaning, as a test checks",
+      "key": "2fe9df10f505096a47a943046d06763e"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if c == 0 { continue }",
+      "after": "if false { continue }",
+      "reason": "encode_page never looks up U+0000, which is ASCII",
+      "key": "553274f1ca52412889652ea0ef72beac"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "LogicalOperand",
+      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "after": "if c == 0 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "reason": "pages without pairs give every byte a meaning, as a test checks",
+      "key": "74a591b67a70dcf98d4f8b548ef2c577"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "EqualityOperator",
+      "before": "if c <= 0xFFFF {",
+      "after": "if c < 0xFFFF {",
+      "reason": "no page has U+FFFF",
+      "key": "abc91635066419e3dcfd184943310a09"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "after": "if c == 0 && index < 5 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "reason": "pages without pairs give every byte a meaning, as a test checks",
+      "key": "b0ff99163212bb8b5bc03bcf8483d3ca"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "EqualityOperator",
+      "before": "if token.len() > 0x7FFF_FFFB { fail .TooLong(\"the access token is over 2 GB\") }",
+      "after": "if token.len() >= 0x7FFF_FFFB { fail .TooLong(\"the access token is over 2 GB\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "04fc9555b785922e191fa9b73290c6a7"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "IntegerLiteral",
+      "before": "rec.push_u32_le(0)",
+      "after": "rec.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "09b2f5ba1f017133a9f59bb1ba9b5f84"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.attach_db_file, false, \"database file\")?",
+      "after": "put_field(mut rec, mut data, l.attach_db_file, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "0adfa895da41097cef3e9acc0e0c8e06"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.library_name, false, \"library name\")?",
+      "after": "put_field(mut rec, mut data, l.library_name, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "0f5af16d18ff0f367948e18ac62d2433"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.new_password.expose(), true, \"new password\")?",
+      "after": "put_field(mut rec, mut data, l.new_password.expose(), true, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "0f94e0b3f7801d4ec44b0c84a0a1ea5d"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "IntegerLiteral",
+      "before": "data.push_u32_le(0)",
+      "after": "data.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "10e312a1c43e098e36d95d1b9be372dd"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.server_name = get_field(mut r, body, \"server name\")?",
+      "after": "l.server_name = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "1102720a0cbc0672b3e8f00b87e2829a"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.user_name, false, \"user name\")?",
+      "after": "put_field(mut rec, mut data, l.user_name, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "1bbd2137c4345d9a9f18249886ac2491"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.language = get_field(mut r, body, \"language\")?",
+      "after": "l.language = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "2102010b0381348455c4c781edb12e36"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "EqualityOperator",
+      "before": "if at > 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the features\") }",
+      "after": "if at >= 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the features\") }",
+      "reason": "the number is always even, so never 65535",
+      "key": "22f1a234b084cd7c7f006598a9e640a9"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "EqualityOperator",
+      "before": "if at > total { fail .Protocol(\"the LOGIN7 features start outside the record\") }",
+      "after": "if at >= total { fail .Protocol(\"the LOGIN7 features start outside the record\") }",
+      "reason": "at the very end there is nothing to read, which is refused too",
+      "key": "328a6ce0df55839ffe28bd461b4b4439"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "LogicalOperand",
+      "before": "if at > 0xFFFF || units.len() > 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the $what\") }",
+      "after": "if at > 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the $what\") }",
+      "reason": "a field that long makes the whole login too long, which is refused the same way",
+      "key": "34a0e83efeaffa1d51e94496e12df266"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.library_name = get_field(mut r, body, \"library name\")?",
+      "after": "l.library_name = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "4c67feb7ed027a6b33a4d4077279e8ef"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "EqualityOperator",
+      "before": "if at > 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the SSPI token\") }",
+      "after": "if at >= 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the SSPI token\") }",
+      "reason": "the number is always even, so never 65535",
+      "key": "4f4c9a67dccab0496f1466e10c372453"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.host_name = get_field(mut r, body, \"host name\")?",
+      "after": "l.host_name = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "54cb5af3e2c4e17fc6d3666a0db2007e"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "EqualityOperator",
+      "before": "if at > 0xFFFF || units.len() > 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the $what\") }",
+      "after": "if at > 0xFFFF || units.len() >= 0xFFFF { fail .TooLong(\"LOGIN7 has no room for the $what\") }",
+      "reason": "a field that long makes the whole login too long, which is refused the same way",
+      "key": "57b244f73f21130b47bb2ada88ea7af7"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "5c46eee52d2bf37fcdfdd0d6a5832200"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.user_name = get_field(mut r, body, \"user name\")?",
+      "after": "l.user_name = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "5ead3973b26ad7e42b54d2f374dc94a5"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.password.expose(), true, \"password\")?",
+      "after": "put_field(mut rec, mut data, l.password.expose(), true, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "5f9e783216fcaf92e16ac187adf620f1"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_login(body)? } catch { e => fail sealed(e, \"LOGIN7\") }",
+      "after": "try { read_login(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "61ae25e42f7d7a63a1d9c5f4e2c1f407"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.server_name, false, \"server name\")?",
+      "after": "put_field(mut rec, mut data, l.server_name, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "679a6e57bf24a914feeb5362d6afe6ff"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if l.flags3 & FLAGS3_FEATURES != 0 && ptr_len > 0 {",
+      "after": "if l.flags3 & FLAGS3_FEATURES != 0 && ptr_len > 1 {",
+      "reason": "the length is always 4 or 0",
+      "key": "68a1de5e92a5a3a8a6b171efc58d6b1b"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.password = get_secret(mut r, body, \"password\")?",
+      "after": "l.password = get_secret(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "6cb119a0b06ff91ff2b41d912ec1cf66"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if token.len() > 0x7FFF_FFFB { fail .TooLong(\"the access token is over 2 GB\") }",
+      "after": "if false { fail .TooLong(\"the access token is over 2 GB\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "71f80db11b7cedb104ad0b0acd771425"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut data, 1, \"the access token\")?",
+      "after": "seal_u32(mut data, 1, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "746494776aaf091bf0075511ac47c866"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.attach_db_file = get_field(mut r, body, \"database file\")?",
+      "after": "l.attach_db_file = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "7696999d994509024efd32f53c112b53"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "if sspi_len > 0 { l.sspi = login_slice(body, sspi_at, sspi_len, \"SSPI token\")?.to_vec() }",
+      "after": "if sspi_len > 0 { l.sspi = login_slice(body, sspi_at, sspi_len, \"\")?.to_vec() }",
+      "reason": "changes only what an error says",
+      "key": "816a796f2884289fffc6938e44ba0270"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.language, false, \"language\")?",
+      "after": "put_field(mut rec, mut data, l.language, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "820d55820f8eee73b1585c1ee017d47f"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "std.Redacted.new(utf16_strict(clear, \"the LOGIN7 $what\")?)",
+      "after": "std.Redacted.new(utf16_strict(clear, \"\")?)",
+      "reason": "changes only what an error says",
+      "key": "8e05dad25bba85fd67f3ba00500cba08"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "let at = std.bytes.load_u32_le(login_slice(body, ptr, 4, \"feature offset\")?, 0).to_u64()",
+      "after": "let at = std.bytes.load_u32_le(login_slice(body, ptr, 4, \"\")?, 0).to_u64()",
+      "reason": "changes only what an error says",
+      "key": "9277a1c36af4fe309c4898fe11dc7e5f"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.database = get_field(mut r, body, \"database\")?",
+      "after": "l.database = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "98c4fe6741b62542663a6b5b495b2f37"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "IntegerLiteral",
+      "before": "data.push_u32_le(0)",
+      "after": "data.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "a2dfe400fe0b01a083bf12c5c107fc70"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"a feature\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "ba05b062d26d958560a56f401db59fa4"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.host_name, false, \"host name\")?",
+      "after": "put_field(mut rec, mut data, l.host_name, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "bbbf46d5e29b5a23297b6686bbc6dfa4"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "utf16_strict(login_slice(body, at, units * 2, what)?, \"the LOGIN7 $what\")?",
+      "after": "utf16_strict(login_slice(body, at, units * 2, what)?, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "bdc0a2f12dd2779fae9000efa09f63b7"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.new_password = get_secret(mut r, body, \"new password\")?",
+      "after": "l.new_password = get_secret(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "bdfb5b9084498a9969b1df45a7df0ac3"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "} catch { e => fail sealed(e, \"the federated-auth token\") }",
+      "after": "} catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "d3eca67288b550ad0c1c538a9de28715"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "l.app_name = get_field(mut r, body, \"application name\")?",
+      "after": "l.app_name = get_field(mut r, body, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "d8d09a61ae233e7b4b7f291a6580b336"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.app_name, false, \"application name\")?",
+      "after": "put_field(mut rec, mut data, l.app_name, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "e253f0117c5d87224aa6b2bc51b62007"
+    },
+    {
+      "file": "pkg/tds/login.blood",
+      "mutator": "StringLiteral",
+      "before": "put_field(mut rec, mut data, l.database, false, \"database\")?",
+      "after": "put_field(mut rec, mut data, l.database, false, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "fbd7919bfe247a667fc9a500629cd197"
+    },
+    {
+      "file": "pkg/tds/prelogin.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_prelogin(body)? } catch { e => fail sealed(e, \"PRELOGIN\") }",
+      "after": "try { read_prelogin(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "69adc31efac1466c815a7b085d75234d"
+    },
+    {
+      "file": "pkg/tds/prelogin.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let n = [0u8; 32]",
+      "after": "let n = [1u8; 32]",
+      "reason": "every byte is overwritten",
+      "key": "f720dce8706e7dd6ae2a933bc54c058e"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, d.language, \"the language\")?",
+      "after": "put_b_varchar(mut out, d.language, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "23c1999a06b6af4a66bb6fda321ca216"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "391e75252c68500a0947e8589e6b8992"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"the session data\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "3b8faff3ab418337ac1704b53100a904"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"a session state\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "52b7be8cf6d2f5dab9bb6a9409072f94"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, d.database, \"the database\")?",
+      "after": "put_b_varchar(mut out, d.database, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "b7944f20cd22e00e8e0d5d59cc01a713"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "d1d788029ad704f6027de7b79f064e9f"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "expect_end(r, \"the session data\")?",
+      "after": "expect_end(r, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "e52c4ebac68cbb559e864b3857331f2c"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "} catch { e => fail sealed(e, \"the session data\") }",
+      "after": "} catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "e82391b7bafef3fa00f279e0fafc20d8"
+    },
+    {
+      "file": "pkg/tds/recovery.blood",
+      "mutator": "StringLiteral",
+      "before": "try { get_states(mut std.bytes.Reader.new(f.data))? } catch { e => fail sealed(e, \"the session states\") }",
+      "after": "try { get_states(mut std.bytes.Reader.new(f.data))? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "ff700d6fb5bca5e16705ce8e7c4bcfc5"
+    },
+    {
+      "file": "pkg/tds/request.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_headers(block)? } catch { e => fail sealed(e, \"ALL_HEADERS\") }",
+      "after": "try { read_headers(block)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "0cf4487c99a51a2728be1ad6f05b3add"
+    },
+    {
+      "file": "pkg/tds/request.blood",
+      "mutator": "StringLiteral",
+      "before": "let headers = try { RequestHeaders.read(mut r)? } catch { e => fail sealed(e, \"the SQL batch\") }",
+      "after": "let headers = try { RequestHeaders.read(mut r)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "703c16e0719ff49446bbf720b62dc284"
+    },
+    {
+      "file": "pkg/tds/request.blood",
+      "mutator": "StringLiteral",
+      "before": "SqlBatch { headers, sql: utf16_strict(rest_of(r), \"the SQL batch\")? }",
+      "after": "SqlBatch { headers, sql: utf16_strict(rest_of(r), \"\")? }",
+      "reason": "changes only what an error says",
+      "key": "8308bd058df7ede70fea8aad5577587a"
+    },
+    {
+      "file": "pkg/tds/rpc.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_calls(body)? } catch { e => fail sealed(e, \"the RPC request\") }",
+      "after": "try { read_calls(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "046da246ed8af80fb52df9b212a911cf"
+    },
+    {
+      "file": "pkg/tds/rpc.blood",
+      "mutator": "StringLiteral",
+      "before": "put_us_varchar(mut out, s, \"a procedure name\")?",
+      "after": "put_us_varchar(mut out, s, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "8efe265737105dd89c9f832156cc3441"
+    },
+    {
+      "file": "pkg/tds/rpc.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, p.name, \"a parameter name\")?",
+      "after": "put_b_varchar(mut out, p.name, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a3618d515557ec8bb67caa30494db4fe"
+    },
+    {
+      "file": "pkg/tds/rpc.blood",
+      "mutator": "StringLiteral",
+      "before": "else { .Name(utf16_strict(get_bytes(mut r, n.to_u64() * 2)?, \"a procedure name\")?) }",
+      "after": "else { .Name(utf16_strict(get_bytes(mut r, n.to_u64() * 2)?, \"\")?) }",
+      "reason": "changes only what an error says",
+      "key": "ba8dace133a772294c2c702a232400f8"
+    },
+    {
+      "file": "pkg/tds/table.blood",
+      "mutator": "StringLiteral",
+      "before": "for n in names { put_b_varchar(mut out, n, \"a table type's name\")? }",
+      "after": "for n in names { put_b_varchar(mut out, n, \"\")? }",
+      "reason": "changes only what an error says",
+      "key": "c4376cacb42a78b3261b82eeadf62135"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "let text = utf16_strict(body[at..at + len], \"a FEDAUTHINFO option\")?",
+      "after": "let text = utf16_strict(body[at..at + len], \"\")?",
+      "reason": "changes only what an error says",
+      "key": "0ad799630152e8f9bee4a31cbd821ba0"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "check_units(name, 128, \"routing database\")?",
+      "after": "check_units(name, 128, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "0d221467e0ddfbbead8cbe41fadab5e9"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "check_units(server, 1024, \"routing server\")?",
+      "after": "check_units(server, 1024, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "2a14377d70a5ee61d9f6cdcee5517dc8"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "expect_end(r, \"ENVCHANGE $kind\")?",
+      "after": "expect_end(r, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "5bb38b35e68a695d43d27df9bf399d2d"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_session_state(body)? } catch { e => fail sealed(e, \"SESSIONSTATE\") }",
+      "after": "try { read_session_state(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "5d69ab46668125f6ae800a4424919fdd"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "expect_end(d, \"the routing data\")?",
+      "after": "expect_end(d, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "976dfe54bef5b62be3e896b563098433"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"FEDAUTHINFO\") }",
+      "after": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "a4cfa565220e54a1951877c0bbffa6fb"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if t.buf.len() < t.need { return .None }",
+      "after": "if false { return .None }",
+      "reason": "only saves time: a token read too early is still incomplete",
+      "key": "c4243bd5920a43fe04e095687e795855"
+    },
+    {
+      "file": "pkg/tds/token.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"token $kind\") }",
+      "after": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "f6953f751271253f0c7161204cf47d0f"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "0d50a4b53abdb05104aa8d7173c8b20e"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"token $kind\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "13b0a99e1ce80f17a201c8c8797ca8de"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"LOGINACK\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "20bbacb3fd4738751fdf4637bb95d6d8"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"routing data\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "27d7b0481d52b6e9ab72ec1fb7c471a4"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"SESSIONSTATE\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "2afe1832d33aa9f58c97b1999c93323b"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "2c319ba906708a11d3912ea9bd28dc54"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "EqualityOperator",
+      "before": "if url_len > 0xFFFF || spn_len > 0xFFFF { fail .TooLong(\"a FEDAUTHINFO option is over 65535 bytes\") }",
+      "after": "if url_len >= 0xFFFF || spn_len > 0xFFFF { fail .TooLong(\"a FEDAUTHINFO option is over 65535 bytes\") }",
+      "reason": "the number is always even, so never 65535",
+      "key": "3294869700ccc2b91f8c5658062a2004"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u16_le(0)",
+      "after": "out.push_u16_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "3ad21b7017a2f158a4206f155d8dbe28"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "for part in c.table { put_us_varchar(mut out, part, \"a table name\")? }",
+      "after": "for part in c.table { put_us_varchar(mut out, part, \"\")? }",
+      "reason": "changes only what an error says",
+      "key": "3d4f3ad4a1f39b7e7ba970321f156cdb"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"ENVCHANGE\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "47ffe9dcb6913c718535c08387beaba7"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_us_varchar(mut out, server, \"a routing server\")?",
+      "after": "put_us_varchar(mut out, server, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "48831154418dcf7b8839f8f246e1df9e"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, new, \"a new setting\")?",
+      "after": "put_b_varchar(mut out, new, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "58a314381845a866e10eea68f5064c09"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, n.id, \"a classification id\")?",
+      "after": "put_b_varchar(mut out, n.id, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "5f2997b74017cf25323ceb5857489e9d"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "EqualityOperator",
+      "before": "if url_len > 0xFFFF || spn_len > 0xFFFF { fail .TooLong(\"a FEDAUTHINFO option is over 65535 bytes\") }",
+      "after": "if url_len > 0xFFFF || spn_len >= 0xFFFF { fail .TooLong(\"a FEDAUTHINFO option is over 65535 bytes\") }",
+      "reason": "the number is always even, so never 65535",
+      "key": "7314705fd8a1de59d6e71112da9d9dea"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, m.procedure, \"a procedure name\")?",
+      "after": "put_b_varchar(mut out, m.procedure, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "80526526f2b4876374f977c9e258b8fd"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_us_varchar(mut out, m.message, \"a server message\")?",
+      "after": "put_us_varchar(mut out, m.message, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "8b6eeaef6dd415f13341d199fdc6acb4"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, v.name, \"a return value's name\")?",
+      "after": "put_b_varchar(mut out, v.name, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "952d28c6ac0eb3b3c6c959ec96a110c8"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, c.name, \"a column name\")?",
+      "after": "put_b_varchar(mut out, c.name, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "977f8bb95753575113bd8c2c325b9d8c"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, n.name, \"a classification name\")?",
+      "after": "put_b_varchar(mut out, n.name, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "9f0d1f6578e8203640ad8f869361096a"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "if database is .Some(d) { put_us_varchar(mut out, d, \"a routing database\")? }",
+      "after": "if database is .Some(d) { put_us_varchar(mut out, d, \"\")? }",
+      "reason": "changes only what an error says",
+      "key": "a59773e1d9acda8873ba266c933f3194"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"a server message\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "ac6fda054a8634e30d65b96870257404"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, old, \"an old setting\")?",
+      "after": "put_b_varchar(mut out, old, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "b3a82aa12c5bf8b75dadbd58afc5a2c8"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"ORDER\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "ba7e50956ad925a72406a1f22e5b6fd4"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"FEDAUTHINFO\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "bccb637ff0ed34c3309f19d96356d6eb"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, a.program, \"the server program name\")?",
+      "after": "put_b_varchar(mut out, a.program, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "c02005bd61c44f2c93b49f0738c64e0f"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, m.server, \"a server name\")?",
+      "after": "put_b_varchar(mut out, m.server, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "dff826a066423afc9f38617ecd266e97"
+    },
+    {
+      "file": "pkg/tds/token_write.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u16_le(0)",
+      "after": "out.push_u16_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "e07944e7009d2fac7f25e7941b78ea82"
+    },
+    {
+      "file": "pkg/tds/transaction.blood",
+      "mutator": "StringLiteral",
+      "before": "utf16_strict(get_bytes(mut r, n)?, \"a transaction name\")?",
+      "after": "utf16_strict(get_bytes(mut r, n)?, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "6b0d2cd40df56a6b9215f95fe4f7c4ed"
+    },
+    {
+      "file": "pkg/tds/transaction.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_command(body)? } catch { e => fail sealed(e, \"the transaction request\") }",
+      "after": "try { read_command(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "8543703a6d09051ac202c044eba8a3dd"
+    },
+    {
+      "file": "pkg/tds/types.blood",
+      "mutator": "StringLiteral",
+      "before": "put_us_varchar(mut out, t.names[3], \"a UDT assembly name\")?",
+      "after": "put_us_varchar(mut out, t.names[3], \"\")?",
+      "reason": "changes only what an error says",
+      "key": "16c56769a04f4a6ff4d97de100b45c08"
+    },
+    {
+      "file": "pkg/tds/types.blood",
+      "mutator": "StringLiteral",
+      "before": "put_us_varchar(mut out, t.names[2], \"an XML schema collection\")?",
+      "after": "put_us_varchar(mut out, t.names[2], \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a1250966c88aef2c93b3b4839b70a8d1"
+    },
+    {
+      "file": "pkg/tds/types.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, t.names[0], \"an XML schema database\")?",
+      "after": "put_b_varchar(mut out, t.names[0], \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a242597386b774353dd6be06c471fa6b"
+    },
+    {
+      "file": "pkg/tds/types.blood",
+      "mutator": "StringLiteral",
+      "before": "put_b_varchar(mut out, t.names[1], \"an XML schema owner\")?",
+      "after": "put_b_varchar(mut out, t.names[1], \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a2a26adfe0207d3dc0befdbbf5750ccd"
+    },
+    {
+      "file": "pkg/tds/types.blood",
+      "mutator": "StringLiteral",
+      "before": "for i in 0..3 { put_b_varchar(mut out, t.names[i], \"a UDT name\")? }",
+      "after": "for i in 0..3 { put_b_varchar(mut out, t.names[i], \"\")? }",
+      "reason": "changes only what an error says",
+      "key": "b95efa2d9b16360ff515bca1a19896f3"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if n > MAX_VALUE_LEN { fail .TooLong(\"a value is over 2 GB\") }",
+      "after": "if false { fail .TooLong(\"a value is over 2 GB\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "0ed12363f14a5764912d5304cdb16089"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "EqualityOperator",
+      "before": "if n > MAX_VALUE_LEN { fail .TooLong(\"a value is over 2 GB\") }",
+      "after": "if n >= MAX_VALUE_LEN { fail .TooLong(\"a value is over 2 GB\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "1deca136b5e2de3c8a3e02b83c80881a"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if x.value is .Null { fail .Protocol(\"a NULL sql_variant has no type\") }",
+      "after": "if false { fail .Protocol(\"a NULL sql_variant has no type\") }",
+      "reason": "changes only what an error says",
+      "key": "32b4511773373fab3511185eb767371a"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u16(mut out, at, \"a value\")?",
+      "after": "seal_u16(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "610e7a0f4f6d7736b11f8fcb3cf92ecc"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"a value\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "627785363a0e56ecf3111f45a5cd5309"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u64_le(0)",
+      "after": "out.push_u64_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "671ee9e02784cf971596a95cdb453b68"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "6aa2e027fc857832662db21fec5094ff"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if v is .Null { .Protocol(\"${t.id} cannot be NULL\") } else { .Protocol(\"a ${t.id} column cannot hold this value\") }",
+      "after": "if false { .Protocol(\"${t.id} cannot be NULL\") } else { .Protocol(\"a ${t.id} column cannot hold this value\") }",
+      "reason": "changes only what an error says",
+      "key": "7a8227955bac682a3f9923509552482d"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u16_le(0)",
+      "after": "out.push_u16_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "904f0a228642d2ab3dd62d2e6408ab4e"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": "expect_end(p, \"a sql_variant's properties\")?",
+      "after": "expect_end(p, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a0bb6336e810444d2f167a1280918c7e"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": "seal_u32(mut out, at, \"a sql_variant\")?",
+      "after": "seal_u32(mut out, at, \"\")?",
+      "reason": "changes only what an error says",
+      "key": "a47620d82a96afd11f1dde30d49cd483"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if v is .Null { .Protocol(\"${t.id} cannot be NULL\") } else { .Protocol(\"a ${t.id} column cannot hold this value\") }",
+      "after": "if true { .Protocol(\"${t.id} cannot be NULL\") } else { .Protocol(\"a ${t.id} column cannot hold this value\") }",
+      "reason": "changes only what an error says",
+      "key": "ab9469067559f2cfddceb925490eef83"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "IntegerLiteral",
+      "before": ".CodePage { bytes, collation } => decode_page(bytes, collation.code_page() ?? 0, true) ?? ascii_only(bytes),",
+      "after": ".CodePage { bytes, collation } => decode_page(bytes, collation.code_page() ?? 1, true) ?? ascii_only(bytes),",
+      "reason": "neither 0 nor 1 is a code page",
+      "key": "c5c578451d254d87c070b887acaca187"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": "try { read_variant(body)? } catch { e => fail sealed(e, \"a sql_variant\") }",
+      "after": "try { read_variant(body)? } catch { e => fail sealed(e, \"\") }",
+      "reason": "changes only what an error says",
+      "key": "e30c5be865b49c3c54902e04af87c580"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u32_le(0)",
+      "after": "out.push_u32_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "e7634d6260d140246bcf675b15b1b41e"
+    },
+    {
+      "file": "pkg/tds/value.blood",
+      "mutator": "StringLiteral",
+      "before": ".Utf16(b) => utf16_strict(b, \"a text value\")?,",
+      "after": ".Utf16(b) => utf16_strict(b, \"\")?,",
+      "reason": "changes only what an error says",
+      "key": "ef34aa896d775112bf44ad6310605aa0"
+    },
+    {
+      "file": "pkg/tds/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u16_le(0)",
+      "after": "out.push_u16_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "18cb3e550d85d5aa9e730854da3b8567"
+    },
+    {
+      "file": "pkg/tds/wire.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if n > 0x7FFF_FFFF { fail .TooLong(\"$what is $n bytes; the limit is 2147483647\") }",
+      "after": "if false { fail .TooLong(\"$what is $n bytes; the limit is 2147483647\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "3bbd5172eb93349bc7e767fcb070ddea"
+    },
+    {
+      "file": "pkg/tds/wire.blood",
+      "mutator": "EqualityOperator",
+      "before": "if n > 0x7FFF_FFFF { fail .TooLong(\"$what is $n bytes; the limit is 2147483647\") }",
+      "after": "if n >= 0x7FFF_FFFF { fail .TooLong(\"$what is $n bytes; the limit is 2147483647\") }",
+      "reason": "a test would need 2 GB of memory",
+      "key": "4f9cba31af09a9d889515f6aaf72324f"
+    }
+  ]
+}

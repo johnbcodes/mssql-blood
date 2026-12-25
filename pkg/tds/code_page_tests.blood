@@ -74,3 +74,84 @@ test "any bytes can be read in any code page" (seed: u64, mut t: std.Tape) {
         if (try text.text()) is .Ok(s) { assert s == lossy }
     }
 }
+
+test "the code page of every sort id" {
+    let known: Vec<(u16, Vec<u8>)> = [
+        (437, [30, 31, 32, 33, 34]), (850, [40, 41, 42, 43, 44, 49, 55, 56, 57, 58, 59, 60, 61]),
+        (1252, [51, 52, 53, 54, 183, 184, 185, 186, 210, 211, 212, 213, 214, 215, 216, 217]),
+        (1250, [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96]), (1251, [105, 106, 107, 108]),
+        (1253, [113, 114, 120, 121, 122, 124]), (1254, [129, 130]), (1255, [137, 138]), (1256, [145, 146]),
+        (1257, [153, 154, 155, 156, 157, 158, 159, 160]),
+    ]
+    for (page, ids) in known { for id in ids { assert Collation.code_page(.{ sort_id: id }) == .Some(page) } }
+    // The ids next to them say nothing.
+    for id in [29u8, 35, 39, 50, 62, 80, 97, 104, 109, 112, 125, 128, 131, 136, 139, 144, 147, 152, 161, 182, 187, 209, 218] {
+        assert Collation.code_page(.{ sort_id: id }) is .None
+    }
+}
+
+test "the code page of every LCID" {
+    let known: Vec<(u16, Vec<u32>)> = [
+        (874, [0x041E]), (932, [0x0411, 0x10411, 0x40411]), (936, [0x0804, 0x20804]), (949, [0x0412, 0x10412]),
+        (950, [0x0404, 0x0C04, 0x1404, 0x21404, 0x30404]),
+        // Czech, Hungarian, Polish, Romanian, Croatian, Slovak, Albanian, Slovenian, Turkmen, Serbian, Bosnian, Hungarian again.
+        (1250, [0x0405, 0x040E, 0x0415, 0x0418, 0x041A, 0x041B, 0x041C, 0x0424, 0x0442, 0x081A, 0x141A, 0x1040E]),
+        (1251, [0x0419, 0x0422, 0x042F, 0x043F, 0x0444, 0x046D, 0x0485, 0x082C, 0x0C1A, 0x201A]),
+        (1252, [0x0406, 0x0409, 0x040A, 0x040B, 0x040C, 0x040F, 0x0414, 0x0417, 0x0C0A, 0x10407, 0x10437]),
+        // Greek, Turkish, Azeri, Uzbek and Hebrew.
+        (1253, [0x0408]), (1254, [0x041F, 0x042C, 0x0443]), (1255, [0x040D]), (1256, [0x0401, 0x0420, 0x0429, 0x0480, 0x048C]),
+        (1257, [0x0425, 0x0426, 0x0427, 0x0827]), (1258, [0x042A]),
+    ]
+    for (page, lcids) in known { for lcid in lcids { assert Collation.code_page(.{ info: lcid }) == .Some(page) } }
+    assert Collation.code_page(.{ info: 0x0400_0409 }) == .Some(65001)
+}
+
+test "characters with several pairs are written as SQL Server writes them" {
+    let cases: Vec<(u16, str, Vec<u8>)> = [
+        (932, "∵", [0x81, 0xE6]), (932, "￢", [0x81, 0xCA]), (932, "№", [0x87, 0x82]), (932, "ⅰ", [0xFA, 0x40]), (932, "纊", [0xFA, 0x5C]),
+        (950, "═", [0xF9, 0xF9]), (950, "十", [0xA4, 0x51]), (950, "卅", [0xA4, 0xCA]),
+    ]
+    for (page, text, bytes) in cases { assert encode_page(text, page)? == bytes }
+    // Each pair that is passed over reads as a character with another pair, and no others are.
+    for index in 0u64..4 {
+        for i in 0..PAIRS_PER_PAGE {
+            let c = PAIRS[index * PAIRS_PER_PAGE + i]
+            if c == 0 { continue }
+            let (lead, trail) = (FIRST_LEAD + i / TRAILS, FIRST_TRAIL + i % TRAILS)
+            let key = (index * 0x10000 + lead * 256 + trail).to_u32()
+            let passed_over = false
+            for (first, last) in PASSED_OVER { if first <= key && key <= last { passed_over = true } }
+            let back = encode_page(std.text.from_scalar(c.to_u32()), pages()[index])?
+            assert (back == [lead.to_u8(), trail.to_u8()]) == !passed_over
+        }
+    }
+}
+
+test "each page keeps to its own table" {
+    // Pages next to each other in the tables: 850 has no euro sign, but 874 begins with it.
+    assert (try encode_page("€", 850)) is .Err(.Unsupported(_))
+    assert encode_page("Γ", 437)? == [0xE2] && (try encode_page("Γ", 850)) is .Err(.Unsupported(_))
+    // U+4E2D is in page 936, but not a character 65536 further.
+    assert (try encode_page("\u{14E2D}", 932)) is .Err(.Unsupported(_))
+    // 0x80 is the euro sign, not U+0080.
+    assert (try encode_page("\u{80}", 1252)) is .Err(.Unsupported(_))
+    assert page_index(1249) is .None && page_index(1259) is .None
+}
+
+test "how the pages divide their bytes" {
+    // Without pairs, every byte has a meaning. With them, no character is both a byte and a pair.
+    for i in 512u64..SINGLES.len() { assert SINGLES[i] != 0 }
+    for i in 0u64..512 {
+        let c = SINGLES[i].to_u64()
+        if c != 0 { assert PAIR_CODES[PAIR_BLOCK[i / 128 * 256 + (c >> 8)].to_u64() * 256 + (c & 255)] == 0 }
+    }
+}
+
+test "what is lost of invalid text" {
+    // 0xFF never ends a pair, and what is valid stays.
+    assert (try decode_page([0xD6, 0xFF], 936, false)) is .Err(.Protocol(_))
+    assert Text.text_lossy(.CodePage { bytes: [0xB1, 0x93], collation: in_page(932) }) == "ｱ\u{FFFD}"
+    assert Text.text_lossy(.CodePage { bytes: [0x7F, 0x80], collation: .{} }) == "\u{7F}\u{FFFD}"
+    assert (try Text.text(.Utf8([0x41, 0xFF]))) is .Err(.Protocol(_))
+    assert Text.text(.Utf8([0xC3, 0xA9]))? == "é"
+}

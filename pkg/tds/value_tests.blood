@@ -195,3 +195,179 @@ test "random bytes never trap a value reader" (seed: u64, mut t: std.Tape) {
         let _ = try { let _ = TypeInfo.read(mut r)?; true } catch { _ => false }
     }
 }
+
+test "what a short read asks for" {
+    // Past the end of the byte before it.
+    let r = std.bytes.Reader.new([9])
+    let _ = r.u8()
+    assert (try get_u8(mut r)) == .Err(.Incomplete { need: 2 }) && (try get_u16(mut r)) == .Err(.Incomplete { need: 3 })
+    assert (try get_u16_be(mut r)) == .Err(.Incomplete { need: 3 }) && (try get_u32(mut r)) == .Err(.Incomplete { need: 5 })
+    assert (try get_u32_be(mut r)) == .Err(.Incomplete { need: 5 }) && (try get_u64(mut r)) == .Err(.Incomplete { need: 9 })
+    // Chunks: a length, the bytes of the first chunk, the next length and the bytes of the second.
+    let open: Vec<u8> = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    let t = TypeInfo.varbinary_max()
+    assert read_failure(open, t) == .Some(.Incomplete { need: 12 })
+    open.push_bytes([1, 0, 0, 0])
+    assert read_failure(open, t) == .Some(.Incomplete { need: 13 })
+    open.push_bytes([9])
+    assert read_failure(open, t) == .Some(.Incomplete { need: 17 })
+    open.push_bytes([5, 0, 0, 0, 1])
+    assert read_failure(open, t) == .Some(.Incomplete { need: 22 })
+}
+
+test "text and its length prefix" {
+    for (n, fits) in [(255u64, true), (256, false)] {
+        let r = try put_b_varchar(mut std.bytes.Bytes.new(), std.text.repeat("x", n), "text")
+        assert if fits { r is .Ok(_) } else { r is .Err(.TooLong(_)) }
+    }
+    for (n, fits) in [(65_535u64, true), (65_536, false)] {
+        let r = try put_us_varchar(mut std.bytes.Bytes.new(), std.text.repeat("x", n), "text")
+        assert if fits { r is .Ok(_) } else { r is .Err(.TooLong(_)) }
+    }
+}
+
+test "2 GB is the most a value may claim" {
+    let variant = TypeInfo { id: .Variant, len: 8009 }
+    let image = TypeInfo { id: .Image, len: 0x7FFF_FFFF }
+    let pointer: Vec<u8> = [16]
+    for _i in 0..24 { pointer.push(0) }
+    let open: Vec<u8> = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    let starts: Vec<(TypeInfo, Vec<u8>)> = [(variant, []), (image, move pointer), (.varbinary_max(), move open)]
+    for (info, start) in starts {
+        let most = start.clone()
+        most.push_bytes([0xFF, 0xFF, 0xFF, 0x7F])
+        assert read_failure(most, info) is .Some(.Incomplete { .. })
+        let more = start.clone()
+        more.push_bytes([0, 0, 0, 0x80])
+        assert read_failure(more, info) is .Some(.Protocol(_))
+    }
+    // The length of all chunks together.
+    assert read_failure([0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0], .varbinary_max()) is .Some(.Incomplete { .. })
+}
+
+test "collations have a version" { assert Collation.version(.{ info: 0x2000_0409 }) == 2 && Collation.latin1().version() == 0 }
+
+test "how many bytes decimals and times take" {
+    for (precision, len) in [(1u8, 5u32), (9, 5), (10, 9), (19, 9), (20, 13), (28, 13), (29, 17), (38, 17)] {
+        assert TypeInfo.decimal(precision, 0).len == len
+        keeps(.decimal(precision, 0), .Decimal(Decimal { lo: 2, precision, scale: 0 }))?
+    }
+    assert [TypeInfo.time(.TimeN, s).len for s in [0u8, 1, 2, 3, 4, 5, 6, 7]] == [3u32, 3, 3, 4, 4, 5, 5, 5]
+    // The high half starts out empty.
+    keeps(.decimal(38, 0), .Decimal(Decimal { hi: 2, lo: 2, precision: 38, scale: 0 }))?
+}
+
+test "a type for NULL only" {
+    let t = TypeInfo.fixed(.Null)
+    assert encoded(.Null, t)?.is_empty() && decoded([], t)? == .Null
+    assert write_failure(.Int(1), t) is .Some(.Protocol(_))
+}
+
+priv fn reads_type(b: [u8]) -> Result<TypeInfo, Error> {
+    let r = std.bytes.Reader.new(b)
+    try TypeInfo.read(mut r)
+}
+
+test "types of the wrong width, scale or precision are refused" {
+    let widths: Vec<(u8, Vec<u8>)> = [(0x26, [1, 2, 4, 8]), (0x68, [1]), (0x24, [16]), (0x6D, [4, 8]), (0x6E, [4, 8]), (0x6F, [4, 8]), (0x6A, [5, 9, 13, 17]), (0x6C, [5, 9, 13, 17])]
+    for (id, allowed) in widths {
+        for n in 0u8..20 {
+            let r = reads_type([id, n, 5, 0])
+            assert if allowed.contains(n) { r is .Ok(_) } else { r is .Err(.Protocol(_)) }
+        }
+    }
+    assert reads_type([0x29, 7]) is .Ok(_) && reads_type([0x29, 8]) is .Err(.Protocol(_))
+    for (precision, scale, fits) in [(1u8, 0u8, true), (1, 1, true), (38, 38, true), (0, 0, false), (39, 0, false), (5, 6, false)] {
+        let read = reads_type([0x6A, 17, precision, scale])
+        assert if fits { read is .Ok(_) } else { read is .Err(.Protocol(_)) }
+        let written = try TypeInfo.write(.decimal(precision, scale), mut std.bytes.Bytes.new())
+        assert if fits { written is .Ok(_) } else { written is .Err(.Protocol(_)) }
+    }
+    // A vector needs its header, and nothing more.
+    assert reads_type([0xF5, 8, 0, 0]) is .Ok(_)
+}
+
+test "types that cannot be written" {
+    let names: Vec<str> = ["a", "b", "c", "d", "e"]
+    for n in 0..6 {
+        let udt = try TypeInfo.write(TypeInfo { id: .Udt, len: MAX_LEN, names: names[0..std.num.min(n, 5)].to_vec() }, mut std.bytes.Bytes.new())
+        assert if n == 4 { udt is .Ok(_) } else { udt is .Err(.Protocol(_)) }
+        let xml = try TypeInfo.write(TypeInfo { id: .Xml, names: names[0..std.num.min(n, 5)].to_vec() }, mut std.bytes.Bytes.new())
+        assert if n == 0 || n == 3 { xml is .Ok(_) } else { xml is .Err(.Protocol(_)) }
+    }
+    assert (try TypeInfo.write(.varbinary(65_536), mut std.bytes.Bytes.new())) is .Err(.TooLong(_))
+}
+
+test "vectors of either element, or none" {
+    let halves = Vector { element: 1, data: [0x00, 0x3C, 0x00, 0xC0] }
+    assert halves.to_f32s() == [1.0, -2.0]
+    let t = TypeInfo { id: .Vector, len: 12, element: 1 }
+    keeps(t, .Vector(halves.clone()))?
+    keeps(t, .Vector(Vector { element: 1, data: [] }))?
+    // Format, version, element and length.
+    let wire = encoded(.Vector(halves.clone()), t)?
+    for (at, b) in [(2u64, 0xA8u8), (3, 2)] {
+        let bad = wire.clone()
+        bad[at] = b
+        assert read_failure(bad, t) is .Some(.Unsupported(_))
+    }
+    for (at, b) in [(4u64, 3u8), (6, 0)] {
+        let bad = wire.clone()
+        bad[at] = b
+        assert read_failure(bad, t) is .Some(.Protocol(_))
+    }
+    let unknown = wire.clone()
+    unknown[6] = 2
+    assert read_failure(unknown, TypeInfo { id: .Vector, len: 12, element: 2 }) is .Some(.Unsupported(_))
+    // A column of the other element, and half an element.
+    assert write_failure(.Vector(halves), TypeInfo { id: .Vector, len: 100 }) is .Some(.Protocol(_))
+    assert write_failure(.Vector(Vector { data: [1, 2, 3] }), TypeInfo { id: .Vector, len: 100 }) is .Some(.Protocol(_))
+}
+
+test "values of the wrong length are refused" {
+    assert read_failure([2, 0, 1], .bit()) is .Some(.Protocol(_))
+    assert read_failure([4, 1, 0, 0, 0], TypeInfo { id: .DateN, len: 3 }) is .Some(.Protocol(_))
+    assert read_failure([1, 1], .decimal(9, 0)) is .Some(.Protocol(_))
+    assert decoded([2, 1, 5], .decimal(9, 0))? == .Decimal(Decimal { lo: 5, precision: 9, scale: 0 })
+    assert write_failure(.Binary([1, 2, 3, 4, 5]), .varbinary(4)) is .Some(.TooLong(_))
+}
+
+test "the last day and the last tick" {
+    let date = TypeInfo { id: .DateN, len: 3 }
+    assert write_failure(.Date(3_652_059), date) is .Some(.TooLong(_))
+    assert read_failure([3, 0xDB, 0xB9, 0x37], date) is .Some(.Protocol(_))
+    keeps(.time(.TimeN, 7), .Time(863_999_999_999))?
+    assert write_failure(.Time(864_000_000_000), .time(.TimeN, 7)) is .Some(.TooLong(_))
+    assert read_failure([5, 0, 0xC0, 0x69, 0x2A, 0xC9], .time(.TimeN, 7)) is .Some(.Protocol(_))
+}
+
+test "text pointers are sixteen zeros and a timestamp" {
+    let wire = encoded(.Binary([5]), TypeInfo { id: .Image, len: 9 })?
+    assert wire[0] == 16 && wire[1..25].to_vec() == Vec.filled(24, 0u8) && wire[25..].to_vec() == [1, 0, 0, 0, 5]
+}
+
+test "a variant's properties" {
+    let t = TypeInfo { id: .Variant, len: 8009 }
+    keeps(t, .Variant(Box.new(Variant { info: TypeInfo { id: .DateN, len: 3 }, value: .Date(1) })))?
+    keeps(t, .Variant(Box.new(Variant { info: .time(.TimeN, 7), value: .Time(1) })))?
+    // Scale 8, decimal(39, 0), and an int with a property.
+    assert read_failure([8, 0, 0, 0, 0x29, 1, 8, 0, 0, 0, 0, 0], t) is .Some(.Protocol(_))
+    assert read_failure([9, 0, 0, 0, 0x6C, 2, 39, 0, 1, 1, 0, 0, 0], t) is .Some(.Protocol(_))
+    assert read_failure([7, 0, 0, 0, 0x38, 1, 0, 7, 0, 0, 0], t) is .Some(.Protocol(_))
+    assert write_failure(.Variant(Box.new(Variant { info: .int(4), value: .Null })), t) is .Some(.Protocol(_))
+}
+
+test "a column takes only its own kind of value" {
+    let values: Vec<Value> = [
+        .Date(1), .Time(0), .DateTime2 { days: 1, ticks: 0 }, .DateTimeOffset { days: 1, ticks: 0, offset: 0 }, .Guid(std.Uuid { hi: 1, lo: 2 }),
+        .Xml([60, 0]), .Json([123, 125]), .Vector(.from_f32s([1.0])), .Text(.from_str("a")), .Decimal(Decimal { lo: 1, precision: 9, scale: 0 }),
+    ]
+    for v in values { assert write_failure(v, .varbinary(100)) is .Some(.Protocol(_)) }
+    assert write_failure(.Decimal(Decimal { lo: 1, precision: 9, scale: 1 }), .decimal(9, 2)) is .Some(.Protocol(_))
+    // Text in the encoding of the collation, but of the wrong type; then of another collation.
+    let utf8 = Collation { info: 0x0400_0409 }
+    let single = Text.CodePage { bytes: [97], collation: .latin1() }
+    assert write_failure(.Text(.Utf8([97])), TypeInfo { id: .NVarChar, len: 10, collation: utf8 }) is .Some(.Protocol(_))
+    assert write_failure(.Text(single.clone()), .nvarchar(10)) is .Some(.Protocol(_))
+    assert write_failure(.Text(move single), .varchar(10, .{ info: 0x0419 })) is .Some(.Protocol(_))
+}

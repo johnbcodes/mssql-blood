@@ -64,3 +64,69 @@ test "damaged requests never trap" (seed: u64, mut t: std.Tape) {
     // A whole message that ends early is damaged, never a request for more bytes.
     assert sealed_rpc && sealed_transaction
 }
+
+test "the names of the well-known procedures" {
+    let names: Vec<str> = [
+        "sp_cursor", "sp_cursoropen", "sp_cursorprepare", "sp_cursorexecute", "sp_cursorprepexec", "sp_cursorunprepare", "sp_cursorfetch",
+        "sp_cursoroption", "sp_cursorclose", "sp_executesql", "sp_prepare", "sp_execute", "sp_prepexec", "sp_prepexecrpc", "sp_unprepare",
+    ]
+    for i in 0..15 { assert Procedure.Id((i + 1).to_u16()).name() == .Some(names[i].clone()) }
+    assert Procedure.Id(0).name() is .None && Procedure.Id(16).name() is .None
+    assert Procedure.Name("dbo.p").name() == .Some("dbo.p")
+    assert Procedure.Id(PROC_EXECUTE_SQL).name() == .Some("sp_executesql") && Procedure.Id(PROC_PREPARE).name() == .Some("sp_prepare")
+    assert Procedure.Id(PROC_EXECUTE).name() == .Some("sp_execute") && Procedure.Id(PROC_UNPREPARE).name() == .Some("sp_unprepare")
+}
+
+priv fn with_name_of(n: u64) -> RpcCall {
+    RpcCall { procedure: .Id(10), params: [Parameter { name: std.text.repeat("a", n), info: .int(4), value: .Int(1) }] }
+}
+
+test "names in a call have limits" {
+    assert (try rpc_body([RpcCall { procedure: .Name("") }])) is .Err(.Protocol(_))
+    // One more character would read as the mark before an id.
+    let longest = [RpcCall { procedure: .Name(std.text.repeat("p", 65_534)) }]
+    assert read_rpc(rpc_body(longest)?)?.calls == longest
+    assert (try rpc_body([RpcCall { procedure: .Name(std.text.repeat("p", 65_535)) }])) is .Err(.TooLong(_))
+    assert read_rpc(rpc_body([with_name_of(128)])?)?.calls == [with_name_of(128)]
+    assert (try rpc_body([with_name_of(129)])) is .Err(.TooLong(_))
+}
+
+test "either mark can come between calls" {
+    let body = rpc_body([RpcCall { procedure: .Id(10) }, RpcCall { procedure: .Id(11) }])?
+    assert body[28] == NEXT_CALL
+    let calls = read_rpc(body)?.calls.clone()
+    assert calls.len() == 2
+    body[28] = NEXT_CALL_SKIPPED
+    assert read_rpc(body)?.calls == calls
+}
+
+test "an encrypted parameter is refused" {
+    let body = rpc_body([RpcCall { procedure: .Id(10), params: [Parameter { status: PARAM_ENCRYPTED, info: .int(4), value: .Int(1) }] }])?
+    assert (try read_rpc(body)) is .Err(.Unsupported(_))
+}
+
+test "isolation levels map both ways" {
+    let all = [Isolation.NoChange, Isolation.ReadUncommitted, Isolation.ReadCommitted, Isolation.RepeatableRead, Isolation.Serializable, Isolation.Snapshot]
+    for i in 0..6 {
+        assert all[i].to_u8().to_u64() == i
+        assert Isolation.from_u8(i.to_u8()) == .Some(all[i])
+    }
+    assert Isolation.from_u8(6) is .None
+}
+
+test "the kinds of transaction requests" {
+    let kinds: Vec<(TransactionCommand, u8)> = [(.Begin(.{}), 5), (.Commit { name: "", next: .None }, 7), (.Rollback { name: "", next: .None }, 8), (.Save("a"), 9)]
+    for (command, kind) in kinds {
+        let out = std.bytes.Bytes.new()
+        write_transaction(mut out, command, RequestHeaders {})?
+        assert out.view_of()[22..24].to_vec() == [kind, 0]
+    }
+}
+
+test "a transaction's name has at most 32 characters" {
+    for (n, fits) in [(32u64, true), (33, false)] {
+        let out = std.bytes.Bytes.new()
+        let r = try write_transaction(mut out, .Save(std.text.repeat("n", n)), RequestHeaders {})
+        assert if fits { r is .Ok(_) } else { r is .Err(.TooLong(_)) }
+    }
+}

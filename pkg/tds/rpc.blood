@@ -65,6 +65,8 @@ pub fn write_rpc(mut out: std.bytes.Bytes, calls: [RpcCall], headers: RequestHea
             .Id(n) => { out.push_u16_le(ID_FOLLOWS); out.push_u16_le(n) }
             .Name(s) => {
                 if s.is_empty() { fail .Protocol("a procedure needs a name") }
+                // The longest length that fits its field says that an id follows.
+                if std.utf16.utf8_to_utf16(s).len() >= ID_FOLLOWS.to_u64() { fail .TooLong("a procedure name is over 65534 characters") }
                 put_us_varchar(mut out, s, "a procedure name")?
             }
         }
@@ -96,18 +98,16 @@ priv fn read_calls(body: [u8]) -> RpcRequest fails { Error } {
         let procedure: Procedure = if n == ID_FOLLOWS { .Id(get_u16(mut r)?) }
             else { .Name(utf16_strict(get_bytes(mut r, n.to_u64() * 2)?, "a procedure name")?) }
         let call = RpcCall { procedure: move procedure, options: get_u16(mut r)? }
-        let more = false
         while r.peek_u8() is .Some(b) {
             if b == NEXT_CALL || b == NEXT_CALL_SKIPPED {
                 let _ = get_u8(mut r)?
-                more = true
                 break
             }
             call.params.push(read_parameter(mut r)?)
         }
         calls.push(move call)
         // Some clients end the last call with a mark too.
-        if !more || r.is_empty() { break }
+        if r.is_empty() { break }
         continue()
     }
     RpcRequest { headers, calls: move calls }

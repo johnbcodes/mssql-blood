@@ -176,3 +176,156 @@ test "the bytes of an access token feature" {
     assert Feature.token_later(WORKFLOW_INTERACTIVE, true) == Feature { id: FEATURE_FED_AUTH, data: [5, 3] }
     assert Feature.token_later(WORKFLOW_PASSWORD, false).data == [4, 1]
 }
+
+test "encryption values map both ways" {
+    let all = [Encryption.Off, Encryption.On, Encryption.NotSupported, Encryption.Required]
+    for i in 0..4 {
+        assert all[i].to_u8().to_u64() == i
+        assert Encryption.from_u8(i.to_u8()) == .Some(all[i])
+    }
+}
+
+test "prelogin options without data count as not sent" {
+    let p = Prelogin.read([3, 0, 26, 0, 0, 4, 0, 26, 0, 0, 5, 0, 26, 0, 0, 6, 0, 26, 0, 0, 7, 0, 26, 0, 0, 0xFF])?
+    assert p == Prelogin {}
+    // One byte is too few for a thread id, a trace id or a nonce.
+    for id in [3u8, 5, 7] { assert refuses_prelogin([id, 0, 6, 0, 1, 0xFF, 1]) }
+}
+
+test "the nonce is option 7" {
+    let b = body_of(Prelogin { nonce: .Some([9u8; 32]) })?
+    assert b[0..11].to_vec() == [0, 0, 11, 0, 6, 7, 0, 17, 0, 32, 0xFF]
+}
+
+test "prelogin must fit its two-byte offsets" {
+    // Two entries, their end and the version take 17 bytes.
+    let most = Prelogin { instance: .Some(Vec.filled(65_518, 1u8)) }
+    assert Prelogin.read(body_of(most)?)? == most
+    assert (try body_of(Prelogin { instance: .Some(Vec.filled(65_519, 1u8)) })) is .Err(.TooLong(_))
+}
+
+test "the bytes of an empty login" {
+    let body = login_body(Login {})?
+    let as_sent: [u8] = [
+        94, 0, 0, 0, 4, 0, 0, 0x74, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xE0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        94, 0, 0, 0, 94, 0, 0, 0, 94, 0, 0, 0, 94, 0, 0, 0, 94, 0, 0, 0,
+        // No features, three empty names, the client's id and no SSPI token.
+        0, 0, 0, 0, 94, 0, 0, 0, 94, 0, 0, 0, 94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        94, 0, 0, 0, 94, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert body[..] == as_sent
+    let got = Login.read(body)?
+    assert got.host_name == "" && got.password.expose() == "" && got.new_password.expose() == ""
+    assert got.sspi.is_empty() && got.features.is_empty()
+}
+
+test "a login's own flags survive, but for the two that its fields decide" {
+    assert login_body(Login { flags3: 0xFF })?[27] == 0xEE
+    assert login_body(Login { flags3: 0xFF, new_password: std.Redacted.new("x") })?[27] == 0xEF
+    assert login_body(Login { flags3: FLAGS3_USER_INSTANCE, features: [Feature { id: FEATURE_UTF8 }] })?[27] == 0x14
+}
+
+test "where a login says its features are" {
+    let body = login_body(Login { host_name: "日", features: [Feature { id: FEATURE_JSON, data: [1] }] })?
+    // The host name's two bytes, the offset of the features, then the features.
+    assert body[56..60].to_vec() == [96, 0, 4, 0]
+    assert body[94..].to_vec() == [0xE5, 0x65, 100, 0, 0, 0, 0x0D, 1, 0, 0, 0, 1, 0xFF]
+    let got = Login.read(body)?
+    assert got.host_name == "日"
+    assert got.feature(FEATURE_JSON) == .Some(Feature { id: FEATURE_JSON, data: [1] })
+    assert got.feature(FEATURE_UTF8) is .None
+}
+
+test "fields of one letter and one byte" {
+    let got = Login.read(login_body(Login { host_name: "h", password: std.Redacted.new("p"), sspi: [7] })?)?
+    assert got.host_name == "h" && got.password.expose() == "p" && got.sspi == [7]
+}
+
+test "a login past the reach of its offsets" {
+    let long = std.text.repeat("x", 40_000)
+    // Empty fields need no offset there, but anything else does.
+    let body = login_body(Login { host_name: long.clone() })?
+    assert body[40..44].to_vec() == [0, 0, 0, 0]
+    assert Login.read(body)?.host_name == long
+    assert (try login_body(Login { host_name: long.clone(), user_name: "sa" })) is .Err(.TooLong(_))
+    assert (try login_body(Login { host_name: long.clone(), features: [Feature { id: FEATURE_UTF8 }] })) is .Err(.TooLong(_))
+    assert (try login_body(Login { host_name: long, sspi: [1] })) is .Err(.TooLong(_))
+    // A token of this length puts the last two fields at 65535, just within reach.
+    let last = Login { sspi: Vec.filled(65_441, 1u8), attach_db_file: "a" }
+    assert Login.read(login_body(last)?)?.attach_db_file == "a"
+    last.attach_db_file = ""
+    assert login_body(last)?[82..90].to_vec() == [0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]
+}
+
+test "the longest login" {
+    assert login_body(Login { sspi: Vec.filled(130_977, 1u8) })?.len() == 131_071
+    assert (try login_body(Login { sspi: Vec.filled(130_978, 1u8) })) is .Err(.TooLong(_))
+}
+
+test "the two lengths of an SSPI token" {
+    // The short one alone, up to 65535.
+    let body = login_body(Login { sspi: [1, 2, 3] })?
+    assert body[80..82].to_vec() == [3, 0] && body[90..94].to_vec() == [0, 0, 0, 0]
+    body[90] = 1
+    assert Login.read(body)?.sspi == [1, 2, 3]
+    let full = login_body(Login { sspi: Vec.filled(65_535, 1u8) })?
+    assert full[80..82].to_vec() == [0xFF, 0xFF] && full[90..94].to_vec() == [0, 0, 0, 0]
+    assert Login.read(full)?.sspi.len() == 65_535
+    full[90] = 1
+    assert Login.read(full)?.sspi == [1]
+}
+
+test "offsets of a login's empty fields do not matter" {
+    let body = login_body(Login {})?
+    // The host name, the password, the features and the SSPI token.
+    for at in [36u64, 44, 56, 78] { body[at] = 0xFF; body[at + 1] = 0xFF }
+    let got = Login.read(body)?
+    assert got.host_name == "" && got.password.expose() == "" && got.sspi.is_empty() && got.features.is_empty()
+    // Without its flag, the features entry means nothing; with the flag, a length of 0 does.
+    body[58] = 4
+    assert Login.read(body)?.features.is_empty()
+    body[27] = FLAGS3_FEATURES
+    assert (try Login.read(body)) is .Err(.Protocol(_))
+    body[58] = 0
+    assert Login.read(body)?.features.is_empty()
+}
+
+/// An empty login whose features entry points at its last four bytes, which hold `offset`.
+priv fn login_with_features_at(offset: u8) -> Vec<u8> fails { Error } {
+    let body = login_body(Login {})?
+    body.push_bytes([FEATURE_END, offset, 0, 0, 0])
+    body[0] = 99
+    body[27] = FLAGS3_FEATURES
+    body[56] = 95
+    body[58] = 4
+    body
+}
+
+test "features may start anywhere in a login, but not outside it" {
+    assert Login.read(login_with_features_at(94)?)?.features.is_empty()
+    assert (try Login.read(login_with_features_at(99)?)) is .Err(.Protocol(_))
+    assert (try Login.read(login_with_features_at(100)?)) is .Err(.Protocol(_))
+}
+
+test "a login cannot be shorter than its fixed part" {
+    let body = login_body(Login {})?
+    body[0] = 93
+    assert (try Login.read(body)) is .Err(.Protocol(_))
+}
+
+test "a feature cannot have the id that ends the list" {
+    assert (try login_body(Login { features: [Feature { id: 255 }] })) is .Err(.Protocol(_))
+}
+
+test "the name of TDS 8.0 in TLS" { assert TDS_8_ALPN == "tds/8.0" }
+
+test "integrated workflow" { assert Feature.token_later(WORKFLOW_INTEGRATED, false).data == [4, 2] }
+
+test "request headers of the smallest sizes" {
+    // No header at all, one without data, and one of another kind.
+    assert read_sql_batch([4, 0, 0, 0, 65, 0])? == SqlBatch { headers: .None, sql: "A" }
+    assert read_sql_batch([10, 0, 0, 0, 6, 0, 0, 0, 1, 0, 65, 0])? == SqlBatch { headers: .None, sql: "A" }
+    assert read_sql_batch([12, 0, 0, 0, 8, 0, 0, 0, 3, 0, 1, 2, 65, 0])? == SqlBatch { headers: .None, sql: "A" }
+    assert refuses_batch([9, 0, 0, 0, 5, 0, 0, 0, 1])
+}

@@ -19,9 +19,11 @@ priv fn unpack(packed: str, mut out: [u16]) {
     while i < packed.len {
         let (kind, j) = read_number(packed, i)
         i = j
+        // pathogen disable next-line IntegerLiteral: no character follows itself in the tables
         if kind > 1 {
             // A zigzag step from the character after the last one.
             let z = kind.to_i64() - 1
+            // pathogen disable next-line IntegerLiteral: z is odd in the last part, so z + 2 gives the same half
             last += 1 + (if z % 2 == 0 { z / 2 } else { -(z + 1) / 2 })
             out[at] = last.to_u16()
             at += 1

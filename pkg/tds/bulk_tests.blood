@@ -75,3 +75,40 @@ test "any bytes can be read as a bulk load" (seed: u64, mut t: std.Tape) {
     let r: Result<BulkLoad, Error> = try read_bulk_load(bytes)
     if r is .Err(e) { assert !(e is .Incomplete { .. }) }
 }
+
+test "the most columns a bulk load and a result can have" {
+    let columns = [Column { info: .bit() } for _i in 0..65_535]
+    assert (try write_bulk_columns(mut std.bytes.Bytes.new(), columns)) is .Err(.TooLong(_))
+    assert (try written([.Columns(columns.clone())])) is .Err(.TooLong(_))
+    let _ = columns.pop()?
+    assert (try write_bulk_columns(mut std.bytes.Bytes.new(), columns)) is .Ok(_)
+    let wire = written([.Columns(columns)])?
+    // 65535 would mean no columns.
+    assert wire[1..3].to_vec() == [0xFE, 0xFF]
+}
+
+test "a client may name the table of a text column" {
+    let load = read_bulk_load([
+        0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x22, 9, 0, 0, 0, 1, 0, 0x62, 0, 1, 0x74, 0,
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])?
+    assert load.columns == [Column { name: "t", flags: 0, info: TypeInfo { id: .Image, len: 9 }, table: ["b"] }]
+}
+
+test "decimals at the edges" {
+    // Both halves count, and zero has its limits too.
+    assert Decimal.fitted(.{ hi: 6, lo: 0, precision: 38, scale: 0 }, 20, 0) is .None
+    let zero = Decimal { lo: 0, precision: 1, scale: 0 }
+    assert zero.fitted(0, 0) is .None && zero.fitted(2, 3) is .None && zero.fitted(1, 1) == .Some(.{ lo: 0, precision: 1, scale: 1 })
+    // These would pass 2^128 on the way.
+    assert Decimal.fitted(.{ lo: 10, precision: 2, scale: 0 }, 38, 38) is .None
+    let nines = Decimal { hi: 5_421_010_862_427_522_170, lo: 687_399_551_400_673_279, precision: 38, scale: 0 }
+    assert nines.fitted(38, 1) is .None && nines.fitted(38, 0) == .Some(nines)
+}
+
+test "decimals whose lower digits are zeros" {
+    // Ten times 2^96, 2^64 and 2^32: after the first digit only one part of the number is left.
+    assert Decimal { hi: 10 << 32, lo: 0, precision: 38, scale: 0 }.text() == "792281625142643375935439503360"
+    assert Decimal { hi: 10, lo: 0, precision: 38, scale: 0 }.text() == "184467440737095516160"
+    assert Decimal { lo: 10 << 32, precision: 38, scale: 0 }.text() == "42949672960"
+}

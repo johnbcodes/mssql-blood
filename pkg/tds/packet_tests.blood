@@ -95,3 +95,53 @@ test "malformed framing is refused" {
     assert refusal([0x01, 0, 0, 8, 0, 0, 1, 0, 0x03, 1, 0, 8, 0, 0, 2, 0], 100) is .Some(.Protocol(_))
     assert refusal([0x01, 1, 0, 10, 0, 0, 1, 0, 1, 2], 1) is .Some(.TooLong(_))
 }
+
+test "packet types map both ways" {
+    let known = 0u64
+    for b in 0u64..256 {
+        if PacketType.from_u8(b.to_u8()) is .Some(k) { assert k.to_u8() == b.to_u8(); known += 1 }
+    }
+    assert known == 10
+}
+
+/// The length that each packet of a message states.
+priv fn packet_lengths(body: u64, packet_size: u64) -> Vec<u64> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .SqlBatch, bytes_from(body), packet_size, .Keep)
+    let p = PacketReader.new()
+    p.push(out.view_of())
+    let got: Vec<u64> = []
+    while p.next()? is .Some(x) { got.push(x.header.len.to_u64()) }
+    got
+}
+
+test "a packet size outside what TDS allows is brought into range" {
+    assert packet_lengths(505, 1)? == [512, 9]
+    assert packet_lengths(32760, 1 << 20)? == [32767, 9]
+    assert packet_lengths(4089, DEFAULT_PACKET_SIZE)? == [4096, 9]
+}
+
+test "a reader is idle only between messages" {
+    let m = MessageReader.new(10)
+    assert m.is_idle()
+    // Half a header, then a packet that does not end its message.
+    m.push([0x01, 0, 0, 9])
+    assert m.next()? is .None && !m.is_idle() && m.packets.pending() == 4
+    m.push([0, 0, 1, 0, 7])
+    assert m.next()? is .None && !m.is_idle() && m.packets.pending() == 0
+    m.push([0x01, 1, 0, 8, 0, 0, 2, 0])
+    assert m.next()? is .Some(_) && m.is_idle()
+}
+
+test "a message may be as long as the limit" {
+    let wire: [u8] = [0x01, 1, 0, 10, 0, 0, 1, 0, 1, 2]
+    assert refusal(wire, 2) is .None && refusal(wire, 1) is .Some(.TooLong(_))
+}
+
+test "each way to reset a connection" {
+    for reset: Reset in [Reset.Keep, Reset.Reset, Reset.ResetKeepTransaction] {
+        let out = std.bytes.Bytes.new()
+        write_message(mut out, .SqlBatch, [1], 512, reset)
+        assert reassemble(out.view_of(), 100)? == [Message { kind: .SqlBatch, reset, body: [1] }]
+    }
+}

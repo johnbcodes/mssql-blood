@@ -111,3 +111,22 @@ test "any bytes can be read as a table" (seed: u64, mut t: std.Tape) {
         } } },
     }
 }
+
+test "a table with the most columns can be read" {
+    let widest = table_call(["", "", "t"], .Table(.of_rows([Column { info: .int(4) } for _i in 0..1024], 0, [])))
+    let body = rpc_body([widest.clone()])?
+    assert read_rpc(body)?.calls == [move widest]
+    // The column count follows the names.
+    assert body[40..42].to_vec() == [0, 4]
+    body[40] = 1
+    assert (try read_rpc(body)) is .Err(.Protocol(_))
+}
+
+test "a table holds only rows" {
+    assert (try Table.of_rows([Column { info: .int(4) }], 1, [9, 4, 1, 0, 0, 0]).values()) is .Err(.Protocol(_))
+    let body = rpc_body([RpcCall { procedure: .Id(10), params: [Parameter { info: TypeInfo { id: .Table, names: ["", "", "t"] }, value: .Null }] }])?
+    let end = body.len() - 1
+    assert body[end] == 0 && (try read_rpc(body)) is .Ok(_)
+    body[end] = 5
+    assert (try read_rpc(body)) is .Err(.Protocol(_))
+}
