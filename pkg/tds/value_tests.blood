@@ -160,6 +160,9 @@ test "malformed values are refused" {
     assert read_failure([1, 0, 0, 0, 0x38], variant) is .Some(.Protocol(_))
     assert read_failure([2, 0, 0, 0, 0x62, 0], variant) is .Some(.Protocol(_))
     assert read_failure([4, 0, 0, 0, 0x38, 0, 1, 2], variant) is .Some(.Protocol(_))
+    // A vector type shorter than its own header.
+    let r = std.bytes.Reader.new([0xF5, 7, 0, 0])
+    assert (try TypeInfo.read(mut r)) is .Err(.Protocol(_))
     // Input that merely stops asks for more.
     assert read_failure([4, 1, 2], .int(4)) == .Some(.Incomplete { need: 5 })
 }

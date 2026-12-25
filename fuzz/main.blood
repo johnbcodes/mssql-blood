@@ -1,0 +1,49 @@
+/// The program that `fuzz/run.sh` builds.
+namespace fuzz
+
+@derive(Show)
+struct Misuse { why: str }
+
+/// What libFuzzer calls for every input.
+@export("fuzz_input") pub fn input(target: u32, data: [u8]) -> i32 {
+    provide { ossl.Native } { run_target(target.to_u64(), data) }
+    0
+}
+
+extern service Driver { fn drive(target: u32, args: [u8]) -> i32 = "fuzz_drive"; }
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Driver } fails { Misuse, std.sys.IoError, tds.Error } {
+    let name = std.sys.Env.var("FUZZ_TARGET") ?? ""
+    if name == "list" {
+        for n in NAMES { std.sys.Stdio.write_out(std.bytes.of_str("$n\n"))? }
+        return 0
+    }
+    let which: Option<u64> = .None
+    for i in 0..NAMES.len() { if NAMES[i] == name { which = .Some(i) } }
+    let .Some(target) = which else { fail Misuse { why: "FUZZ_TARGET is \"$name\", which is not a target" } }
+    if args.len() == 2 && args[0] == "write-seeds" {
+        let all = seeds(target)?
+        for i in 0..all.len() { std.sys.Fs.write("${args[1]}/own-$i", all[i])? }
+        return 0
+    }
+    let program: Vec<str> = [std.sys.Env.arg(0) ?? "fuzz"]
+    for a in args { program.push(a.clone()) }
+    let line: Vec<u8> = []
+    for a in program {
+        line.push_bytes(std.bytes.of_str(a))
+        line.push(0)
+    }
+    let code = Driver.drive(target.to_u32(), line)
+    if code < 0 { fail Misuse { why: "this build has no libFuzzer; use fuzz/run.sh" } }
+    code.to_u8()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Driver } {
+        try { start(std.os.args())? } catch {
+            Misuse { why } => { std.sys.Stdio.eprintln("error: $why"); 2 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $kind $path"); 1 }
+            tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) | tds.Error.Incomplete { .. } => { std.sys.Stdio.eprintln("error: the seeds are broken"); 1 }
+        }
+    }
+}

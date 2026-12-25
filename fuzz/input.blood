@@ -1,0 +1,129 @@
+/// Turns the fuzzer's bytes into values. Once they run out, everything is zero or empty.
+namespace fuzz
+
+struct Input { priv data: Vec<u8>, priv at: u64 = 0 }
+
+fn Input.new(data: [u8]) -> Input { Input { data: data.to_vec() } }
+
+fn Input.is_empty(i: Input) -> bool { i.at >= i.data.len() }
+
+fn Input.byte(mut i: Input) -> u8 {
+    if i.is_empty() { return 0 }
+    i.at += 1
+    i.data[i.at - 1]
+}
+
+/// A number of so many bytes.
+fn Input.number(mut i: Input, bytes: u64) -> u64 {
+    let n = 0u64
+    for _k in 0..bytes { n = (n << 8) | i.byte().to_u64() }
+    n
+}
+
+fn Input.flag(mut i: Input) -> bool { i.byte() & 1 == 1 }
+
+/// A number below `n`.
+fn Input.pick(mut i: Input, n: u64) -> u64 { i.number(if n <= 256 { 1 } else { 2 }) % n }
+
+fn Input.blob(mut i: Input, max: u64) -> Vec<u8> {
+    let len = std.num.min(i.pick(max + 1), i.data.len() - i.at)
+    let out = i.data[i.at..i.at + len].to_vec()
+    i.at += len
+    out
+}
+
+fn Input.text(mut i: Input, max: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(i.blob(max))
+    b.into_str_lossy()
+}
+
+priv const TYPE_IDS: [u8; 39] = [
+    0x1F, 0x22, 0x23, 0x24, 0x26, 0x28, 0x29, 0x2A, 0x2B, 0x30, 0x32, 0x34, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x62, 0x63,
+    0x68, 0x6A, 0x6C, 0x6D, 0x6E, 0x6F, 0x7A, 0x7F, 0xA5, 0xA7, 0xAD, 0xAF, 0xE7, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5,
+]
+
+priv fn collation(mut i: Input) -> tds.Collation {
+    if i.flag() { tds.Collation.latin1() } else { tds.Collation { info: i.number(4).to_u32(), sort_id: i.byte() } }
+}
+
+/// A column type, usually one that makes sense.
+fn Input.info(mut i: Input) -> tds.TypeInfo {
+    match i.pick(16) {
+        0 => .bit(),
+        1 => .int([1u32, 2, 4, 8][i.pick(4)]),
+        2 => .float([4u32, 8][i.pick(2)]),
+        3 => .decimal(i.byte() % 38 + 1, i.byte() % 39),
+        4 => .nvarchar(i.pick(4001).to_u32()),
+        5 => .nvarchar_max(),
+        6 => .varchar(i.pick(8001).to_u32(), collation(mut i)),
+        7 => .varchar(tds.MAX_LEN, collation(mut i)),
+        8 => .varbinary(i.pick(8001).to_u32()),
+        9 => .varbinary_max(),
+        10 => .time([tds.TypeId.TimeN, .DateTime2N, .DateTimeOffsetN][i.pick(3)], i.byte() % 8),
+        11 => tds.TypeInfo { id: .Guid, len: 16 },
+        12 => tds.TypeInfo { id: .DateN, len: 3 },
+        _ => tds.TypeInfo {
+            id: tds.TypeId.from_u8(TYPE_IDS[i.pick(39)]) ?? .Null, len: i.number(4).to_u32(),
+            precision: i.byte(), scale: i.byte(), collation: collation(mut i), names: ["", i.text(20), i.text(20)], element: i.byte() % 3,
+        },
+    }
+}
+
+priv fn some_text(mut i: Input) -> tds.Text {
+    match i.pick(4) {
+        0 => .Utf16(i.blob(300)),
+        1 => .Utf8(i.blob(300)),
+        2 => .CodePage { bytes: i.blob(300), collation: collation(mut i) },
+        _ => .from_str(i.text(300)),
+    }
+}
+
+/// A value of any type.
+fn Input.value(mut i: Input) -> tds.Value {
+    match i.pick(24) {
+        1 => .Bit(i.flag()),
+        2 => .TinyInt(i.byte()),
+        3 => .SmallInt(i.number(2).to_u16().to_i16()),
+        4 => .Int(i.number(4).to_u32().to_i32()),
+        5 => .BigInt(i.number(8).to_i64()),
+        6 => .Real(std.f32.from_bits(i.number(4).to_u32())),
+        7 => .Float(std.f64.from_bits(i.number(8))),
+        8 => .Decimal(tds.Decimal { negative: i.flag(), hi: i.number(8), lo: i.number(8), precision: i.byte(), scale: i.byte() }),
+        9 => .SmallMoney(i.number(4).to_u32().to_i32()),
+        10 => .Money(i.number(8).to_i64()),
+        11 => .SmallDateTime { days: i.number(2).to_u16(), minutes: i.number(2).to_u16() },
+        12 => .DateTime { days: i.number(4).to_u32().to_i32(), ticks: i.number(4).to_u32() },
+        13 => .Date(i.number(4).to_u32()),
+        14 => .Time(i.number(8)),
+        15 => .DateTime2 { days: i.number(4).to_u32(), ticks: i.number(8) },
+        16 => .DateTimeOffset { days: i.number(4).to_u32(), ticks: i.number(8), offset: i.number(2).to_u16().to_i16() },
+        17 => .Text(some_text(mut i)),
+        18 => .Text(.from_str(i.text(300))),
+        19 => .Binary(i.blob(300)),
+        20 => .Xml(i.blob(300)),
+        21 => .Json(i.blob(300)),
+        22 => .Vector(tds.Vector { element: i.byte() % 3, data: i.blob(300) }),
+        _ => .Null,
+    }
+}
+
+/// A value that suits the type, or now and then any other.
+fn Input.value_for(mut i: Input, t: tds.TypeInfo) -> tds.Value {
+    if i.byte() % 8 == 7 { return i.value() }
+    match t.id {
+        .BitN | .Bit => .Bit(i.flag()),
+        .IntN => match t.len { 1 => .TinyInt(i.byte()), 2 => .SmallInt(i.number(2).to_u16().to_i16()), 4 => .Int(i.number(4).to_u32().to_i32()), _ => .BigInt(i.number(8).to_i64()) },
+        .FloatN => if t.len == 4 { .Real(std.f32.from_bits(i.number(4).to_u32())) } else { .Float(std.f64.from_bits(i.number(8))) },
+        .DecimalN | .NumericN => .Decimal(tds.Decimal { negative: i.flag(), lo: i.number(6), precision: t.precision, scale: t.scale }),
+        .NVarChar | .NChar | .NText => .Text(.from_str(i.text(300))),
+        .VarChar | .Char | .Text => .Text(.CodePage { bytes: i.blob(300), collation: t.collation }),
+        .VarBinary | .Binary | .Image => .Binary(i.blob(300)),
+        .TimeN => .Time(i.number(5)),
+        .DateTime2N => .DateTime2 { days: i.number(3).to_u32(), ticks: i.number(5) },
+        .DateTimeOffsetN => .DateTimeOffset { days: i.number(3).to_u32(), ticks: i.number(5), offset: i.byte().to_i16() },
+        .DateN => .Date(i.number(3).to_u32()),
+        .Guid => .Guid(std.Uuid { hi: i.number(8), lo: i.number(8) }),
+        _ => i.value(),
+    }
+}

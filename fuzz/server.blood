@@ -1,0 +1,142 @@
+/// A server in memory. It takes the place of the network and answers each message with the next
+/// of its answers, whatever the message says.
+namespace fuzz
+
+priv struct Script {
+    /// Raw bytes, packet headers included.
+    answers: Vec<Vec<u8>>,
+    /// Comes after the others, again and again. Without it the server then hangs up.
+    always: Option<Vec<u8>> = .None,
+    used: u64 = 0,
+    arrived: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The client waits, so nothing more will come.
+    over: bool = false,
+    /// Everything the client sent on the last connection.
+    sent: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// What a test case can ask about the server.
+shareable service Peer {
+    fn sent() -> Vec<u8>;
+    /// Nothing is on its way, so the client would wait for ever.
+    fn hang_up();
+}
+
+layer Server(script: std.sync.Shared<std.sync.Mutex<Script>>): Peer, std.sys.Net, std.sys.Dns {
+    fn sent() -> Vec<u8> { std.sync.Shared.with_mutex<Script, Vec<u8>>(script) { mut s => s.sent.view_of().to_vec() } }
+    fn hang_up() { std.sync.Shared.with_mutex<Script, ()>(script) { mut s => s.over = true } }
+
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] }
+
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        // Every connection meets the same server, also after a redirect.
+        std.sync.Shared.with_mutex<Script, ()>(script) { mut s =>
+            s.used = 0
+            s.over = false
+            s.arrived.clear()
+            s.sent.clear()
+        }
+        std.os.from_raw(1000)
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Script, u64>(script) { mut s =>
+            let new = tx.view_of()[from..]
+            s.sent.push_bytes(new)
+            // The client always hands over whole packets.
+            let at = 0u64
+            while at + tds.HEADER_LEN <= new.len() {
+                if new[at + 1] & 1 == 1 {
+                    if s.used < s.answers.len() { s.arrived.push_bytes(s.answers[s.used]) }
+                    else if s.always is .Some(a) { s.arrived.push_bytes(a) }
+                    s.used += 1
+                    s.over = false
+                }
+                at += std.num.max((new[at + 2].to_u64() << 8) | new[at + 3].to_u64(), tds.HEADER_LEN)
+            }
+            new.len()
+        }
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let got: Option<Vec<u8>> = std.sync.Shared.with_mutex<Script, Option<Vec<u8>>>(script) { mut s =>
+            let n = std.num.min(max, s.arrived.len())
+            if n == 0 && !s.over { .None } else {
+                let part = s.arrived.view_range(0, n).to_vec()
+                s.arrived.consume(n)
+                .Some(move part)
+            }
+        }
+        let .Some(part) = got else { fail nothing_yet() }
+        into.push_bytes(part)
+        part.len()
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+
+    // The client has no use for the rest.
+    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail nothing_yet() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail nothing_yet() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail nothing_yet() }
+    fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail nothing_yet() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail nothing_yet() }
+    fn try_sendfile_os(_fd: std.os.Fd, _f: std.sys.NativeFileFd, _o: u64, _n: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail nothing_yet() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { fail nothing_yet() }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { fail nothing_yet() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail nothing_yet() }
+}
+
+/// Waits for the server, which never takes any time.
+layer Queue: std.sys.Poll needs { Peer } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _t: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Peer.hang_up()
+        out.clear()
+        out.push(std.sys.PollEvent { token: .{ raw: 0 }, readable: true, writable: true, hangup: false, error: false })
+        1
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+priv fn nothing_yet() -> std.sys.IoError { std.sys.io_of(std.os.EAGAIN, "") }
+
+/// `body` as a server's message.
+fn framed(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    tds.write_message(mut out, .TabularResult, body, tds.DEFAULT_PACKET_SIZE, .Keep)
+    out.into_vec()
+}
+
+fn tokens(all: [tds.Token]) -> Vec<u8> fails { tds.Error } {
+    let w = tds.TokenWriter.new()
+    w.classification = tds.CLASSIFICATION_VERSION
+    for t in all { w.push(t)? }
+    w.into_vec()
+}
+
+/// The body of a PRELOGIN answer from a server without TLS.
+fn greeting() -> Vec<u8> fails { tds.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.NotSupported), fed_auth_required: .Some(true) }.write(mut out)?
+    out.into_vec()
+}
+
+/// The tokens that let a client in.
+fn welcome() -> Vec<u8> fails { tds.Error } {
+    tokens([
+        .EnvChange(.Database { new: "master", old: "" }),
+        .EnvChange(.Collation { new: .Some(tds.Collation.latin1()), old: .None }),
+        .EnvChange(.PacketSize { new: 4096, old: 4096 }),
+        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }),
+        .FeatureExtAck([tds.Feature { id: tds.FEATURE_UTF8, data: [1] }, tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [2, 1] }]),
+        .Done(tds.Done {}),
+    ])?
+}

@@ -1,0 +1,273 @@
+/// The targets. They have the names, and where that makes sense the input format, of those in
+/// Microsoft's mssql-rs, so its seeds work here. An error is a fine answer to bad input. Only a
+/// trap is a finding: a failed `assert` here, or a check in the code under test.
+namespace fuzz
+
+const NAMES: [str; 9] = [
+    "token_stream", "tds_client", "connection_provider", "connection_provider_network", "connection_provider_context",
+    "api_inputs", "parameter_encoding", "bulk_copy", "data_classification",
+]
+
+/// Runs the target with this place in `NAMES`.
+fn run_target(which: u64, data: [u8]) needs { ossl.Native } {
+    match which {
+        0 => { let _ = try token_stream(data) }
+        1 => { let _: Option<()> = try tds_client(data) }
+        2 => { let _ = try connection_provider(data) }
+        3 => { let _ = try connection_provider_network(data) }
+        4 => { let _: Option<()> = try connection_provider_context(data) }
+        5 => { let _: Option<()> = try api_inputs(data) }
+        6 => { let _ = try parameter_encoding(data) }
+        7 => { let _: Option<u64> = try bulk_copy(data) }
+        _ => { let _ = try data_classification(data) }
+    }
+}
+
+/// A server's answer to a request, without packet headers. Returns how many tokens it has.
+fn token_stream(data: [u8]) -> u64 fails { tds.Error } {
+    let r = tds.TokenReader.new()
+    r.push(data)
+    let n = 0u64
+    while r.next()? is .Some(_) { n += 1 }
+    r.finish()?
+    n
+}
+
+priv fn config() -> mssql.Config {
+    mssql.Config { host: "fuzz", user: "sa", password: std.Redacted.new("secret"), encrypt: .Never, classification: true }
+}
+
+priv fn logged_in(move answer: Vec<u8>) -> Script fails { tds.Error } {
+    Script { answers: [framed(greeting()?), framed(welcome()?), move answer] }
+}
+
+/// The first byte picks the kind of request. The rest is the answer to it, without packet headers.
+fn tds_client(data: [u8]) needs { ossl.Native } fails { tds.Error, mssql.Error } {
+    if data.len() < 2 { return }
+    let script = std.sync.Shared.new_mutex<Script>(logged_in(framed(data[1..]))?)
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } {
+        let c = mssql.connect(config())?
+        defer c.close()
+        match data[0] % 4 {
+            // Give up after the first piece.
+            0 => { c.start_batch("SELECT 1")?; let _ = c.next()?; c.cancel()? }
+            1 => { let _ = c.batch("SELECT 1")? }
+            2 => { let _ = c.query("SELECT @p1", [mssql.Param.int("@p1", 1)])? }
+            _ => { let _ = c.call("sp_test", [])? }
+        }
+        assert !c.is_open() || c.next()? is .None
+    }
+}
+
+/// How many bytes a PRELOGIN takes up.
+priv fn greeting_len(data: [u8]) -> u64 {
+    let at = 0u64
+    let values = 0u64
+    while at + 5 <= data.len() && data[at] != 0xFF {
+        values += (data[at + 3].to_u64() << 8) | data[at + 4].to_u64()
+        at += 5
+    }
+    std.num.min(at + 1 + values, data.len())
+}
+
+/// What a server says while a client connects, without packet headers: first its PRELOGIN, then
+/// its answer to the login.
+fn connection_provider(data: [u8]) needs { ossl.Native } fails { mssql.Error } {
+    let script = std.sync.Shared.new_mutex<Script>(Script { answers: [framed(data), framed(data[greeting_len(data)..])] })
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } { mssql.connect(config())?.close() }
+}
+
+/// The same as raw bytes, so packet headers can be wrong too. All of them arrive at once.
+fn connection_provider_network(data: [u8]) needs { ossl.Native } fails { mssql.Error } {
+    let script = std.sync.Shared.new_mutex<Script>(Script { answers: [data.to_vec()] })
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } { mssql.connect(config())?.close() }
+}
+
+/// The messages that the client sent on its last connection.
+priv fn messages() -> Vec<tds.Message> needs { Peer } fails { tds.Error } {
+    let r = tds.MessageReader.new(64 * 1024 * 1024)
+    r.push(Peer.sent())
+    let out: Vec<tds.Message> = []
+    while r.next()? is .Some(m) { out.push(move m) }
+    assert r.is_idle()
+    out
+}
+
+/// Settings of any kind with a server that takes them. What arrives there must be the same.
+fn connection_provider_context(data: [u8]) needs { ossl.Native } fails { tds.Error, mssql.Error } {
+    let i = Input.new(data)
+    let with_token = i.flag()
+    let c = mssql.Config {
+        host: "fuzz", encrypt: .Never, read_only: i.flag(), classification: i.flag(),
+        packet_size: std.num.clamp(i.number(2), tds.MIN_PACKET_SIZE, tds.MAX_PACKET_SIZE).to_u32(),
+        reconnects: i.byte().to_u32() % 4,
+        connect_timeout: std.time.nanos(i.byte().to_u64() % 31 * 1_000_000_000),
+        user: if with_token { "" } else { i.text(200) },
+        password: std.Redacted.new(if with_token { "" } else { i.text(200) }),
+        access_token: if with_token { .Some(std.Redacted.new(i.text(200))) } else { .None },
+        database: i.text(200), language: i.text(200), app_name: i.text(200), workstation: i.text(200),
+        server_name: if i.flag() { .Some(i.text(200)) } else { .None },
+    }
+    let script = std.sync.Shared.new_mutex<Script>(Script { answers: [framed(greeting()?), framed(welcome()?)] })
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } {
+        let done: Result<(), mssql.Error> = try { mssql.connect(c)?.close() }
+        let sent = messages()?
+        if sent.len() == 2 {
+            let l = tds.Login.read(sent[1].body)?
+            assert l.user_name == c.user && l.password.expose() == c.password.expose() && l.database == c.database
+            assert l.language == c.language && l.app_name == c.app_name && l.host_name == c.workstation
+            assert l.packet_size == c.packet_size && l.server_name == (c.server_name ?? c.host)
+        }
+        done?
+    }
+}
+
+priv fn param(mut i: Input) -> mssql.Param fails { mssql.Error } {
+    let name = if i.flag() { "@p${i.byte()}" } else { i.text(140) }
+    let p = match i.pick(10) {
+        0 => mssql.Param.bit(name, i.flag()),
+        1 => mssql.Param.int(name, i.number(4).to_u32().to_i32()),
+        2 => mssql.Param.bigint(name, i.number(8).to_i64()),
+        3 => mssql.Param.float(name, std.f64.from_bits(i.number(8))),
+        4 => mssql.Param.decimal(name, tds.Decimal { negative: i.flag(), hi: i.number(8), lo: i.number(8), precision: i.byte(), scale: i.byte() }),
+        5 => mssql.Param.text(name, i.text(9000)),
+        6 => mssql.Param.varchar(name, i.text(9000), tds.Collation.latin1())?,
+        7 => mssql.Param.bytes(name, i.blob(9000)),
+        8 => mssql.Param.null(name, i.info()),
+        _ => {
+            let info = i.info()
+            let value = i.value_for(info)
+            mssql.Param { name, info: move info, value: move value }
+        }
+    }
+    if i.flag() { p.out() } else { p }
+}
+
+/// Parameters with any name, type and value, given to a query or a procedure.
+fn api_inputs(data: [u8]) needs { ossl.Native } fails { tds.Error, mssql.Error } {
+    let i = Input.new(data)
+    let query = i.flag()
+    let params: Vec<mssql.Param> = []
+    while !i.is_empty() && params.len() < 30 { params.push(param(mut i)?) }
+    let script = std.sync.Shared.new_mutex<Script>(logged_in(framed(tokens([.Done(tds.Done {})])?))?)
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } {
+        let c = mssql.connect(config())?
+        defer c.close()
+        if query { let _ = c.query("SELECT 1", params)? } else { let _ = c.call("dbo.p", params)? }
+        let sent = messages()?
+        let r = tds.read_rpc(sent[2].body)?
+        assert r.calls.len() == 1
+        let got = r.calls[0].params
+        let first = got.len() - params.len()
+        // A query sends its text first, and then the declarations if there are any.
+        assert first == if !query { 0 } else if params.is_empty() { 1 } else { 2 }
+        for k in 0..params.len() {
+            let name = params[k].name
+            assert got[first + k].name == if std.text.starts_with(name, "@") { name.clone() } else { "@$name" }
+        }
+    }
+}
+
+/// Values written as some type. What can be written can be read again, and is then the same.
+fn parameter_encoding(data: [u8]) -> u64 fails { tds.Error } {
+    let i = Input.new(data)
+    let good = 0u64
+    for _k in 0..15 {
+        if i.is_empty() { break }
+        let info = i.info()
+        let value = i.value_for(info)
+        let out = std.bytes.Bytes.new()
+        if (try { info.write(mut out)?; value.write(mut out, info)? }) is .Err(_) { continue }
+        let r = std.bytes.Reader.new(out.view_of())
+        let info2 = tds.TypeInfo.read(mut r)?
+        let value2 = tds.Value.read(mut r, info2)?
+        assert r.remaining() == 0
+        let again = std.bytes.Bytes.new()
+        info2.write(mut again)?
+        value2.write(mut again, info2)?
+        assert again.view_of() == out.view_of()
+        good += 1
+    }
+    good
+}
+
+/// A bulk copy into a table with any name and columns.
+fn bulk_copy(data: [u8]) -> u64 needs { ossl.Native } fails { tds.Error, mssql.Error } {
+    let i = Input.new(data)
+    let table = if i.flag() { i.text(256) } else { "dbo.people" }
+    let options = mssql.BulkOptions {
+        batch_rows: i.pick(4), keep_identity: i.flag(), keep_nulls: i.flag(),
+        check_constraints: i.flag(), fire_triggers: i.flag(), lock_table: i.flag(),
+    }
+    let columns: Vec<tds.Column> = []
+    for _k in 0..i.pick(20) + 1 {
+        columns.push(tds.Column { name: i.text(128), info: i.info(), flags: if i.flag() { 0x0009 } else { i.number(2).to_u16() } })
+    }
+    // The client asks for the collations of these.
+    let names: Vec<tds.Column> = []
+    let row: Vec<tds.Value> = []
+    for c in columns {
+        let identity = c.flags & tds.COLUMN_IDENTITY != 0
+        if !(c.info.id is .VarChar | .Char | .Text) || !(if identity { options.keep_identity } else { c.flags & 0x000C != 0 }) { continue }
+        names.push(tds.Column { info: .nvarchar(256) })
+        row.push(.Text(.from_str(if i.byte() == 1 { i.text(20) } else { "Latin1_General_CI_AS" })))
+    }
+    let done = framed(tokens([.Done(tds.Done {})])?)
+    let answers: Vec<Vec<u8>> = [framed(greeting()?), framed(welcome()?), framed(tokens([.Columns(columns.clone()), .Done(tds.Done {})])?)]
+    if !names.is_empty() { answers.push(framed(tokens([.Columns(move names), .Row(move row), .Done(tds.Done {})])?)) }
+    let script = std.sync.Shared.new_mutex<Script>(Script { answers: move answers, always: .Some(move done) })
+    defer std.sync.Shared.release_mutex<Script>(move script)
+    provide { Server(script), Queue, std.sys.Clock.Fixed } {
+        let c = mssql.connect(config())?
+        defer c.close()
+        let wanted = c.start_bulk(table, options)?
+        let taken = 0u64
+        while !i.is_empty() {
+            let row = [i.value_for(w.info) for w in wanted]
+            match (try c.bulk_row(row)) {
+                .Ok(_) => taken += 1,
+                .Err(.Usage(_)) => {}
+                .Err(e) => fail e.clone(),
+            }
+        }
+        assert c.finish_bulk()? == taken
+        // The server can read every row.
+        let seen = 0u64
+        for m in messages()? {
+            if m.kind is .BulkLoad { seen += tds.read_bulk_load(m.body)?.rows.len() }
+        }
+        assert seen == taken
+        taken
+    }
+}
+
+/// The first byte picks the version: 1 if it is even, 2 if it is odd. The rest is the data
+/// classification token without its first byte.
+fn data_classification(data: [u8]) -> u64 fails { tds.Error } {
+    if data.is_empty() || data.len() > 4097 { return 0 }
+    let version = data[0] % 2 + 1
+    let wire: Vec<u8> = [0xA3]
+    wire.push_bytes(data[1..])
+    let r = std.bytes.Reader.new(wire)
+    let token = tds.read_token(mut r, [], version)?
+    let used = r.pos()
+    let .DataClassification(d) = token else { assert false; return 0 }
+    let least = 7 + 2 * (d.labels.len() + d.info_types.len() + d.columns.len())
+    for i in 0..d.columns.len() {
+        assert d.of_column(i).len() == d.columns[i].len()
+        least += 4 * d.columns[i].len()
+        for s in d.columns[i] {
+            assert (s.label ?? 0).to_u64() < std.num.max(d.labels.len(), 1) && (s.info_type ?? 0).to_u64() < std.num.max(d.info_types.len(), 1)
+            assert version == 2 || s.rank == tds.RANK_NOT_SET
+        }
+    }
+    assert d.of_column(d.columns.len()).is_empty()
+    // Nothing comes from bytes that were not there.
+    assert least <= used
+    d.columns.len()
+}

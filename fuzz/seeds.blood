@@ -1,0 +1,89 @@
+/// Inputs that get far, made from real messages. Microsoft's seeds are at most 8 bytes long.
+namespace fuzz
+
+priv fn answers() -> Vec<Vec<u8>> fails { tds.Error } {
+    let people: Vec<tds.Column> = [
+        tds.Column { name: "id", info: .int(4), flags: tds.COLUMN_IDENTITY },
+        tds.Column { name: "name", info: .nvarchar(50) },
+        tds.Column { name: "code", info: .varchar(10, .latin1()) },
+        tds.Column { name: "price", info: .decimal(10, 2) },
+        tds.Column { name: "at", info: .time(.DateTime2N, 7) },
+        tds.Column { name: "note", info: .nvarchar_max() },
+        tds.Column { name: "old", info: tds.TypeInfo { id: .Text, len: 100, collation: .latin1() }, table: ["dbo", "t"] },
+    ]
+    let row: Vec<tds.Value> = [
+        .Int(1), .Text(.from_str("Ada")), .Text(.CodePage { bytes: [97], collation: .latin1() }),
+        .Decimal(tds.Decimal { lo: 1250, precision: 10, scale: 2 }), .DateTime2 { days: 738000, ticks: 36_000_000_000 },
+        .Text(.from_str("héllo")), .Null,
+    ]
+    let message = tds.ServerMessage { number: 208, severity: 16, message: "Invalid object name 'nope'.", server: "srv", procedure: "p", line: 1 }
+    [
+        tokens([.Columns([tds.Column { info: .int(4) }]), .Row([.Int(1)]), .Done(tds.Done { status: tds.DONE_COUNT, rows: 1 })])?,
+        tokens([
+            .Columns(people), .Order([1, 2]), .Row(row.clone()), .Row(move row),
+            .Done(tds.Done { status: tds.DONE_MORE | tds.DONE_COUNT, rows: 2 }), .Info(message.clone()), .Done(tds.Done {}),
+        ])?,
+        tokens([.Error(move message), .Done(tds.Done { status: tds.DONE_ERROR })])?,
+        tokens([
+            .Done(tds.Done { kind: .InProc, status: tds.DONE_MORE }), .ReturnStatus(-6),
+            .ReturnValue(tds.ReturnValue { name: "@out", info: .int(4), value: .Int(42) }), .Done(tds.Done { kind: .Proc }),
+        ])?,
+        tokens([
+            .EnvChange(.BeginTransaction(7)), .EnvChange(.CommitTransaction(7)), .EnvChange(.Language { new: "us_english", old: "" }),
+            .SessionState(tds.SessionState { sequence: 3, recoverable: true, states: [(1, [1, 2])] }), .Done(tds.Done {}),
+        ])?,
+    ]
+}
+
+priv fn classification() -> tds.Token {
+    .DataClassification(tds.DataClassification {
+        labels: [tds.ClassificationName { name: "Secret", id: "L1" }],
+        info_types: [tds.ClassificationName { name: "Name", id: "T1" }],
+        rank: 20,
+        columns: [[tds.Sensitivity { label: .Some(0), info_type: .Some(0), rank: 20 }], [tds.Sensitivity {}], []],
+    })
+}
+
+priv fn after(first: [u8], rest: [u8]) -> Vec<u8> {
+    let out = first.to_vec()
+    out.push_bytes(rest)
+    out
+}
+
+/// Seeds for the target with this place in `NAMES`.
+fn seeds(which: u64) -> Vec<Vec<u8>> fails { tds.Error } {
+    match which {
+        0 => {
+            let all = answers()?
+            all.push(welcome()?)
+            all
+        }
+        1 => {
+            let out: Vec<Vec<u8>> = []
+            for a in answers()? { for kind in 0..4 { out.push(after([kind.to_u8()], a)) } }
+            let two: Vec<tds.Column> = [tds.Column { name: "a", info: .int(4) }, tds.Column { name: "b", info: .bit() }, tds.Column { name: "c", info: .bit() }]
+            out.push(after([1], tokens([.Columns(move two), classification(), .Row([.Int(1), .Bit(true), .Null]), .Done(tds.Done {})])?))
+            out
+        }
+        2 | 3 => {
+            let route = tokens([
+                .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4 }),
+                .EnvChange(.Routing { server: "db2.example", port: 1433, database: .Some("shop") }), .Done(tds.Done {}),
+            ])?
+            let out: Vec<Vec<u8>> = []
+            for login in [welcome()?, move route] {
+                out.push(if which == 2 { after(greeting()?, login) } else { after(framed(greeting()?), framed(login)) })
+            }
+            out
+        }
+        8 => [after([0], tokens_v1()?), after([1], tokens([classification()])?[1..])],
+        // Any bytes will do for these.
+        _ => [[((k * 37 + n * 11) % 256).to_u8() for k in 0..200] for n in 0..8],
+    }
+}
+
+priv fn tokens_v1() -> Vec<u8> fails { tds.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.write_token(mut out, classification(), [], 1)?
+    out.view_of()[1..].to_vec()
+}

@@ -20,6 +20,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
+| `fuzz` | Fuzz targets for libFuzzer |
 
 ```blood
 let c = mssql.connect(mssql.Config { host: "db.example.com", user: "app", password: std.Redacted.new(move secret) })?
@@ -104,6 +105,19 @@ dev/sql-server.sh test     # the live tests
 dev/sql-server.sh stop
 ```
 
+### Fuzzing
+
+```sh
+fuzz/run.sh list                # names the targets
+fuzz/run.sh tds_client 300      # fuzzes one of them for 5 minutes
+fuzz/run.sh all                 # fuzzes each for a minute
+fuzz/run.sh tds_client FILE     # runs an input again
+```
+
+The targets follow those of mssql-rs and start from its seeds, which are the unchanged `fuzz/corpus-*.tar.gz`, and from messages of our own. A server in memory takes the place of the network. An input that ends the program is saved in `fuzz/artifacts`; once fixed, it belongs in `fuzz/fuzz_tests.blood`.
+
+This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a package of its own, such as `libclang-rt-21-dev` for Clang 21.
+
 ## TODO
 
 **Client**
@@ -130,7 +144,8 @@ dev/sql-server.sh stop
 **Testing**
 
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
-- [ ] Fuzz testing: extend the existing seeded property tests to every parser, and run them for longer
+- [x] Fuzz testing with libFuzzer
+- [ ] A fuzz target for DER keys, once there is Always Encrypted
 - [ ] Fault-injection testing with [crip](https://github.com/drj613/crip)
 - [ ] Mutation testing with [pathogen](https://github.com/drj613/pathogen)
 

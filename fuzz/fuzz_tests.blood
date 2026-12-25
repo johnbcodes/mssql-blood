@@ -1,0 +1,66 @@
+namespace fuzz
+
+test "the token seeds are read to the end" {
+    for s in seeds(0)? { assert token_stream(s)? > 0 }
+    for s in seeds(8)? { assert data_classification(s)? == 3 }
+}
+
+test "the seeds get a client through" {
+    provide { ossl.Native } {
+        for s in seeds(2)? {
+            let end: Result<(), mssql.Error> = try connection_provider(s)
+            // One of them sends the client from server to server.
+            assert end is .Ok(_) || end is .Err(.Protocol(_))
+        }
+        connection_provider(seeds(2)?[0])?
+        connection_provider_network(seeds(3)?[0])?
+        let fine = 0u64
+        for s in seeds(1)? {
+            // An error is what some of them bring.
+            fine += try { tds_client(s)?; 1 } catch { mssql.Error.Server(_) => 0, _ => ? }
+        }
+        assert fine >= 14
+    }
+}
+
+test "made-up settings, parameters and rows get through" {
+    provide { ossl.Native } {
+        // User "sa", then empty texts.
+        connection_provider_context([0, 0, 0, 0x10, 0, 1, 15, 2, 115, 97])?
+        // @p7 int = 5, as a query and as a call.
+        api_inputs([1, 1, 7, 1, 0, 0, 0, 5, 0])?
+        api_inputs([0, 1, 7, 1, 0, 0, 0, 5, 0])?
+        api_inputs([1])?
+        // int 5, then nvarchar(4) "a".
+        assert parameter_encoding([1, 2, 0, 0, 0, 0, 5, 4, 0, 8, 0, 0, 1, 97])? == 2
+        // One int column "a" that takes values, and two rows.
+        assert bulk_copy([0, 0, 0, 0, 0, 0, 0, 0, 1, 97, 1, 2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2])? == 2
+    }
+}
+
+/// Inputs that once ended the program.
+test "what fuzzing has found stays fixed" {
+    provide { ossl.Native } {
+        // A table with a vector column that is shorter than a vector's own header.
+        let answer: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 97, 15, 38, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0, 1]
+        let why: str = try { let _ = bulk_copy(answer)?; "" } catch { mssql.Error.Protocol(why) => why.clone(), _ => ? }
+        assert std.text.contains(why, "vector")
+    }
+}
+
+test "every target takes any bytes" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { ossl.Native } {
+        for which in 0..NAMES.len() {
+            for s in seeds(which)? {
+                run_target(which, s)
+                for _k in 0..10 {
+                    let b = s.clone()
+                    for _j in 0..t.uint_span(1, 4) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+                    run_target(which, b)
+                }
+            }
+            for _k in 0..20 { run_target(which, t.bytes(400)) }
+        }
+    }
+}

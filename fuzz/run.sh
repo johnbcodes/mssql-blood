@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Builds the fuzz targets with coverage tracking and runs them with libFuzzer.
+#
+#   fuzz/run.sh list                    names the targets
+#   fuzz/run.sh TARGET [SECONDS]        fuzzes one target, for 60 seconds unless told otherwise
+#   fuzz/run.sh all [SECONDS]           fuzzes every target, several at a time
+#   fuzz/run.sh TARGET FILE...          runs inputs again, such as one from fuzz/artifacts
+#
+# What follows `--` goes to libFuzzer, for example `-- -max_len=1000` or `-- -help=1`.
+# Set JOBS to choose how many targets `all` runs at once.
+set -euo pipefail
+
+ENTRY=fuzz.main
+LIBS=(-lssl -lcrypto)
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+build=$here/build
+program=$build/fuzz
+
+die() { echo "error: $*" >&2; exit 2; }
+
+compile() {
+    local ir=$build/ir obj=$build/obj cc major flags native lib
+    mkdir -p "$build"
+    rm -rf "$build/ir" "$build/obj" "$program"
+    mkdir "$obj"
+    (cd "$here/.." && blood build "$ENTRY" --release --emit ir -o "$ir" >"$build/blood.log" 2>&1) || { cat "$build/blood.log" >&2; die "Blood could not build the targets"; }
+
+    # The compiler and flags that Blood itself would use.
+    cc=${CC:-$(sed -n 's/^cc-path: //p' "$ir/MANIFEST.txt")}
+    "$cc" --version | grep -q clang || die "$cc is not clang"
+    lib=$("$cc" -print-file-name="libclang_rt.fuzzer_no_main-$(uname -m).a")
+    [ -e "$lib" ] || lib=$("$cc" --rtlib=compiler-rt -print-file-name=libclang_rt.fuzzer_no_main.a)
+    if [ ! -e "$lib" ]; then
+        major=$("$cc" -dumpversion | cut -d. -f1)
+        die "$cc has no libFuzzer. On Debian and Ubuntu, install libclang-rt-$major-dev, or set CC to another clang."
+    fi
+    flags=$(sed -n 's/^cflags: //p' "$ir/MANIFEST.txt" | sed 's/-Werror=[^ ]*//g')
+    native=$(sed -n 's/^native-cflags: //p' "$ir/MANIFEST.txt" | head -1)
+    export cc flags native obj
+
+    # Everything but Blood's runtime says which code an input reached.
+    find "$ir" -name '*.ll' -print0 | xargs -0 -P "$(nproc)" -I{} bash -c '
+        track=-fsanitize=fuzzer-no-link
+        case "$1" in *-rt.ll) track= ;; esac
+        exec "$cc" $flags $track -c "$1" -o "$obj/$(basename "$1").o"' _ {}
+    find "$ir" -name '*.c' -print0 | xargs -0 -I{} bash -c 'exec "$cc" $native -c "$1" -o "$obj/$(basename "$1").o"' _ {}
+    # A failed check in Blood calls _exit. See driver.c.
+    "$cc" "$obj"/*.o "$lib" -Wl,--wrap=_exit "${LIBS[@]}" -lstdc++ -lpthread -ldl -lm -o "$program"
+}
+
+# Fills a target's corpus with Microsoft's seeds and our own. What a run finds is added to it.
+prepare() {
+    local corpus=$here/corpus/fuzz_$1 seeds=$here/corpus-fuzz_$1.tar.gz
+    mkdir -p "$corpus" "$here/artifacts/fuzz_$1"
+    if [ -e "$seeds" ]; then tar -xzf "$seeds" -C "$here" --no-same-owner; fi
+    FUZZ_TARGET=$1 "$program" write-seeds "$corpus"
+}
+
+fuzz() {
+    local target=$1 seconds=$2
+    shift 2
+    FUZZ_TARGET=$target "$program" -max_total_time="$seconds" -timeout=10 -rss_limit_mb=1024 \
+        -artifact_prefix="$here/artifacts/fuzz_$target/" "$@" "$here/corpus/fuzz_$target"
+}
+
+[ $# -gt 0 ] || { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 2; }
+words=() extra=()
+while [ $# -gt 0 ]; do
+    if [ "$1" = -- ]; then shift; extra=("$@"); break; fi
+    words+=("$1"); shift
+done
+what=${words[0]:-} rest=("${words[@]:1}")
+
+compile
+targets=$(FUZZ_TARGET=list "$program")
+if [ "$what" = list ]; then echo "$targets"; exit; fi
+[ "$what" = all ] || grep -qxF -- "$what" <<<"$targets" || die "\"$what\" is not a target. There are: $(echo $targets)"
+
+if [ "$what" != all ] && [ ${#rest[@]} -gt 0 ] && ! [[ ${rest[0]} =~ ^[0-9]+$ ]]; then
+    FUZZ_TARGET=$what exec "$program" ${extra[@]+"${extra[@]}"} "${rest[@]}"
+fi
+seconds=${rest[0]:-60}
+[[ $seconds =~ ^[0-9]+$ ]] && [ "$seconds" -gt 0 ] || die "\"$seconds\" is not a number of seconds"
+
+if [ "$what" != all ]; then
+    prepare "$what"
+    fuzz "$what" "$seconds" ${extra[@]+"${extra[@]}"}
+    exit
+fi
+
+jobs=${JOBS:-$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))}
+echo "Fuzzing $(wc -l <<<"$targets") targets for $seconds seconds each, up to $jobs at a time."
+failed=0 running=0
+for t in $targets; do
+    prepare "$t"
+    if [ "$running" -ge "$jobs" ]; then wait -n || true; running=$((running - 1)); fi
+    { if fuzz "$t" "$seconds" ${extra[@]+"${extra[@]}"} >"$build/$t.log" 2>&1; then echo ok; else echo FAILED; fi >"$build/$t.end"; } &
+    running=$((running + 1))
+done
+wait
+for t in $targets; do
+    end=$(cat "$build/$t.end")
+    printf '%-28s %-7s %s\n' "$t" "$end" "$(grep -E '^#[0-9]+.*DONE|^SUMMARY' "$build/$t.log" | tail -1 | tr -s '\t ' ' ')"
+    if [ "$end" != ok ]; then failed=1; echo "    see $build/$t.log and $here/artifacts/fuzz_$t"; fi
+done
+exit $failed

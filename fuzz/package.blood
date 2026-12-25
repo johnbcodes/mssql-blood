@@ -1,0 +1,20 @@
+/// `fuzz`: entry points for libFuzzer. `fuzz/run.sh` builds and runs them.
+Package {
+    name: "fuzz"
+    version: "0.1.0"
+    entry: "fuzz.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "tds" }
+        Dep { name: "mssql", allow_ffi: true }
+        Dep { name: "ossl", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "fuzz", include: ["fuzz/*.blood"], exclude: ["fuzz/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["fuzz/*_tests.blood"] }
+    ]
+    ffi: Ffi {
+        symbols: ["fuzz_*"]
+        linux: Link { c_sources: ["driver.c"], c_flags: ["-O2"] }
+    }
+}

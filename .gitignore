@@ -7,3 +7,6 @@
 *.o
 *.obj
 /dev/.sql-server/
+/fuzz/build/
+/fuzz/corpus/
+/fuzz/artifacts/

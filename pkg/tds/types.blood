@@ -279,6 +279,7 @@ pub fn TypeInfo.read(mut r: std.bytes.Reader) -> TypeInfo fails { Error } {
         .Image | .Variant => t.len = get_u32(mut r)?,
         .Vector => {
             t.len = get_u16(mut r)?.to_u32()
+            if t.len.to_u64() < VECTOR_HEADER_LEN { fail .Protocol("a vector of ${t.len} bytes has no room for its header") }
             t.element = get_u8(mut r)?
         }
         .Udt => {
