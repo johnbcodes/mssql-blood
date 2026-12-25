@@ -47,6 +47,8 @@ pub linear struct Client {
     priv takes_tokens: bool = false,
     /// The server confirmed that it uses the access token.
     priv token_used: bool = false,
+    /// The version of data classification in use, or 0.
+    priv classification: u8 = 0,
     /// What a reset goes back to.
     priv home: Home = .{},
     /// Differs for every login. A statement's handle is good for one.
@@ -76,6 +78,8 @@ pub linear struct Client {
 pub enum Item {
     /// Rows with these columns follow.
     Columns(Vec<tds.Column>),
+    /// What is declared about the data in these columns. It comes right after them, if at all.
+    Classification(tds.DataClassification),
     Row(Vec<tds.Value>),
     /// A statement has ended, having returned or changed so many rows if it counts them. The
     /// reason why one `failed` comes when the answer ends.
@@ -89,7 +93,12 @@ pub enum Item {
 }
 
 @derive(Eq, Show)
-pub struct RowSet { pub columns: Vec<tds.Column> = [], pub rows: Vec<Vec<tds.Value>> = [] }
+pub struct RowSet {
+    pub columns: Vec<tds.Column> = [],
+    pub rows: Vec<Vec<tds.Value>> = [],
+    /// What is declared about the data, if `Config.classification` asks for that and there is any.
+    pub classification: Option<tds.DataClassification> = .None,
+}
 
 /// The position of the first column with this name, in any case.
 pub fn RowSet.column(r: RowSet, name: str) -> Option<u64> {
@@ -134,6 +143,10 @@ pub fn Client.is_open(c: Client) -> bool { c.phase != .Broken }
 /// Whether a transaction is open, also one begun by SQL text.
 pub fn Client.in_transaction(c: Client) -> bool { c.descriptor != 0 }
 
+/// Whether the server tells which results hold classified data. Without this, a result that has
+/// no `classification` may still be sensitive.
+pub fn Client.classifies(c: Client) -> bool { c.classification != 0 }
+
 /// The TLS version in use, such as `TLSv1.3`.
 pub fn Client.tls_version(c: Client) -> Option<str> needs { ossl.Native } {
     if c.wire.secure && c.wire.tls is .Some(t) { return .Some(t.version()) }
@@ -144,6 +157,13 @@ pub fn Client.tls_version(c: Client) -> Option<str> needs { ossl.Native } {
 priv fn absorb(mut c: Client, move t: tds.Token) -> Option<Item> fails { Error } {
     match move t {
         .Columns(cs) => return .Some(.Columns(move cs)),
+        .DataClassification(d) => {
+            let n = c.tokens.columns().len()
+            if n == 0 { fail .Protocol("data classification arrived before the columns") }
+            // Whoever relies on this must not take a column that was left out for a harmless one.
+            if d.columns.len() != n { fail .Protocol("data classification covers ${d.columns.len()} of $n columns") }
+            return .Some(.Classification(move d))
+        }
         .Row(r) => return .Some(.Row(move r)),
         .Done(d) => {
             let failed = d.status & (tds.DONE_ERROR | tds.DONE_SERVER_ERROR) != 0
@@ -246,6 +266,7 @@ priv fn open_request(mut c: Client) fails { Error } {
     c.phase = .Answering
     c.last_packet = false
     c.tokens = tds.TokenReader.new()
+    c.tokens.classification = c.classification
     c.budget = if c.timeout.ns <= 0 { .None } else { .Some(c.timeout.ns.to_u64().saturating_sub(c.spent)) }
     c.spent = 0
 }
@@ -323,6 +344,7 @@ pub fn Client.collect(mut c: Client) -> Results needs { std.sys.Net, std.sys.Pol
     while c.next()? is .Some(item) {
         match move item {
             .Columns(columns) => { out.sets.push(RowSet { columns: move columns }); in_set = true }
+            .Classification(d) => { let at = out.sets.len() - 1; out.sets[at].classification = .Some(move d) }
             .Row(row) => { let at = out.sets.len() - 1; out.sets[at].rows.push(move row) }
             .Done { rows, .. } => {
                 if !in_set && rows is .Some(n) { out.affected.push(n) }

@@ -1,0 +1,37 @@
+/// Data classification on a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+priv fn label_of(all: [tds.Classified], i: u64) -> str { if all[i].label is .Some(l) { l.name.clone() } else { "" } }
+
+@tag("live") test "live: classified data" {
+    provide { Real } {
+        in_new_database<Error>("blood_classified") { mut c =>
+            let _ = c.batch("CREATE TABLE dbo.people (id int, name nvarchar(20), town nvarchar(20)); INSERT dbo.people VALUES (1, N'Ada', N'London')")?
+            let _ = c.batch("ADD SENSITIVITY CLASSIFICATION TO dbo.people.name WITH (LABEL = 'Sécret', LABEL_ID = 'L1', INFORMATION_TYPE = 'Name', INFORMATION_TYPE_ID = 'T1', RANK = HIGH); ADD SENSITIVITY CLASSIFICATION TO dbo.people.id WITH (LABEL = 'Public')")?
+            // This connection never asked.
+            assert !c.classifies() && c.batch("SELECT * FROM dbo.people")?.sets[0].classification is .None
+            let .Some(config) = real(.On) else { return }
+            config.classification = true
+            config.database = c.database.clone()
+            let d = connect(config)?
+            defer d.close()
+            assert d.classifies()
+            let r = d.query("SELECT id, name, town, name + CAST(id AS nvarchar(9)) AS both FROM dbo.people WHERE id = @id", [Param.int("id", 1)])?
+            assert text_of(r.sets[0].rows[0][3]) == "Ada1"
+            let .Some(all) = r.sets[0].classification else { fail Error.Protocol("no classification") }
+            assert all.rank == tds.RANK_HIGH && all.columns.len() == 4 && all.of_column(2).is_empty()
+            let id = all.of_column(0)
+            assert id.len() == 1 && label_of(id, 0) == "Public" && id[0].info_type is .None && id[0].rank == tds.RANK_NOT_SET
+            let name = all.of_column(1)
+            assert name == [tds.Classified { label: .Some(.{ name: "Sécret", id: "L1" }), info_type: .Some(.{ name: "Name", id: "T1" }), rank: tds.RANK_HIGH }]
+            assert all.of_column(3).len() == 2
+            // Each result has its own, and one without classified columns has none.
+            let three = d.batch("SELECT town FROM dbo.people; SELECT COUNT(name) FROM dbo.people; SELECT name FROM dbo.people FOR BROWSE")?.sets
+            assert three[0].classification is .None && three[1].classification is .Some(x) && label_of(x.of_column(0), 0) == "Sécret" && three[2].classification is .Some(_)
+            let p = d.prepare("SELECT name FROM dbo.people", [])?
+            assert d.run(p, [])?.sets[0].classification is .Some(_)
+            // Bulk copy looks at the table first.
+            assert d.bulk_copy("dbo.people", .{ columns: ["name"] }, [[.Text(.from_str("Bob"))]])? == 1
+        }?
+    }
+}

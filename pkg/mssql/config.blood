@@ -52,6 +52,9 @@ pub struct Config {
     pub server_name: Option<str> = .None,
     /// Asks an availability group for a replica that only reads.
     pub read_only: bool = false,
+    /// Asks for what the database's owner declared about sensitive data: `RowSet.classification`.
+    /// Servers before 2019 do not tell, so see `Client.classifies`.
+    pub classification: bool = false,
     /// The language of messages. The login's own default if empty.
     pub language: str = "",
 }

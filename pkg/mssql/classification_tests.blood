@@ -1,0 +1,114 @@
+/// Data classification, against `mssql_mock`.
+namespace mssql
+
+priv fn declared(columns: u64) -> tds.DataClassification {
+    let d = tds.DataClassification { labels: [tds.ClassificationName { name: "Secret", id: "L1" }], rank: tds.RANK_HIGH }
+    for i in 0..columns { d.columns.push(if i == 0 { [tds.Sensitivity { label: .Some(0), rank: tds.RANK_HIGH }] } else { [] }) }
+    d
+}
+
+/// Answers `sql` with two columns, followed by `d` in the layout of `version`.
+priv fn answer_with(mut s: mssql_mock.State, sql: str, d: tds.DataClassification, version: u8) fails { tds.Error } {
+    let raw = std.bytes.Bytes.new()
+    tds.write_token(mut raw, .DataClassification(d.clone()), [], version)?
+    let r = mssql_mock.Response.rows([int_column("a"), int_column("b")], [[.Int(1), .Int(2)]])
+    r.sets[0].after_columns = raw.into_vec()
+    s.script.on(sql, r)?
+}
+
+priv fn asking(port: u16) -> Config { let c = settings(port, .Never); c.classification = true; c }
+
+test "results say what is declared about them" {
+    provide { Machine } {
+        for version in [2u8, 1] {
+            with_mock<Error>(.Plain) { state, port =>
+                asked(state.with { mut s => try { s.script.settings.classification = .Version(version); answer_with(mut s, "people", declared(2), version)? } })?
+                let c = connect(asking(port))?
+                defer c.close()
+                assert c.classifies() && state.with { mut s => s.connections[0].classification() } == .Some(2)
+                // More than once, since every answer is read by itself.
+                for _i in 0..2 {
+                    let r = c.batch("people")?
+                    let .Some(d) = r.sets[0].classification else { fail Error.Closed }
+                    let first = d.of_column(0)
+                    assert first.len() == 1 && first[0].label is .Some(l) && l.name == "Secret" && d.of_column(1).is_empty()
+                    let rank = if version == 2 { tds.RANK_HIGH } else { tds.RANK_NOT_SET }
+                    assert d.rank == rank && first[0].rank == rank && r.sets[0].rows == [[.Int(1), .Int(2)]]
+                }
+                assert c.batch("SELECT 1")?.sets[0].classification is .None
+                c.start_batch("people")?
+                assert c.next()? is .Some(.Columns(_)) && c.next()? is .Some(.Classification(_)) && c.next()? is .Some(.Row(_))
+                c.cancel()?
+            }?
+        }
+    }
+}
+
+test "nothing is declared without being asked for" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            asked(state.with { mut s => try answer_with(mut s, "people", declared(2), 2) })?
+            let c = connect(settings(port, .Never))?
+            defer c.close()
+            assert !c.classifies() && state.with { mut s => s.connections[0].classification() } is .None
+            assert (try c.batch("people")) is .Err(.Protocol(_)) && !c.is_open()
+        }?
+        with_mock<Error>(.Plain) { state, port =>
+            state.with { mut s => s.script.settings.classification = .Omitted }
+            let c = connect(asking(port))?
+            defer c.close()
+            assert !c.classifies()
+            let _ = c.batch("SELECT 1")?
+        }?
+        with_mock<Error>(.Plain) { state, port =>
+            state.with { mut s => s.script.settings.classification = .Version(3) }
+            assert refusal(asking(port)) is .Some(.Protocol(_))
+        }?
+    }
+}
+
+test "a classification that does not fit its columns" {
+    provide { Machine } {
+        for n in [0u64, 1, 3] {
+            with_mock<Error>(.Plain) { state, port =>
+                asked(state.with { mut s => try answer_with(mut s, "people", declared(n), 2) })?
+                let c = connect(asking(port))?
+                defer c.close()
+                assert (try c.batch("people")) is .Err(.Protocol(why)) && std.text.contains(why, "$n of 2") && !c.is_open()
+            }?
+        }
+    }
+}
+
+test "a classification without any columns" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            asked(state.with { mut s => try {
+                let raw = std.bytes.Bytes.new()
+                tds.write_token(mut raw, .DataClassification(declared(0)), [], 2)?
+                let r = mssql_mock.Response.rows([], [])
+                r.sets[0].after_columns = raw.into_vec()
+                s.script.on("nothing", r)?
+            } })?
+            let c = connect(asking(port))?
+            defer c.close()
+            assert (try c.batch("nothing")) is .Err(.Protocol(why)) && std.text.contains(why, "before the columns")
+        }?
+    }
+}
+
+test "classification goes on after a lost connection" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            asked(state.with { mut s => try { restoring(mut s)?; answer_with(mut s, "people", declared(2), 2)? } })?
+            let c = connect(asking(port))?
+            defer c.close()
+            lose(mut c)?
+            assert c.batch("people")?.sets[0].classification is .Some(_) && seen(state) == 2 && c.classifies()
+            // Results would look harmless from now on.
+            state.with { mut s => s.script.settings.classification = .Omitted }
+            lose(mut c)?
+            assert (try c.batch("people")) is .Err(.Lost(why)) && std.text.contains(why, "classifies")
+        }?
+    }
+}

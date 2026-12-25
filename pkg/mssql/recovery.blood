@@ -116,6 +116,7 @@ priv fn nap(d: std.time.Duration, end: Option<u64>) -> bool needs { std.sys.Cloc
 priv fn adopt(mut c: Client, move fresh: Client) needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { Error } {
     let why = if !fresh.recovery.agreed { "the server no longer restores sessions" }
         else if fresh.server_version.major != c.server_version.major { "the server has another version now" }
+        else if fresh.classification != c.classification { "the server classifies data differently now" }
         else { "" }
     if why.len > 0 { fresh.close(); fail .Lost(why) }
     let Client { wire: w, recovery, session, packet_size, encrypted, server_version, database, language, collation, descriptor, takes_tokens, token_used, .. } = move fresh

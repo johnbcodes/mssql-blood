@@ -100,6 +100,30 @@ test "a sparse row sends a bitmap for its NULLs" {
     assert r.next()? == .Some(.Row(row))
 }
 
+test "what is declared about a column" {
+    let secret = ClassificationName { name: "Secret", id: "L1" }
+    let card = ClassificationName { name: "Credit Card", id: "T1" }
+    let d = DataClassification {
+        labels: [ClassificationName { name: "Public", id: "" }, secret.clone()], info_types: [card.clone()], rank: RANK_HIGH,
+        columns: [[], [Sensitivity { label: .Some(1), info_type: .Some(0), rank: RANK_HIGH }, Sensitivity { label: .Some(0) }], [Sensitivity { rank: RANK_NONE }]],
+    }
+    assert d.of_column(0).is_empty() && d.of_column(3).is_empty()
+    let both = d.of_column(1)
+    assert both.len() == 2 && both[0] == Classified { label: .Some(secret), info_type: .Some(card), rank: RANK_HIGH }
+    assert both[1].label is .Some(l) && l.name == "Public" && both[1].info_type is .None && both[1].rank == RANK_NOT_SET
+    assert d.of_column(2) == [Classified { rank: RANK_NONE }]
+    // Damaged, or put together by hand.
+    assert DataClassification { columns: [[Sensitivity { label: .Some(5) }]] }.of_column(0) == [Classified {}]
+}
+
+priv fn answer(data: [u8]) -> Result<u8, Error> { try Feature { id: FEATURE_DATA_CLASSIFICATION, data: data.to_vec() }.classification() }
+
+test "how a server answers about data classification" {
+    assert answer([2, 1]) is .Ok(2) && answer([1, 1, 7]) is .Ok(1) && answer([2, 0]) is .Ok(0)
+    let wrong: Vec<Vec<u8>> = [[], [2], [0, 1], [3, 1]]
+    for bad in wrong { assert answer(bad) is .Err(.Protocol(_)) }
+}
+
 test "version 1 data classification has no ranks" {
     let d = DataClassification { labels: [ClassificationName { name: "n", id: "i" }], columns: [[Sensitivity { label: .Some(0) }]] }
     let w = TokenWriter.new()

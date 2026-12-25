@@ -120,17 +120,51 @@ pub struct SessionState { pub sequence: u32, pub recoverable: bool, pub states: 
 @derive(Eq, Show)
 pub struct ClassificationName { pub name: str, pub id: str }
 
-/// Indexes into the lists of `DataClassification`. `rank` is 0 when none was sent.
-@derive(Copy, Eq, Show)
-pub struct Sensitivity { pub label: Option<u16> = .None, pub info_type: Option<u16> = .None, pub rank: i32 = 0 }
+/// How sensitive data is. Higher numbers are more so.
+pub const RANK_NOT_SET: i32 = -1
+/// Somebody looked, and it is not sensitive.
+pub const RANK_NONE: i32 = 0
+pub const RANK_LOW: i32 = 10
+pub const RANK_MEDIUM: i32 = 20
+pub const RANK_HIGH: i32 = 30
+pub const RANK_CRITICAL: i32 = 40
 
+/// Indexes into the lists of `DataClassification`.
+@derive(Copy, Eq, Show)
+pub struct Sensitivity { pub label: Option<u16> = .None, pub info_type: Option<u16> = .None, pub rank: i32 = RANK_NOT_SET }
+
+/// What the database's owner declared about the data in a result, with ADD SENSITIVITY
+/// CLASSIFICATION. `of_column` puts it together for one column.
 @derive(Eq, Show)
 pub struct DataClassification {
     pub labels: Vec<ClassificationName> = [],
     pub info_types: Vec<ClassificationName> = [],
-    pub rank: i32 = 0,
+    /// The highest of all.
+    pub rank: i32 = RANK_NOT_SET,
     /// One entry per column.
     pub columns: Vec<Vec<Sensitivity>> = [],
+}
+
+/// One declaration about a column.
+@derive(Eq, Show)
+pub struct Classified {
+    /// How to treat the data, such as "Confidential".
+    pub label: Option<ClassificationName> = .None,
+    /// What the data is, such as "Credit Card".
+    pub info_type: Option<ClassificationName> = .None,
+    pub rank: i32 = RANK_NOT_SET,
+}
+
+/// What is declared about a column, counted from 0. An expression has the declarations of every
+/// column that went into it. The list is empty if there are none.
+pub fn DataClassification.of_column(d: DataClassification, column: u64) -> Vec<Classified> {
+    if column >= d.columns.len() { return [] }
+    [Classified { label: name_at(d.labels, s.label), info_type: name_at(d.info_types, s.info_type), rank: s.rank } for s in d.columns[column]]
+}
+
+priv fn name_at(names: [ClassificationName], at: Option<u16>) -> Option<ClassificationName> {
+    if at is .Some(i) && i.to_u64() < names.len() { return .Some(names[i.to_u64()].clone()) }
+    .None
 }
 
 @derive(Eq, Show)
@@ -462,7 +496,7 @@ priv fn read_classification(mut r: std.bytes.Reader, version: u8) -> DataClassif
         for _p in 0..get_u16(mut r)?.to_u64() {
             let label = get_index(mut r, d.labels.len())?
             let info_type = get_index(mut r, d.info_types.len())?
-            props.push(Sensitivity { label, info_type, rank: if version >= 2 { get_u32(mut r)?.to_i32() } else { 0 } })
+            props.push(Sensitivity { label, info_type, rank: if version >= 2 { get_u32(mut r)?.to_i32() } else { RANK_NOT_SET } })
         }
         d.columns.push(move props)
     }

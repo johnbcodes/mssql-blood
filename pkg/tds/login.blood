@@ -41,6 +41,17 @@ priv const DEFAULT_FLAGS2: u8 = FLAGS2_INIT_LANGUAGE_FATAL | FLAGS2_ODBC
 @derive(Eq, Show)
 pub struct Feature { pub id: u8, pub data: Vec<u8> = [] }
 
+/// The highest version of data classification that this package reads.
+pub const CLASSIFICATION_VERSION: u8 = 2
+
+/// The version of data classification that a server's answer turns on, or 0 if it stays off.
+pub fn Feature.classification(f: Feature) -> u8 fails { Error } {
+    if f.data.len() < 2 { fail .Protocol("the answer about data classification is ${f.data.len()} bytes long") }
+    let version = f.data[0]
+    if version == 0 || version > CLASSIFICATION_VERSION { fail .Protocol("the server chose version $version of data classification") }
+    if f.data[1] == 0 { 0 } else { version }
+}
+
 /// How a federated-auth login gives its access token: inside the login, or after the server has
 /// said in FEDAUTHINFO where to get one. The names are the protocol's own.
 pub const FED_AUTH_SECURITY_TOKEN: u8 = 1

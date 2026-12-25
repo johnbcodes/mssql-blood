@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool, automatic reconnect |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -55,6 +55,23 @@ If the server hung up between two requests, the next request logs in again and t
 - A session with an open transaction, a temporary table, a cursor or a session lock cannot be restored. The request then fails with `Error.Lost` without having been sent.
 - **Values from `sp_set_session_context` are lost without a word**, because the server does not report them. If you use them, for instance for row-level security, set `reconnects` to 0.
 - Connections opened with `connect_with_token` are not restored, since their token is not kept.
+
+### Data classification
+
+SQL Server 2019 and later can say which results hold sensitive data, if the database's owner declared that with `ADD SENSITIVITY CLASSIFICATION`. The client asks for it when `Config.classification` is on:
+
+```blood
+config.classification = true
+let c = mssql.connect(config)?
+defer c.close()
+
+let set = c.batch("SELECT id, name FROM people")?.sets[0]
+if set.classification is .Some(d) {
+    for x in d.of_column(1) { if x.rank >= tds.RANK_HIGH { hide(set.columns[1].name) } }
+}
+```
+
+Declarations follow a column into expressions, but not into a temporary table. `Client.classifies` says whether the server takes part at all.
 
 ### Microsoft Entra tokens
 
@@ -102,7 +119,8 @@ dev/sql-server.sh stop
 - [ ] MARS (several active queries on one connection)
 - [x] Connection reset and pooling
 - [x] Automatic reconnect
-- [ ] Named instances, data classification
+- [x] Data classification
+- [ ] Named instances
 - [ ] macOS and Windows
 
 **Integration**
