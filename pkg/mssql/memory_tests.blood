@@ -430,7 +430,11 @@ priv fn end(move w: World) needs { ossl.Native } {
 /// A world without anyone, to begin with.
 priv fn nowhere() -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex<World>(World { scripts: [] }) }
 
-priv fn plain_settings() -> Config { settings(FIRST_PORT, .Never) }
+priv fn plain_settings() -> Config {
+    let config = settings(FIRST_PORT, .Never)
+    config.host = "localhost" // a name to look up, which costs nothing in memory
+    config
+}
 
 /// Runs `body` with a client whose server lets it in, and then answers with one of `replies` each time.
 @inline priv fn told<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, replies: [Vec<u8>], body: |mut Client| -> () fails E)

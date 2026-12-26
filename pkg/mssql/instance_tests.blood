@@ -278,6 +278,6 @@ test "an instance over real sockets" {
             assert refusal(config) is .Some(.NoInstance(_))
         }
         let (lookups, first) = state.with { mut s => (s.lookups.clone(), s.connections[0].login.server_name.clone()) }
-        assert lookups == ["SQLEXPRESS", "other", "other", "other"] && first == "localhost\\SQLEXPRESS"
+        assert lookups == ["SQLEXPRESS", "other", "other", "other"] && first == "127.0.0.1\\SQLEXPRESS"
     }
 }

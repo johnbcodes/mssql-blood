@@ -112,6 +112,15 @@ static int trust_pem(SSL_CTX *ctx, const unsigned char *pem, size_t len) {
     return ok && n > 0 && at_end();
 }
 
+static int trust_system(SSL_CTX *ctx) {
+#ifdef _WIN32
+    /* The default paths are folders from when OpenSSL was built, not what Windows trusts. */
+    return SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://") == 1;
+#else
+    return SSL_CTX_set_default_verify_paths(ctx) == 1;
+#endif
+}
+
 void bossl_config_free(void *p) {
     Config *c = p;
     if (!c) return;
@@ -162,7 +171,7 @@ void *bossl_client(int verify, const unsigned char *ca, size_t ca_len, int tls12
     Config *c = new_config(0, tls12_only, alpn, alpn_len);
     int ok = c != NULL && verify >= 0 && verify <= 2;
     if (ok && verify == 1) ok = fits(ca_len) && trust_pem(c->ctx, ca, ca_len);
-    if (ok && verify == 2) ok = SSL_CTX_set_default_verify_paths(c->ctx) == 1;
+    if (ok && verify == 2) ok = trust_system(c->ctx);
     if (ok && alpn_len) ok = SSL_CTX_set_alpn_protos(c->ctx, alpn, (unsigned)alpn_len) == 0;
     if (!ok) {
         take_error(err, err_len, "the trusted certificates could not be used");

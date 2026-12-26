@@ -10,5 +10,6 @@ Package {
     ffi: Ffi {
         symbols: ["bossl_*"]
         linux: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2"], libs: ["ssl", "crypto"] }
+        windows: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2"], libs: ["libssl", "libcrypto", "advapi32", "crypt32", "user32", "ws2_32"] }
     }
 }

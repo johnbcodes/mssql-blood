@@ -12,7 +12,7 @@ priv fn real(encrypt: Encrypt) -> Option<Config> needs { std.sys.Env } {
     let .Some(port) = std.sys.Env.var("MSSQL_TEST_PORT") else { return .None }
     let password = std.sys.Env.var("MSSQL_TEST_PASSWORD") ?? ""
     .Some(Config {
-        host: "localhost", port: (std.text.parse_u64(port) ?? 0).to_u16(), user: "sa", password: std.Redacted.new(move password),
+        host: "127.0.0.1", port: (std.text.parse_u64(port) ?? 0).to_u16(), user: "sa", password: std.Redacted.new(move password),
         encrypt, trust: .Pem(std.bytes.of_str(std.sys.Env.var("MSSQL_TEST_CERT") ?? "")), app_name: "live tests",
     })
 }

@@ -19,7 +19,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification, Always Encrypted |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
-| `pkg/ossl` | TLS and cryptography through the system's OpenSSL 3 |
+| `pkg/ossl` | TLS and cryptography through OpenSSL 3: the system's on Linux, linked in on Windows |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
 | `fuzz` | Fuzz targets for libFuzzer |
 
@@ -162,7 +162,7 @@ The client does not get tokens from Entra by itself.
 
 ## Develop
 
-So far this has been built and tested only with Blood 0.0.23 on Linux x86-64. It needs Clang and the OpenSSL 3 headers.
+So far this has been built and tested only with Blood 0.0.23, on Linux x86-64 and Windows 11 x86-64. On Linux it needs Clang and the OpenSSL 3 headers. For Windows, see [below](#windows).
 
 ```sh
 blood check
@@ -171,6 +171,29 @@ dev/sql-server.sh start    # SQL Server 2025 in Docker; this accepts Microsoft's
 dev/sql-server.sh test     # the live tests
 dev/sql-server.sh stop
 ```
+
+### Windows
+
+Blood's own support for Windows is experimental. Besides [Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), this needs PowerShell 7, LLVM, the Visual Studio C++ Build Tools with a Windows SDK, and OpenSSL from [vcpkg](https://github.com/microsoft/vcpkg):
+
+```powershell
+winget install LLVM.LLVM
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+vcpkg install openssl:x64-windows-static-md-release
+```
+
+Then, in every new PowerShell window:
+
+```powershell
+. dev/windows-env.ps1      # set VCPKG_ROOT first if vcpkg is not in your home folder
+blood pkg fetch            # only needed once
+blood check
+blood test
+```
+
+- `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
+- Connecting to `localhost` takes about 2 seconds longer if the server listens only on IPv4, because Windows tries IPv6 first. Use `127.0.0.1` for such a server.
+- `ossl.Trust.System`, the default, means the certificate store of Windows. Windows fetches some trusted roots only when they are first needed, which OpenSSL does not ask it to do, so a valid certificate from a less common authority may be refused.
 
 ### Fuzzing
 
@@ -236,7 +259,8 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] Data classification
 - [x] An adapter for Blood's `sql` package
 - [x] Named instances (Browser tested only against the mock server)
-- [ ] macOS and Windows
+- [x] Windows
+- [ ] macOS
 
 **Integration**
 

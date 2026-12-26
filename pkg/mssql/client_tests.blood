@@ -12,7 +12,8 @@ bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.
 priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
 
 priv fn settings(port: u16, encrypt: Encrypt) -> Config {
-    Config { host: "localhost", port, user: "sa", password: std.Redacted.new("pässword"), encrypt, trust: .Pem(std.bytes.of_str(CERT)), timeout: std.time.millis(5000) }
+    // Not "localhost": Windows tries ::1 first, where nobody listens, and takes 2 seconds to give up.
+    Config { host: "127.0.0.1", port, user: "sa", password: std.Redacted.new("pässword"), encrypt, trust: .Pem(std.bytes.of_str(CERT)), timeout: std.time.millis(5000) }
 }
 
 priv fn int_column(name: str) -> tds.Column { tds.Column { info: .int(4), name: name.clone() } }
