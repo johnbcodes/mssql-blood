@@ -1,0 +1,9 @@
+{
+    "mutate": ["pkg/mssql_mock"],
+    "tests": ["pkg/mssql_mock"],
+    "ignoreCalls": ["Protocol", "TooLong", "Unsupported"],
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "output": "pathogen-report/mssql_mock",
+    "incremental": true,
+    "reporters": ["text", "json"]
+}

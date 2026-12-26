@@ -286,8 +286,7 @@ pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, 
         let _ = std.sys.Poll.wait(mut poll, mut events, time_to_next(clients, std.sys.Clock.now()))?
         for e in events {
             if e.token.raw == LISTENER {
-                if accept_client(s, mut poll, next_id)? is .Some(c) { clients.push_linear(move c) }
-                next_id += 1
+                if accept_client(s, mut poll, next_id)? is .Some(c) { clients.push_linear(move c); next_id += 1 }
                 continue
             }
             for i in 0..clients.len_linear() {

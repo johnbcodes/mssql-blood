@@ -61,7 +61,7 @@ priv fn greeted_session(script: Script) -> Session fails { tds.Error } {
     s.step(script, 0, mut out)?
     let reply = tds.Prelogin.read(out.view_of()[tds.HEADER_LEN..])?
     assert reply.encryption == .Some(.NotSupported)
-    assert reply.fed_auth_required == .Some(true)
+    assert reply.fed_auth_required == .Some(script.settings.fed_auth)
     s
 }
 
@@ -240,6 +240,473 @@ test "a login can be sent elsewhere" {
         .EnvChange(.Routing { server: "other", port: 1444, database: .Some("db2") }),
         .FeatureExtAck([tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING, data: [1] }]), done(0, 0),
     ]
+}
+
+/// A session past PRELOGIN whose settings say anything about it.
+priv fn greeted(script: Script, encrypts: bool) -> (Session, tds.Prelogin) fails { tds.Error } {
+    let s = Session.new(7, encrypts)
+    let hello = std.bytes.Bytes.new()
+    tds.Prelogin { version: tds.Version { major: 9 } }.write(mut hello)?
+    let wire = std.bytes.Bytes.new()
+    tds.write_message(mut wire, .Prelogin, hello.view_of(), PACKET_SIZE, .Keep)
+    s.push(wire.view_of())
+    let out = std.bytes.Bytes.new()
+    s.step(script, 0, mut out)?
+    (s, tds.Prelogin.read(out.view_of()[tds.HEADER_LEN..])?)
+}
+
+test "what a greeting says" {
+    let script = Script.new()?
+    let (s, first) = greeted(script, true)?
+    assert first.version == tds.Version { major: 16 } && first.encryption == .Some(.On) && first.mars == .Some(false) && first.fed_auth_required == .Some(true)
+    assert s.greeted && !s.ended && s.record.id == 7 && s.record.prelogin.version.major == 9 && s.due() is .None
+    script.settings.major_version = 17
+    script.settings.fed_auth = false
+    let (_, second) = greeted(script, false)?
+    assert second.version.major == 17 && second.encryption == .Some(.NotSupported) && second.fed_auth_required == .Some(false)
+    // Anything else ends the conversation, whatever is in it.
+    let hello = std.bytes.Bytes.new()
+    tds.Prelogin {}.write(mut hello)?
+    let rude = Session.new(0, false)
+    assert !rude.changed && !rude.ended
+    push_flagged(mut rude, .SqlBatch, hello.view_of(), .Keep)
+    assert (try rude.step(script, 0, mut std.bytes.Bytes.new())) is .Err(.Protocol(_)) && !rude.greeted
+}
+
+/// The answer to a login with these features.
+priv fn greets(script: Script, features: [tds.Feature]) -> Vec<tds.Token> fails { tds.Error } {
+    let s = greeted_session(script)?
+    ask(mut s, script, .Login7, login_body(features.to_vec())?, 0)?
+}
+
+/// The same answer with something more before its end.
+priv fn longer(all: [tds.Token], move more: Vec<tds.Token>) -> Vec<tds.Token> {
+    let out = all[0..all.len() - 1].to_vec()
+    out.append_move(move more)
+    out.push(done(0, 0))
+    out
+}
+
+test "a greeting cannot be cut short" {
+    let script = Script.new()?
+    let s = Session.new(0, false)
+    let hello = std.bytes.Bytes.new()
+    tds.Prelogin {}.write(mut hello)?
+    push_flagged(mut s, .Prelogin, hello.view_of(), .Keep)
+    push_flagged(mut s, .Attention, [], .Keep)
+    let out = std.bytes.Bytes.new()
+    s.step(script, 0, mut out)?
+    let m = tds.MessageReader.new(MAX_MESSAGE)
+    m.push(out.view_of())
+    // Packets count from 1.
+    assert out.view_of()[6] == 1 && m.next()? is .Some(first) && tds.Prelogin.read(first.body)?.version.major == 16
+    assert m.next()? is .Some(second) && read_back(second.body)? == [done(tds.DONE_ATTENTION, 0)]
+}
+
+test "what a welcome says" {
+    let script = Script.new()?
+    let plain: Vec<tds.Token> = [
+        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, program: "MockTdsServer", major: 16 }), .EnvChange(.Collation { new: .Some(tds.Collation.latin1()), old: .None }),
+        .EnvChange(.Database { new: "master", old: "" }), .EnvChange(.PacketSize { new: 4096, old: 4096 }), done(0, 0),
+    ]
+    assert greets(script, [])? == plain
+    // Offers that the settings do not take up.
+    let recovery = tds.Feature { id: tds.FEATURE_SESSION_RECOVERY }
+    let json = tds.Feature { id: tds.FEATURE_JSON, data: [1] }
+    let class = tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [2] }
+    assert greets(script, [recovery.clone(), json.clone()])? == plain
+    assert greets(script, [class.clone()])? == longer(plain, [.FeatureExtAck([tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [2, 1] }])])
+    script.settings.session_recovery = true
+    script.settings.session_states = [(4, [5, 6])]
+    script.settings.json = .Some([7])
+    script.settings.classification = .Version(1)
+    assert greets(script, [])? == plain
+    assert greets(script, [recovery.clone(), json.clone(), class.clone()])? == longer(plain, [.FeatureExtAck([
+        tds.Feature { id: tds.FEATURE_SESSION_RECOVERY, data: [4, 2, 5, 6] }, tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [1, 1] },
+        tds.Feature { id: tds.FEATURE_JSON, data: [7] },
+    ])])
+    script.settings.classification = .Omitted
+    assert greets(script, [class.clone()])? == plain
+    // A token gets an answer of its own, or none from a server that knows nothing of tokens.
+    let token = tds.Feature { id: tds.FEATURE_FED_AUTH, data: [2, 1, 0, 0, 0, 97] }
+    assert greets(script, [token.clone()])? == longer(plain, [.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }])])
+    script.settings.fed_auth = false
+    assert greets(script, [token.clone()])? == plain && greets(script, [tds.Feature.token_later(tds.WORKFLOW_PASSWORD, false)])? == plain
+}
+
+test "a lost session is given back" {
+    let script = Script.new()?
+    let first = tds.SessionData { database: "shop", language: "Deutsch" }
+    let same = tds.Feature.recover(first, tds.SessionData {})?
+    let moved = tds.Feature.recover(first, tds.SessionData { database: "bank", language: "Dansk" })?
+    assert greets(script, [same.clone()])?.len() == 5
+    script.settings.session_recovery = true
+    assert greets(script, [move same])?[4..6].to_vec() == [.EnvChange(.Database { new: "shop", old: "" }), .EnvChange(.Language { new: "Deutsch", old: "" })]
+    let s = greeted_session(script)?
+    let tokens = ask(mut s, script, .Login7, login_body([move moved])?, 0)?
+    assert tokens[4..].to_vec() == [
+        .EnvChange(.Database { new: "bank", old: "" }), .EnvChange(.Language { new: "Dansk", old: "" }),
+        .FeatureExtAck([tds.Feature { id: tds.FEATURE_SESSION_RECOVERY }]), done(0, 0),
+    ]
+    assert s.record.is_recovery() && s.record.lost_session() == .Some((first.clone(), tds.SessionData { database: "bank", language: "Dansk" }))
+}
+
+/// What the mock would have noted of a login with this feature.
+priv fn noted(f: tds.Feature) -> Connection { Connection { id: 0, login: tds.Login { features: [f.clone()] } } }
+
+test "what a record says about its login" {
+    let empty = Connection { id: 0, login: tds.Login {} }
+    assert empty.token_text() is .None && empty.user_agent() is .None && !empty.is_recovery() && empty.lost_session() is .None
+    assert empty.classification() is .None && empty.fed_auth_workflow() is .None
+    // UTF-16, unless the length is odd.
+    let tokens: Vec<(Vec<u8>, str)> = [([0x61, 0, 0xAC, 0x20], "a€"), ([97, 98, 99], "abc"), ([], "")]
+    for (bytes, text) in tokens {
+        let c = empty.clone()
+        c.token = .Some(bytes.clone())
+        assert c.token_text() == .Some(text.clone())
+    }
+    assert noted(tds.Feature { id: tds.FEATURE_USER_AGENT, data: [0x61, 0, 0x42, 1] }).user_agent() == .Some("a\u{142}")
+    let offer = noted(tds.Feature { id: tds.FEATURE_SESSION_RECOVERY })
+    let broken = noted(tds.Feature { id: tds.FEATURE_SESSION_RECOVERY, data: [1] })
+    assert !offer.is_recovery() && offer.lost_session() is .None && broken.is_recovery() && broken.lost_session() is .None
+    let versions: Vec<(Vec<u8>, Option<u8>)> = [([], .None), ([3], .Some(3)), ([3, 1], .None)]
+    for (data, version) in versions {
+        assert noted(tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: data.clone() }).classification() == version
+    }
+    // The lowest bit repeats what the server said, and the kind is only the two after it.
+    let flows: Vec<(Vec<u8>, Option<u8>)> = [([], .None), ([4], .None), ([4, 3], .Some(3)), ([5, 3, 9], .Some(3)), ([2, 3], .None), ([12, 3], .Some(3))]
+    for (data, workflow) in flows { assert noted(tds.Feature { id: tds.FEATURE_FED_AUTH, data: data.clone() }).fed_auth_workflow() == workflow }
+}
+
+/// The token in a login with this feature.
+priv fn token(data: [u8]) -> Option<Vec<u8>> { inline_token(noted(tds.Feature { id: tds.FEATURE_FED_AUTH, data: data.to_vec() }).login) }
+
+test "a token has to be all there" {
+    assert token([2, 2, 0, 0, 0, 8, 9]) == .Some([8, 9]) && token([3, 1, 0, 0, 0, 8, 9]) == .Some([8]) && token([2, 0, 0, 0, 0]) == .Some([])
+    assert token([2, 3, 0, 0, 0, 8, 9]) is .None && token([2, 0, 0, 0]) is .None && token([4, 1, 0, 0, 0, 8]) is .None && token([]) is .None
+    // Every byte of the length counts.
+    for i in 1..5 { let data: Vec<u8> = [2, 0, 0, 0, 0, 8]; data[i] = 2; assert token(data) is .None }
+    let long: Vec<u8> = [2, 1, 1, 0, 0]
+    for _i in 0..300 { long.push(5) }
+    assert token(long) == .Some([5u8 for _i in 0..257])
+    assert inline_token(tds.Login {}) is .None
+}
+
+test "a token that nobody asked for" {
+    let script = Script.new()?
+    let s = greeted_session(script)?
+    let token = std.bytes.Bytes.new()
+    tds.write_fed_auth_token(mut token, [97, 0])?
+    assert ask(mut s, script, .FedAuthToken, token.view_of(), 0)?[0] is .Error(_) && s.record.token is .None && !s.record.authenticated
+    // Where clients are sent for one.
+    assert FED_AUTH_STS_URL == "https://login.microsoftonline.com/test-tenant/" && FED_AUTH_SPN == "https://database.windows.net/"
+}
+
+test "a login that is refused" {
+    let script = Script.new()?
+    script.settings.login_error = .Some(error_message(18456, 14, "no"))
+    script.settings.login_delay = std.time.nanos(30)
+    let refused: Vec<tds.Token> = [.Error(error_message(18456, 14, "no")), done(tds.DONE_ERROR, 0)]
+    let s = greeted_session(script)?
+    assert ask(mut s, script, .Login7, login_body([])?, 100)? == [] && s.due() == .Some(130) && !s.ended
+    // Nothing that comes afterwards is heard.
+    assert ask(mut s, script, .SqlBatch, sql_body("SELECT 1"), 130)? == refused && s.ended && !s.record.authenticated
+    assert answered(mut s, script, 200)? == [] && s.record.requests.is_empty()
+    // The token is asked for first, after the same delay.
+    let later = greeted_session(script)?
+    assert ask(mut later, script, .Login7, login_body([tds.Feature.token_later(tds.WORKFLOW_PASSWORD, false)])?, 100)? == [] && later.due() == .Some(130)
+    assert answered(mut later, script, 130)?.len() == 2 && !later.ended
+    later.changed = false
+    let token = std.bytes.Bytes.new()
+    tds.write_fed_auth_token(mut token, [97, 0])?
+    assert ask(mut later, script, .FedAuthToken, token.view_of(), 130)? == refused && later.ended && !later.record.authenticated && later.changed
+}
+
+test "logins that make no sense" {
+    let script = Script.new()?
+    let s = greeted_session(script)?
+    let tokens = ask(mut s, script, .Login7, [1, 2, 3], 0)?
+    assert tokens[0] is .Error(e) && e.number == 50000 && e.severity == 16 && std.text.starts_with(e.message, "Parse error: ") && s.ended && !s.record.authenticated
+    // A request may be tried again.
+    let open = open_session(script)?
+    assert ask(mut open, script, .SqlBatch, [1, 2, 3], 0)?[0] is .Error(_) && !open.ended && ask(mut open, script, .SqlBatch, sql_body("x"), 0)? == [done(0, 0)]
+    // The mock does not speak this.
+    let wire = std.bytes.Bytes.new()
+    tds.write_message(mut wire, .Sspi, [1], PACKET_SIZE, .Keep)
+    open.push(wire.view_of())
+    assert (try open.step(script, 0, mut std.bytes.Bytes.new())) is .Err(.Unsupported(_))
+}
+
+test "a second login starts afresh" {
+    let script = Script.new()?
+    let s = greeted_session(script)?
+    let _ = ask(mut s, script, .Login7, login_body([tds.Feature.token_later(tds.WORKFLOW_PASSWORD, false)])?, 0)?
+    assert s.changed && ask(mut s, script, .Login7, login_body([])?, 0)?.len() == 5
+    let token = std.bytes.Bytes.new()
+    tds.write_fed_auth_token(mut token, [97, 0])?
+    assert ask(mut s, script, .FedAuthToken, token.view_of(), 0)? == [.Error(error_message(50000, 16, "Unexpected FedAuth token")), done(tds.DONE_ERROR, 0)]
+}
+
+priv fn route(database: Option<str>) -> tds.Token { .EnvChange(.Routing { server: "other", port: 1444, database: database.clone() }) }
+
+test "every way to be sent elsewhere" {
+    let script = Script.new()?
+    let able = tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING }
+    let ack: tds.Token = .FeatureExtAck([tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING, data: [0] }])
+    let r = Redirect { host: "other", port: 1444, database: .Some("db2"), login_ack: false, extra: [.None, .Some("db3")] }
+    script.settings.redirect = .Some(r.clone())
+    script.settings.login_delay = std.time.nanos(5)
+    let s = greeted_session(script)?
+    assert ask(mut s, script, .Login7, login_body([able.clone()])?, 0)? == [] && s.due() == .Some(5)
+    assert answered(mut s, script, 5)? == [route(.Some("db2")), route(.None), route(.Some("db3")), done(0, 0)] && !s.ended
+    script.settings.login_delay = std.time.nanos(0)
+    r.enhanced_ack = .Some(0)
+    script.settings.redirect = .Some(r.clone())
+    assert greets(script, [able.clone()])? == [route(.Some("db2")), route(.None), route(.Some("db3")), ack.clone(), done(0, 0)]
+    assert greets(script, [])? == [route(.None), route(.None), route(.Some("db3")), done(0, 0)]
+    r.ack_first = true
+    r.extra = []
+    script.settings.redirect = .Some(r.clone())
+    assert greets(script, [able.clone()])? == [ack.clone(), route(.Some("db2")), done(0, 0)]
+    // The welcome is that of a server with settings of its own.
+    script.settings.major_version = 12
+    r.login_ack = true
+    script.settings.redirect = .Some(r.clone())
+    assert greets(script, [])?[0] == .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, program: "MockTdsServer", major: 16 })
+    // Before the token is asked for, or after it has come.
+    let later = tds.Feature.token_later(tds.WORKFLOW_PASSWORD, false)
+    assert greets(script, [later.clone()])?[4] == route(.None)
+    r.after_token = true
+    script.settings.redirect = .Some(r.clone())
+    assert greets(script, [])?[4] == route(.None)
+    let patient = greeted_session(script)?
+    assert ask(mut patient, script, .Login7, login_body([move later])?, 0)?[0] == .FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }])
+    let token = std.bytes.Bytes.new()
+    tds.write_fed_auth_token(mut token, [97, 0])?
+    assert ask(mut patient, script, .FedAuthToken, token.view_of(), 0)?[4] == route(.None)
+}
+
+/// Feeds a message with flags of its own.
+priv fn push_flagged(mut s: Session, kind: tds.PacketType, body: [u8], reset: tds.Reset) {
+    let wire = std.bytes.Bytes.new()
+    tds.write_message(mut wire, kind, body, PACKET_SIZE, reset)
+    s.push(wire.view_of())
+}
+
+test "resets are counted, and confirmed if the settings say so" {
+    let script = Script.new()?
+    let s = open_session(script)?
+    s.changed = false
+    push_flagged(mut s, .SqlBatch, sql_body("x"), .ResetKeepTransaction)
+    assert answered(mut s, script, 0)? == [.EnvChange(.ConnectionReset), done(0, 0)] && s.record.resets == 1 && s.changed
+    script.settings.reset_ack = false
+    push_flagged(mut s, .RpcRequest, call_body("x")?, .Reset)
+    assert answered(mut s, script, 0)? == [done(0, 0)] && s.record.resets == 2
+    assert ask(mut s, script, .SqlBatch, sql_body("x"), 0)? == [done(0, 0)] && s.record.resets == 2
+    // Only a request can ask for one.
+    script.settings.reset_ack = true
+    push_flagged(mut s, .Attention, [], .Reset)
+    assert answered(mut s, script, 0)? == [done(tds.DONE_ATTENTION, 0)] && s.record.resets == 2
+    // Even one that fails has been noted.
+    s.changed = false
+    push_flagged(mut s, .SqlBatch, [1], .Reset)
+    assert answered(mut s, script, 0)?.len() == 3 && s.record.resets == 3 && s.changed
+}
+
+test "a message that is taken back" {
+    let script = Script.new()?
+    let s = open_session(script)?
+    let wire = std.bytes.Bytes.new()
+    let next = tds.write_packets(mut wire, .SqlBatch, sql_body("SELECT 1"), PACKET_SIZE, .Reset, 1, false)
+    tds.write_withdrawal(mut wire, .SqlBatch, next)
+    s.push(wire.view_of())
+    assert answered(mut s, script, 0)? == [done(tds.DONE_ERROR, 0)] && s.record.requests.is_empty() && s.record.resets == 0
+}
+
+test "delays of every kind" {
+    let script = Script.new()?
+    script.settings.login_delay = std.time.nanos(1)
+    script.settings.rpc_delay = std.time.nanos(2)
+    script.settings.begin_delay = std.time.nanos(3)
+    script.settings.commit_delay = std.time.nanos(4)
+    script.settings.rollback_delay = std.time.nanos(5)
+    let s = greeted_session(script)?
+    let next: Option<tds.NewTransaction> = .None
+    let all: Vec<(tds.PacketType, Vec<u8>, u64)> = [
+        (.Login7, login_body([])?, 1), (.RpcRequest, call_body("x")?, 2), (.TransactionManager, transaction_body(.Begin(tds.NewTransaction {}))?, 3),
+        (.TransactionManager, transaction_body(.Commit { name: "", next: next.clone() })?, 4), (.TransactionManager, transaction_body(.Rollback { name: "", next })?, 5),
+    ]
+    let now: u64 = 1000
+    for (kind, body, delay) in all {
+        assert ask(mut s, script, kind, body, now)? == [] && s.due() == .Some(now + delay)
+        assert !answered(mut s, script, now + delay)?.is_empty()
+        now += 100
+    }
+    script.settings.fail_commit = true
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Commit { name: "", next: .None })?, now)? == [] && s.due() == .Some(now + 4)
+    // Batches that match no query take no time.
+    assert answered(mut s, script, now + 4)?.len() == 2 && ask(mut s, script, .SqlBatch, sql_body("x"), now + 5)? == [done(0, 0)]
+    // Nor do calls that do match one.
+    assert ask(mut s, script, .RpcRequest, call_body("SELECT 1")?, now + 6)?.len() == 3
+}
+
+test "transactions, with all that may come between" {
+    let script = Script.new()?
+    let s = open_session(script)?
+    s.changed = false
+    let info: tds.Token = .Info(tds.ServerMessage { number: 1, message: "hm" })
+    script.settings.transaction_messages = [tds.ServerMessage { number: 1, message: "hm" }]
+    let again: Option<tds.NewTransaction> = .Some(tds.NewTransaction {})
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "", next: .None })?, 0)? == [info.clone(), .EnvChange(.RollbackTransaction(1)), done(0, 0)]
+    assert s.changed && ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "", next: again.clone() })?, 0)? == [
+        info.clone(), .EnvChange(.RollbackTransaction(1)), .EnvChange(.BeginTransaction(2)), done(0, 0),
+    ]
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Commit { name: "", next: .None })?, 0)? == [info.clone(), .EnvChange(.CommitTransaction(1)), done(0, 0)]
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Save("here"))?, 0)? == [info.clone(), done(0, 0)]
+    script.settings.fail_commit = true
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Commit { name: "", next: again })?, 0)? == [
+        move info, .Error(error_message(3902, 16, "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.")), done(tds.DONE_ERROR, 0),
+    ]
+}
+
+test "a begin is one packet, unless it has to wait" {
+    let script = Script.new()?
+    let s = open_session(script)?
+    for (wait, status) in [(0u64, tds.STATUS_END), (1, 0u8)] {
+        script.settings.begin_done_delay = std.time.nanos(wait)
+        push_flagged(mut s, .TransactionManager, transaction_body(.Begin(tds.NewTransaction {}))?, .Keep)
+        let out = std.bytes.Bytes.new()
+        s.step(script, 0, mut out)?
+        assert out.view_of()[1] == status
+    }
+}
+
+test "a begin that takes its time twice" {
+    let script = Script.new()?
+    script.settings.begin_delay = std.time.nanos(10)
+    script.settings.begin_done_delay = std.time.nanos(100)
+    script.settings.reset_ack = true
+    let s = open_session(script)?
+    push_flagged(mut s, .TransactionManager, transaction_body(.Begin(tds.NewTransaction {}))?, .Reset)
+    let out = std.bytes.Bytes.new()
+    s.step(script, 0, mut out)?
+    assert out.len() == 0 && s.due() == .Some(10)
+    // Late, so the rest is late too.
+    s.step(script, 15, mut out)?
+    let first = out.len()
+    assert first > 0 && s.due() == .Some(115)
+    s.step(script, 114, mut out)?
+    assert out.len() == first
+    s.step(script, 115, mut out)?
+    let m = tds.MessageReader.new(MAX_MESSAGE)
+    m.push(out.view_of())
+    let .Some(whole) = m.next()? else { fail tds.Error.Protocol("no answer") }
+    // The reset is confirmed only once.
+    assert read_back(whole.body)? == [.EnvChange(.ConnectionReset), .EnvChange(.BeginTransaction(1)), done(0, 0)]
+    // The next answer is numbered from 1 again.
+    let after = std.bytes.Bytes.new()
+    push_flagged(mut s, .SqlBatch, sql_body("x"), .Keep)
+    s.step(script, 200, mut after)?
+    assert after.view_of()[6] == 1
+}
+
+test "an answer that ends the conversation" {
+    let script = Script.new()?
+    let bye = Response.affected(1)
+    bye.close = true
+    script.on("bye", bye)?
+    let s = open_session(script)?
+    push_flagged(mut s, .SqlBatch, sql_body("bye"), .Keep)
+    push_flagged(mut s, .SqlBatch, sql_body("SELECT 1"), .Keep)
+    assert answered(mut s, script, 0)?.len() == 1 && s.ended && s.record.requests.len() == 1
+}
+
+test "an attention and what it finds" {
+    let script = Script.new()?
+    script.settings.attention_delay = std.time.nanos(10)
+    script.settings.login_delay = std.time.nanos(100)
+    script.settings.rpc_delay = std.time.nanos(100)
+    // It cuts a login short as well.
+    let s = greeted_session(script)?
+    assert ask(mut s, script, .Login7, login_body([])?, 0)? == [] && ask(mut s, script, .Attention, [], 50)? == [] && s.due() == .Some(60)
+    assert answered(mut s, script, 60)? == [done(tds.DONE_ATTENTION, 0)]
+    // A second one waits for the first to be answered.
+    assert ask(mut s, script, .RpcRequest, call_body("x")?, 100)? == []
+    push_flagged(mut s, .Attention, [], .Keep)
+    push_flagged(mut s, .Attention, [], .Keep)
+    assert answered(mut s, script, 110)? == [] && s.due() == .Some(120)
+    assert answered(mut s, script, 120)? == [done(tds.DONE_ATTENTION, 0)] && s.due() == .Some(130)
+    // Others wait for the call to finish.
+    assert answered(mut s, script, 130)?.len() == 1 && ask(mut s, script, .RpcRequest, call_body("x")?, 200)? == []
+    push_flagged(mut s, .SqlBatch, sql_body("SELECT 1"), .Keep)
+    push_flagged(mut s, .Attention, [], .Keep)
+    assert answered(mut s, script, 210)? == [] && s.due() == .Some(300)
+    // By then the attention is here, so the batch gets no further.
+    assert answered(mut s, script, 300)?.len() == 1 && s.due() == .Some(310) && answered(mut s, script, 310)? == [done(tds.DONE_ATTENTION, 0)]
+    // One that comes too early for a login finds nothing to cut short.
+    let early = greeted_session(script)?
+    assert ask(mut early, script, .Attention, [], 0)? == [] && ask(mut early, script, .Attention, [], 5)? == [] && early.due() == .Some(10)
+}
+
+test "a bulk load" {
+    let script = Script.new()?
+    let s = open_session(script)?
+    s.changed = false
+    let columns: Vec<tds.Column> = [tds.Column { name: "n", info: .int(4) }]
+    let body = std.bytes.Bytes.new()
+    tds.write_bulk_columns(mut body, columns)?
+    for i in 0i32..3 { tds.start_bulk_row(mut body); tds.write_bulk_value(mut body, .Int(i), columns[0].info)? }
+    tds.end_bulk_load(mut body)
+    assert ask(mut s, script, .BulkLoad, body.view_of(), 0)? == [.Done(tds.Done { status: tds.DONE_COUNT, command: 0xF0, rows: 3 })]
+    assert s.changed && s.record.loads == [tds.BulkLoad { columns: move columns, rows: [[.Int(0)], [.Int(1)], [.Int(2)]] }]
+}
+
+/// Some calls in one request.
+priv fn calls_body(calls: [tds.RpcCall]) -> Vec<u8> fails { tds.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.write_rpc(mut out, calls, tds.RequestHeaders { descriptor: 5 })?
+    out.into_vec()
+}
+
+priv fn text(t: str) -> tds.Parameter { tds.Parameter { info: .nvarchar_max(), value: .Text(.from_str(t)) } }
+
+priv fn named(name: str, move params: Vec<tds.Parameter>) -> tds.RpcCall { tds.RpcCall { procedure: .Name(name.clone()), params: move params } }
+
+priv fn count(all: [tds.Token]) -> u64 { if all[0] is .Done(d) { d.rows } else { 99 } }
+
+test "a call with nothing to search" {
+    let script = Script.new()?
+    for sql in ["a", "e", "h"] { script.on(sql, Response.affected(1))? }
+    let s = open_session(script)?
+    // Number 99 has no name.
+    assert count(ask(mut s, script, .RpcRequest, calls_body([tds.RpcCall { procedure: .Id(99) }])?, 0)?) == 0
+}
+
+test "where a call is searched for a query" {
+    let script = Script.new()?
+    script.on("dbo.one", Response.affected(1))?
+    script.on("ab", Response.affected(2))?
+    script.on("onea", Response.affected(3))?
+    script.on("bdbo.two", Response.affected(4))?
+    let s = open_session(script)?
+    s.changed = false
+    // In a procedure's name, but not across the borders of names and arguments.
+    assert count(ask(mut s, script, .RpcRequest, calls_body([named("dbo.one", [text("a"), text("b")])])?, 0)?) == 1
+    assert s.changed && s.record.requests == [tds.RequestHeaders { descriptor: 5 }] && s.record.calls.len() == 1
+    assert count(ask(mut s, script, .RpcRequest, calls_body([named("x", [text("a"), text("b")]), named("dbo.two", [])])?, 0)?) == 0
+    assert count(ask(mut s, script, .RpcRequest, calls_body([named("x", []), named("y", [text("AB")])])?, 0)?) == 2
+    assert s.record.calls.len() == 5
+    // A kind of argument that `tds` cannot read, with the query at an even or an odd place.
+    for pad in ["", "x"] {
+        let body = calls_body([named("p", [])])?
+        // An empty name, no flags, and an `image`.
+        for b in [0u8, 0, 0x22] { body.push(b) }
+        if pad.len > 0 { body.push(0) }
+        for c in std.bytes.of_str("..ab..") { body.push(c); body.push(0) }
+        let before = s.record.requests.len()
+        s.changed = false
+        assert count(ask(mut s, script, .RpcRequest, body, 0)?) == 2 && s.changed && s.record.requests.len() == before + 1 && s.record.calls.len() == 5
+    }
 }
 
 test "a session survives any bytes" (seed: u64, mut t: std.Tape) {

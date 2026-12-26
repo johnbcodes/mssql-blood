@@ -22,7 +22,7 @@ pub struct ResultSet {
 /// The answer to one query. The default is a bare DONE, as for a statement with no result.
 pub struct Response {
     pub sets: Vec<ResultSet> = [],
-    /// A statement that fails first, while the batch carries on to `sets`.
+    /// A statement that fails first, while the batch carries on to the rest.
     pub leading_error: Option<tds.ServerMessage> = .None,
     /// Sent after the last row.
     pub trailing: Vec<tds.ServerMessage> = [],
@@ -150,13 +150,15 @@ priv fn answer_within(s: Script, text: str) -> Option<Answer> {
     let best = ""
     for key in s.answers.keys_view() {
         let longer = key.len > best.len || (key.len == best.len && key > best)
-        if key.len > 0 && longer && std.text.contains(text, key) { best = key.clone() }
+        if longer && std.text.contains(text, key) { best = key.clone() }
     }
+    // An empty query is in every text, and so says nothing about this one.
+    if best.is_empty() { return .None }
     s.answers.get_cloned(best)
 }
 
 priv fn nanos_of(d: std.time.Duration) -> u64 {
-    if d.ns > 0 { d.ns.to_u64() } else { 0 }
+    std.num.max(d.ns, 0).to_u64()
 }
 
 priv fn done(status: u16, rows: u64) -> tds.Token {
@@ -179,17 +181,16 @@ priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
     if r.database is .Some(d) { w.push(.EnvChange(.Database { new: d.clone(), old: "" }))? }
     if r.language is .Some(l) { w.push(.EnvChange(.Language { new: l.clone(), old: "" }))? }
     if r.state is .Some(s) { w.push(.SessionState(s.clone()))? }
+    if r.leading_error is .Some(e) {
+        w.push(.Error(e.clone()))?
+        w.push(done(tds.DONE_MORE | tds.DONE_ERROR, 0))?
+    }
     if r.sets.is_empty() {
         for m in r.trailing { w.push(.Info(m.clone()))? }
         w.push(match r.rows_affected {
             .Some(rows) => .Done(tds.Done { status: tds.DONE_COUNT, command: COMMAND_UPDATE, rows }),
             .None => done(0, 0),
         })?
-        return w.into_vec()
-    }
-    if r.leading_error is .Some(e) {
-        w.push(.Error(e.clone()))?
-        w.push(done(tds.DONE_MORE | tds.DONE_ERROR, 0))?
     }
     for i in 0..r.sets.len() {
         let set = r.sets[i]
@@ -204,7 +205,7 @@ priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
         else { for row in set.rows { w.push(.Row(row.clone()))? } }
         if last { for m in r.trailing { w.push(.Info(m.clone()))? } }
         w.push(if set.error is .Some(_) { done(tds.DONE_ERROR, 0) } else { done(more, set.rows.len()) })?
-        if last { break }
+        if set.error is .Some(_) { break }
     }
     w.into_vec()
 }

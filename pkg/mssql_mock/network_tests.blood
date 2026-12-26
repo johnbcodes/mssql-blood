@@ -1,0 +1,589 @@
+/// The server's loop on a network in memory, where everything happens one thing at a time and the
+/// clock goes ahead only while the server sleeps.
+namespace mssql_mock
+
+priv const DOOR: i32 = 999
+priv const FIRST: i32 = 1000
+
+/// What happens next, once the server has nothing left to do.
+priv enum Act {
+    /// Another client. `Turned` is one that was gone before it was let in, or some other failure.
+    Arrives,
+    Turned(i32),
+    Says { line: u64, bytes: Vec<u8> },
+    /// Each client says something, all at the same time.
+    Everyone(Vec<Vec<u8>>),
+    Leaves(u64),
+    /// Reading fails from now on.
+    Snaps(u64),
+    /// The system takes only so many bytes more for this client.
+    Room { line: u64, bytes: u64 },
+    /// Sending fails from now on.
+    Deaf(u64),
+    /// The poller reports trouble with the line, whatever it was asked to watch for.
+    HangsUp(u64),
+    Fails(u64),
+    /// The poller reports something about nobody.
+    Rumour,
+}
+
+priv struct Line {
+    inbox: Vec<u8> = [],
+    left: bool = false,
+    snaps: bool = false,
+    deaf: bool = false,
+    room: Option<u64> = .None,
+    hangup: bool = false,
+    error: bool = false,
+    sent: Vec<u8> = [],
+    token: u64 = 0,
+    watched: bool = false,
+    reads: bool = false,
+    writes: bool = false,
+    closed: bool = false,
+}
+
+priv struct Network {
+    acts: Vec<Act> = [],
+    /// Who waits at the door: 0 for a client, or an error.
+    door: Vec<i32> = [],
+    lines: Vec<Line> = [],
+    /// How long the server slept each time, when nothing came.
+    naps: Vec<u64> = [],
+    now: u64 = 1000,
+    waits: u64 = 0,
+    rumour: bool = false,
+    door_closed: bool = false,
+    poller_closed: bool = false,
+    /// The first thing the server did that it should not.
+    trouble: Option<str> = .None,
+}
+
+priv fn Network.blame(mut n: Network, what: str) { if n.trouble is .None { n.trouble = .Some(what.clone()) } }
+
+priv fn Network.line(mut n: Network, fd: i32, what: str) -> Option<u64> {
+    if fd < FIRST || (fd - FIRST).to_u64() >= n.lines.len() { n.blame("$what on no line"); return .None }
+    let at = (fd - FIRST).to_u64()
+    if n.lines[at].closed { n.blame("$what on a closed line"); return .None }
+    .Some(at)
+}
+
+priv fn Network.happen(mut n: Network, a: Act) {
+    match a {
+        .Arrives => n.door.push(0),
+        .Turned(code) => n.door.push(code),
+        .Says { line, bytes } => n.lines[line].inbox.append_copy(bytes),
+        .Everyone(all) => { for i in 0..all.len() { n.lines[i].inbox.append_copy(all[i]) } }
+        .Leaves(i) => n.lines[i].left = true,
+        .Snaps(i) => n.lines[i].snaps = true,
+        .Room { line, bytes } => n.lines[line].room = .Some(bytes),
+        .Deaf(i) => n.lines[i].deaf = true,
+        .HangsUp(i) => n.lines[i].hangup = true,
+        .Fails(i) => n.lines[i].error = true,
+        .Rumour => n.rumour = true,
+    }
+}
+
+priv fn Network.news(mut n: Network) -> Vec<std.sys.PollEvent> {
+    let out: Vec<std.sys.PollEvent> = []
+    if !n.door.is_empty() { out.push(std.sys.PollEvent { token: .{ raw: LISTENER }, readable: true, writable: false, hangup: false, error: false }) }
+    if n.rumour { n.rumour = false; out.push(std.sys.PollEvent { token: .{ raw: 77 }, readable: true, writable: true, hangup: true, error: true }) }
+    for l in n.lines {
+        if !l.watched { continue }
+        let readable = l.reads && (!l.inbox.is_empty() || l.left || l.snaps)
+        let writable = l.writes && (l.deaf || l.room is .None || (l.room is .Some(k) && k > 0))
+        if readable || writable || l.hangup || l.error { out.push(std.sys.PollEvent { token: .{ raw: l.token }, readable, writable, hangup: l.hangup, error: l.error }) }
+    }
+    out
+}
+
+priv fn unused() -> std.sys.IoError { std.sys.io_of(std.os.EINVAL, "not in this network") }
+
+priv layer Wires(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Net {
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(DOOR) }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 1433 }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let (code, id) = std.sync.Shared.with_mutex<Network, (i32, u64)>(net) { mut n =>
+            let code = n.door.remove(0) ?? std.os.EAGAIN
+            if code == 0 { n.lines.push(Line {}) }
+            (code, n.lines.len())
+        }
+        if code != 0 { fail std.sys.io_of(code, "") }
+        std.os.from_raw(FIRST - 1 + id.to_i32())
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let taken = std.sync.Shared.with_mutex<Network, Option<u64>>(net) { mut n =>
+            let .Some(at) = n.line(raw, "sending") else { return .None }
+            if n.lines[at].deaf { return .None }
+            let count = tx.len() - from
+            if n.lines[at].room is .Some(k) { count = std.num.min(count, k); n.lines[at].room = .Some(k - count) }
+            let part = tx.view_of()[from..from + count].to_vec()
+            n.lines[at].sent.append_copy(part)
+            .Some(count)
+        }
+        let .Some(count) = taken else { fail std.sys.io_of(std.os.EPIPE, "") }
+        if count == 0 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        count
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let (code, part) = std.sync.Shared.with_mutex<Network, (i32, Vec<u8>)>(net) { mut n =>
+            let .Some(at) = n.line(raw, "reading") else { return (std.os.EBADF, []) }
+            if n.lines[at].snaps { return (std.os.ECONNRESET, []) }
+            let count = std.num.min(max, n.lines[at].inbox.len())
+            if count == 0 { return (if n.lines[at].left { 0 } else { std.os.EAGAIN }, []) }
+            let part = n.lines[at].inbox[0..count].to_vec()
+            n.lines[at].inbox = n.lines[at].inbox[count..].to_vec()
+            (0, move part)
+        }
+        if code != 0 { fail std.sys.io_of(code, "") }
+        into.push_bytes(part)
+        part.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
+            if raw == DOOR { if n.door_closed { n.blame("the door closes twice") }; n.door_closed = true; return }
+            if n.line(raw, "closing") is .Some(at) { n.lines[at].closed = true }
+        }
+    }
+
+    // The server has no use for the rest.
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { fail unused() }
+    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail unused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _f: std.sys.NativeFileFd, _o: u64, _n: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
+}
+
+priv layer Watchman(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
+            if fd == DOOR { return }
+            if n.line(fd, "watching") is .Some(at) {
+                if n.lines[at].watched { n.blame("a line is watched twice") }
+                n.lines[at].watched = true
+                n.lines[at].token = t.raw
+                n.lines[at].reads = i.contains(.Readable)
+                n.lines[at].writes = i.contains(.Writable)
+            }
+        }
+    }
+    fn modify(mut _p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
+            if n.line(fd, "watching") is .Some(at) {
+                let (reads, writes) = (i.contains(.Readable), i.contains(.Writable))
+                if !n.lines[at].watched || n.lines[at].token != t.raw { n.blame("a change to what is not watched") }
+                if n.lines[at].reads == reads && n.lines[at].writes == writes { n.blame("a change that changes nothing") }
+                n.lines[at].reads = reads
+                n.lines[at].writes = writes
+            }
+        }
+    }
+    fn deregister(mut _p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Network, ()>(net) { mut n => if n.line(fd, "looking away") is .Some(at) { n.lines[at].watched = false } }
+    }
+    /// Fails once the story is over, which ends the server.
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, t: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let (over, news) = std.sync.Shared.with_mutex<Network, (bool, Vec<std.sys.PollEvent>)>(net) { mut n =>
+            n.waits += 1
+            if n.waits > 1000 { n.blame("the server never rests"); return (true, []) }
+            while true {
+                let news = n.news()
+                if !news.is_empty() { return (false, move news) }
+                if t is .Some(ns) { n.naps.push(ns); n.now += ns; return (false, []) }
+                if n.acts.is_empty() { return (true, []) }
+                let a = n.acts.remove(0) ?? Act.Rumour
+                n.happen(a)
+            }
+            (true, [])
+        }
+        if over { fail std.sys.io_of(std.os.EIO, "the end") }
+        out.append_copy(news)
+        out.len()
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { std.sync.Shared.with_mutex<Network, ()>(net) { mut n => n.poller_closed = true } }
+}
+
+priv layer Hours(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<Network, u64>(net) { mut n => n.now } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sync.Shared.with_mutex<Network, ()>(net) { mut n => n.now += d.ns.to_u64() } }
+}
+
+priv fn sink(move net: std.sync.Shared<std.sync.Mutex<Network>>) { std.sync.Shared.release_mutex_with<Network>(move net) { move _n => () } }
+
+/// Runs a server until the network's story is over, and says why it stopped.
+priv fn live(net: std.sync.Shared<std.sync.Mutex<Network>>, security: Security, state: std.sync.Mutex<State>) -> str needs { ossl.Native } fails { ServerError } {
+    provide { Wires(net), Watchman(net), Hours(net) } {
+        let server = Server.open(.localhost(0), security)?
+        defer server.close()
+        assert server.port == 1433
+        try { server.run(state)?; "" } catch { std.sys.IoError { path, .. } => path.clone() }
+    }
+}
+
+/// Lets a server live through all this, and returns what the network and the server remember.
+priv fn play(script: Script, acts: [Act]) -> (Network, State, str) needs { ossl.Native } fails { ServerError } { play_with(.Plain, script, acts)? }
+
+priv fn play_with(security: Security, script: Script, acts: [Act]) -> (Network, State, str) needs { ossl.Native } fails { ServerError } {
+    let net = std.sync.Shared.new_mutex<Network>(Network { acts: acts.to_vec() })
+    let state = std.sync.Mutex.new(State.from_script(script.clone()))
+    let end: Result<str, ServerError> = try live(net, security, state)
+    let n = std.sync.Shared.with_mutex<Network, Network>(net) { mut n => n.clone() }
+    sink(move net)
+    let after = std.sync.Mutex.into_inner(move state)
+    assert n.trouble is .None && n.door_closed && n.poller_closed
+    for l in n.lines { assert l.closed }
+    (n, move after, move end?)
+}
+
+priv fn packet(kind: tds.PacketType, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    tds.write_message(mut out, kind, body, PACKET_SIZE, .Keep)
+    out.into_vec()
+}
+
+/// All that a client says to get in.
+priv fn entry() -> Vec<u8> fails { tds.Error } {
+    let hello = std.bytes.Bytes.new()
+    tds.Prelogin {}.write(mut hello)?
+    let out = packet(.Prelogin, hello.view_of())
+    out.append_copy(packet(.Login7, login_body([])?))
+    out
+}
+
+priv fn batch(sql: str) -> Vec<u8> { packet(.SqlBatch, sql_body(sql)) }
+
+/// The answers a client got, after the one to its PRELOGIN.
+priv fn answers(l: Line) -> Vec<Vec<tds.Token>> fails { tds.Error } {
+    let r = tds.MessageReader.new(MAX_MESSAGE)
+    r.push(l.sent)
+    let out: Vec<Vec<tds.Token>> = []
+    let _ = r.next()?
+    while r.next()? is .Some(m) { out.push(read_back(m.body)?) }
+    assert r.is_idle()
+    out
+}
+
+test "clients come, ask and leave" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        let (n, state, end) = play(script, [
+            .Arrives, .Turned(std.os.EAGAIN), .Turned(std.os.ECONNABORTED), .Arrives, .Says { line: 1, bytes: entry()? }, .Says { line: 0, bytes: entry()? }, .Rumour,
+            .Says { line: 0, bytes: batch("SELECT 1") }, .Leaves(0), .Says { line: 1, bytes: batch("x") }, .Arrives, .Says { line: 2, bytes: entry()?[0..10].to_vec() },
+        ])?
+        assert end == "the end"
+        assert n.naps.is_empty()
+        assert answers(n.lines[0])?.len() == 2
+        assert answers(n.lines[1])?[1] == [done(0, 0)]
+        assert n.lines[2].sent.len() == 0
+        // In the order of their logins, but numbered as they were let in.
+        assert state.connections.len() == 2 && state.connections[0].id == 1 && state.connections[1].id == 0
+        assert !state.connections[0].closed && state.connections[1].closed
+        assert state.connection(0) is .Some(c) && c.id == 0 && c.closed && state.connection(1) is .Some(d) && d.id == 1 && !d.closed && state.connection(2) is .None
+        // Other trouble at the door is the end of it.
+        let (_, _, why) = play(script, [.Turned(std.os.EMFILE), .Arrives])?
+        assert why != "the end"
+    }
+}
+
+test "a client that takes its answer in pieces" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        let bye = Response.affected(3)
+        bye.close = true
+        script.on("bye", bye)?
+        let whole = play(script, [.Arrives, .Says { line: 0, bytes: entry()? }])?.0.lines[0].sent.len()
+        // The last byte comes, too, with nothing else going on.
+        let (one, _, _) = play(script, [.Arrives, .Room { line: 0, bytes: whole - 1 }, .Says { line: 0, bytes: entry()? }, .Room { line: 0, bytes: 1 }])?
+        assert one.lines[0].sent.len() == whole
+        for last in ["SELECT 1", "bye"] {
+            // One byte is left over at first, and the client goes on talking meanwhile.
+            let (n, state, _) = play(script, [
+                .Arrives, .Room { line: 0, bytes: whole - 1 }, .Says { line: 0, bytes: entry()? }, .Says { line: 0, bytes: batch("x") }, .Room { line: 0, bytes: 3 },
+                .Says { line: 0, bytes: batch(last) }, .Says { line: 0, bytes: batch("x") }, .Room { line: 0, bytes: 4 }, .Room { line: 0, bytes: 5 }, .Room { line: 0, bytes: 1000 }, .Says { line: 0, bytes: batch("x") },
+            ])?
+            let got = answers(n.lines[0])?
+            assert got[1] == [done(0, 0)] && got.len() == (if last == "bye" { 3 } else { 5 }) && state.connections[0].closed == (last == "bye")
+        }
+    }
+}
+
+test "clients that break off" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        let bye = Response.affected(3)
+        bye.close = true
+        script.on("bye", bye)?
+        let stuck: Vec<Act> = [.Arrives, .Says { line: 0, bytes: entry()? }, .Room { line: 0, bytes: 5 }, .Says { line: 0, bytes: batch("bye") }]
+        // However it happens, the server lets go of the line, even with something left to send.
+        for how in [Act.HangsUp(0), .Fails(0), .Deaf(0)] {
+            let acts = stuck.clone()
+            acts.push(how.clone())
+            let (n, state, _) = play(script, acts)?
+            assert state.connections[0].closed && n.lines[0].sent.len() > 5
+        }
+        for how in [Act.Leaves(0), .Snaps(0)] {
+            let (_, state, _) = play(script, [.Arrives, .Says { line: 0, bytes: entry()? }, how.clone()])?
+            assert state.connections[0].closed
+        }
+        // The others stay.
+        let (_, two, _) = play(script, [.Arrives, .Arrives, .Says { line: 0, bytes: entry()? }, .Says { line: 1, bytes: entry()? }, .Leaves(1)])?
+        assert !two.connections[0].closed && two.connections[1].closed
+        // One who is deaf already is noticed when there is something to say.
+        let (n, state, _) = play(script, [.Arrives, .Says { line: 0, bytes: entry()? }, .Deaf(0), .Says { line: 0, bytes: batch("x") }])?
+        assert state.connections[0].closed && answers(n.lines[0])?.len() == 1
+    }
+}
+
+test "clients that make no sense" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        let get = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
+        // Not packets at all, not a PRELOGIN, and a message that is not for servers.
+        let sspi = packet(.Sspi, [1])
+        for (first, rude) in [(false, get.clone()), (false, batch("x")), (true, move sspi), (true, move get)] {
+            let acts: Vec<Act> = [.Arrives]
+            if first { acts.push(.Says { line: 0, bytes: entry()? }) }
+            acts.push(.Says { line: 0, bytes: rude.clone() })
+            acts.push(.Says { line: 0, bytes: [0] })
+            let (n, state, _) = play(script, acts)?
+            // The line is closed at once, so that nobody reads the last byte.
+            assert n.lines[0].inbox.len() == 1 && state.connections.len() == (if first { 1 } else { 0 })
+            if first { assert state.connections[0].closed && answers(n.lines[0])?.len() == 1 } else { assert n.lines[0].sent.is_empty() }
+        }
+    }
+}
+
+test "nothing counts after what made no sense" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        let both = packet(.Sspi, [1])
+        both.append_copy(batch("SELECT 1"))
+        // The client is slow, so it is still there for a while.
+        let (n, state, _) = play(script, [
+            .Arrives, .Says { line: 0, bytes: entry()? }, .Room { line: 0, bytes: 5 }, .Says { line: 0, bytes: batch("x") }, .Says { line: 0, bytes: move both },
+            .Room { line: 0, bytes: 5 }, .Room { line: 0, bytes: 1000 },
+        ])?
+        assert answers(n.lines[0])?.len() == 2 && state.connections[0].closed && state.connections[0].requests.len() == 1
+        // With TLS, the client is told what is wrong: here, that its first message is empty.
+        let (t, _, _) = play_with(.Strict(identity()), script, [.Arrives, .Says { line: 0, bytes: [22, 3, 1, 0, 4, 1, 0, 0, 0] }, .Says { line: 0, bytes: [0] }])?
+        assert t.lines[0].inbox.len() == 1 && t.lines[0].sent.len() == 7 && t.lines[0].sent[0] == 21
+    }
+}
+
+test "the server sleeps until the next answer is due" {
+    provide { ossl.Native } {
+        let script = Script.new()?
+        for (sql, ns) in [("slow", 300u64), ("slower", 500), ("quick", 100)] {
+            let r = Response.affected(1)
+            r.delay = std.time.nanos(ns)
+            script.on(sql, r)?
+        }
+        let acts: Vec<Act> = [.Arrives, .Arrives, .Arrives]
+        for i in 0..3 { acts.push(.Says { line: i, bytes: entry()? }) }
+        let together = acts.clone()
+        together.push(.Says { line: 0, bytes: batch("slow") })
+        let (n, _, _) = play(script, together)?
+        assert n.naps == [300] && answers(n.lines[0])?.len() == 2
+        for order in [["slow", "slower", "quick"], ["quick", "slow", "slower"], ["slower", "quick", "slow"]] {
+            let all = acts.clone()
+            all.push(.Everyone([batch(order[i]) for i in 0..3]))
+            let (n, _, _) = play(script, all)?
+            assert n.naps == [100, 200, 200]
+            for l in n.lines { assert answers(l)?.len() == 2 }
+        }
+    }
+}
+
+test "what the poller is asked" {
+    let (r, w, both) = (interest_in(READS), interest_in(WRITES), interest_in(READS | WRITES))
+    assert r.contains(.Readable) && !r.contains(.Writable) && !w.contains(.Readable) && w.contains(.Writable) && both.contains(.Readable) && both.contains(.Writable)
+}
+
+/// A client with TLS, as the server sees it. Its line is the network's first.
+priv fn caller(s: Server, phase: Phase) -> Client needs { ossl.Native } fails { std.sys.IoError } {
+    Client {
+        fd: std.os.from_raw(FIRST), tls: open_tls(s)?, phase, wrapped: .new(65536), session: .new(0, true), tx: std.bytes.Bytes.new(), watched: READS,
+    }
+}
+
+/// Passes on what the server has to send, out of its packets if it is `wrapped`.
+priv fn hand_over(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+    if wrapped {
+        let m = tds.MessageReader.new(65536)
+        m.push(c.tx.view_of())
+        while m.next()? is .Some(got) { assert got.kind == .Prelogin; t.feed(got.body)? }
+    } else { t.feed(c.tx.view_of())? }
+    c.tx.clear()
+}
+
+priv fn records_of(t: ossl.Tls) -> Vec<u8> needs { ossl.Native } {
+    let out = std.bytes.Bytes.new()
+    t.drain(mut out)
+    out.into_vec()
+}
+
+/// Finishes the handshake.
+priv fn shake_hands(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+    for _i in 0..6 {
+        let ready = t.handshake()?
+        let records = records_of(t)
+        if !records.is_empty() { take_bytes(mut c, if wrapped { packet(.Prelogin, records) } else { records })? }
+        hand_over(mut c, t, wrapped)?
+        if ready && c.phase == .Open { return }
+    }
+    fail tds.Error.Protocol("the handshake never ended")
+}
+
+test "TLS that comes in pieces" {
+    provide { ossl.Native } {
+        let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}, Line {}] })
+        defer sink(move net)
+        provide { Wires(net) } {
+            let server = Server.open(.localhost(0), .Tls(identity()))?
+            defer server.close()
+            let config = ossl.Config.client(.Anyone, ossl.Limits {})?
+            defer config.close()
+            let t = config.open("")?
+            defer t.close()
+            let state = State.new()?
+            let c = caller(server, .Greeting)?
+            defer drop_client(move c)
+            // The greeting comes first, and TLS only once it has been answered.
+            let hello = std.bytes.Bytes.new()
+            tds.Prelogin {}.write(mut hello)?
+            let greeting = packet(.Prelogin, hello.view_of())
+            take_bytes(mut c, greeting[0..10])?
+            advance(mut c, mut state, 0)?
+            assert c.phase == .Greeting && c.tx.len() == 0
+            take_bytes(mut c, greeting[10..])?
+            advance(mut c, mut state, 0)?
+            assert c.phase == .WrappedHandshake && c.tx.len() > 0 && state.connections.is_empty()
+            c.tx.clear()
+            // Half a record is nothing to answer yet.
+            let _ = t.handshake()?
+            let first = records_of(t)
+            take_bytes(mut c, packet(.Prelogin, first[0..50]))?
+            assert c.tx.len() == 0 && c.phase == .WrappedHandshake
+            take_bytes(mut c, packet(.Prelogin, first[50..]))?
+            hand_over(mut c, t, true)?
+            shake_hands(mut c, t, true)?
+            assert t.version() == "TLSv1.2" && !c.half_closed
+            t.shutdown()
+            take_bytes(mut c, records_of(t))?
+            assert c.half_closed && !c.finished
+            advance(mut c, mut state, 0)?
+            assert c.finished
+        }
+    }
+}
+
+test "a handshake in the wrong packets" {
+    provide { ossl.Native } {
+        let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
+        defer sink(move net)
+        provide { Wires(net) } {
+            let server = Server.open(.localhost(0), .Tls(identity()))?
+            defer server.close()
+            let config = ossl.Config.client(.Anyone, ossl.Limits {})?
+            defer config.close()
+            let t = config.open("")?
+            defer t.close()
+            let c = caller(server, .WrappedHandshake)?
+            defer drop_client(move c)
+            let _ = t.handshake()?
+            let taken = try { take_bytes(mut c, packet(.SqlBatch, records_of(t)))?; true } catch { _ => false }
+            assert !taken && c.tx.len() == 0
+        }
+    }
+}
+
+test "strict TLS from the first byte to the last" {
+    provide { ossl.Native } {
+        let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
+        defer sink(move net)
+        provide { Wires(net) } {
+            let server = Server.open(.localhost(0), .Strict(identity()))?
+            defer server.close()
+            let config = ossl.Config.client(.Anyone, ossl.Limits { alpn: [tds.TDS_8_ALPN] })?
+            defer config.close()
+            let t = config.open("")?
+            defer t.close()
+            let state = State.new()?
+            let bye = Response.affected(3)
+            bye.close = true
+            state.script.on("bye", bye)?
+            let c = caller(server, .Handshake)?
+            defer drop_client(move c)
+            shake_hands(mut c, t, false)?
+            assert t.version() == "TLSv1.3" && t.alpn() == .Some(tds.TDS_8_ALPN)
+            let got = std.bytes.Bytes.new()
+            for (say, more) in [(entry()?, true), (batch("bye"), false)] {
+                t.write(say)?
+                take_bytes(mut c, records_of(t))?
+                advance(mut c, mut state, 0)?
+                hand_over(mut c, t, false)?
+                // The server says goodbye with its last answer, so that the client knows this is all.
+                assert t.read(mut got)? == more && c.finished == !more
+            }
+            assert got.len() > 0
+        }
+    }
+}
+
+test "what is remembered of a client" {
+    provide { ossl.Native } {
+        let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
+        defer sink(move net)
+        provide { Wires(net) } {
+            let server = Server.open(.localhost(0), .Plain)?
+            defer server.close()
+            let state = State.new()?
+            let c = caller(server, .Open)?
+            defer drop_client(move c)
+            take_bytes(mut c, entry()?)?
+            advance(mut c, mut state, 0)?
+            assert state.connections.len() == 1
+            // Nothing new, so nothing to write down.
+            state.connections = []
+            advance(mut c, mut state, 0)?
+            assert state.connections.is_empty()
+            take_bytes(mut c, batch("x"))?
+            advance(mut c, mut state, 0)?
+            assert state.connections.len() == 1 && state.connections[0].requests.len() == 1
+        }
+    }
+}
+
+/// A clock by which the server starts listening while others sleep: on the port that is the number
+/// of microseconds they wanted to.
+priv layer Alarm(state: std.sync.Mutex<State>): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { state.with { mut s => s.port = .Some((d.ns / 1000).to_u16()) } }
+}
+
+priv fn wait_for(state: std.sync.Mutex<State>) -> u16 fails { ServerError } { provide { Alarm(state) } { port_of(state)? } }
+
+test "waiting for the server does not keep the machine busy" {
+    let state = std.sync.Mutex.new(State.new()?)
+    defer let_go(move state)
+    assert wait_for(state)? == 1000
+}

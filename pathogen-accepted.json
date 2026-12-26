@@ -225,6 +225,150 @@
       "key": "c62b951484e6529009e1c2584c2e92b2"
     },
     {
+      "file": "pkg/mssql_mock/script.blood",
+      "mutator": "EqualityOperator",
+      "before": "let longer = key.len > best.len || (key.len == best.len && key > best)",
+      "after": "let longer = key.len > best.len || (key.len == best.len && key >= best)",
+      "reason": "the two compared are never equal, or then it does not matter which is taken",
+      "key": "23e265325453e553284a69fd9038db62"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => fail .Io(e) }",
+      "after": "let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 129 })? } catch { e => fail .Io(e) }",
+      "reason": "changes only how much at a time",
+      "key": "1c4643afa5d99cadacb76ef2c859c35e"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "fd: move fd, tls: move tls, phase, wrapped: .new(1024 * 1024), session: .new(id, s.tls is .Some(_)),",
+      "after": "fd: move fd, tls: move tls, phase, wrapped: .new(1024 * 1025), session: .new(id, s.tls is .Some(_)),",
+      "reason": "changes only how much at a time",
+      "key": "b7f06e2289d6b583c64d4948b782b6d7"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "fd: move fd, tls: move tls, phase, wrapped: .new(1024 * 1024), session: .new(id, s.tls is .Some(_)),",
+      "after": "fd: move fd, tls: move tls, phase, wrapped: .new(1025 * 1024), session: .new(id, s.tls is .Some(_)),",
+      "reason": "changes only how much at a time",
+      "key": "c0ba240a31272cfdf6439d8e037a8732"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let n = try { std.sys.Net.recv_upto(c.fd, mut buf, 65536)? } catch {",
+      "after": "let n = try { std.sys.Net.recv_upto(c.fd, mut buf, 65537)? } catch {",
+      "reason": "changes only how much at a time",
+      "key": "dfc47b50831e68a847a0b9f01f9bd8a1"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "EqualityOperator",
+      "before": "if next is .None || (next is .Some(n) && wait < n) { next = .Some(wait) }",
+      "after": "if next is .None || (next is .Some(n) && wait <= n) { next = .Some(wait) }",
+      "reason": "the two compared are never equal, or then it does not matter which is taken",
+      "key": "bbd04f9a9600cc88fbdb773075bb2300"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if c.phase != .Open {",
+      "after": "if true {",
+      "reason": "a finished handshake stays finished when it is asked again; TLS never has just one byte to say",
+      "key": "2b9eea2de173067e989f647c1b68cac9"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if out.len() > 0 && wrap { tds.write_message(mut c.tx, .Prelogin, out.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }",
+      "after": "if out.len() > 1 && wrap { tds.write_message(mut c.tx, .Prelogin, out.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }",
+      "reason": "a finished handshake stays finished when it is asked again; TLS never has just one byte to say",
+      "key": "f9f821143764ae167ff313983afff1ac"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "LogicalOperand",
+      "before": "if c.phase == .Greeting && c.session.greeted { c.phase = .WrappedHandshake }",
+      "after": "if c.session.greeted { c.phase = .WrappedHandshake }",
+      "reason": "without TLS nobody looks at the phase, and with TLS 8.0 it is Open long before a PRELOGIN; a server's TLS does not use the name it is given",
+      "key": "141ceb73b384ec7829745a222f37d875"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "ConditionalExpression",
+      "before": "let phase: Phase = if s.tls is .None { .Open } else if s.strict { .Handshake } else { .Greeting }",
+      "after": "let phase: Phase = if false { .Open } else if s.strict { .Handshake } else { .Greeting }",
+      "reason": "without TLS nobody looks at the phase, and with TLS 8.0 it is Open long before a PRELOGIN; a server's TLS does not use the name it is given",
+      "key": "1c11fc45500bb8107edd0c998d7f8c7a"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "StringLiteral",
+      "before": "try { .Some(config.open(\"\")?) } catch { ossl.Error { message } => fail std.sys.IoError { kind: .Invalid, path: message.clone() } }",
+      "after": "try { .Some(config.open(\"pathogen was here\")?) } catch { ossl.Error { message } => fail std.sys.IoError { kind: .Invalid, path: message.clone() } }",
+      "reason": "without TLS nobody looks at the phase, and with TLS 8.0 it is Open long before a PRELOGIN; a server's TLS does not use the name it is given",
+      "key": "b3834825d04cfc90e8d4f107fee6beb8"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "BitwiseOperator",
+      "before": "let wanted = if clients[i].finished { WRITES } else if clients[i].tx.len() > 0 { READS | WRITES } else { READS }",
+      "after": "let wanted = if clients[i].finished { WRITES } else if clients[i].tx.len() > 0 { READS & WRITES } else { READS }",
+      "reason": "a client that is gone is dropped right after, and gets nothing; READS & WRITES is 0, which interest_in takes for both",
+      "key": "7d4be397ebabe83556b34cdfc70dc663"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "LogicalOperand",
+      "before": "if !clients[i].finished && !clients[i].gone {",
+      "after": "if !clients[i].finished {",
+      "reason": "a client that is gone is dropped right after, and gets nothing; READS & WRITES is 0, which interest_in takes for both",
+      "key": "e2110018d09aff29e4b7c7e3db937ba5"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const MAX_MESSAGE: u64 = 256 * 1024 * 1024",
+      "after": "priv const MAX_MESSAGE: u64 = 256 * 1024 * 1025",
+      "reason": "changes only how much at a time",
+      "key": "247c371a47cfaec792fe54670642f730"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const MAX_MESSAGE: u64 = 256 * 1024 * 1024",
+      "after": "priv const MAX_MESSAGE: u64 = 257 * 1024 * 1024",
+      "reason": "changes only how much at a time",
+      "key": "34f1cd84fd455c9476cd99f4a5fcc72a"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const MAX_MESSAGE: u64 = 256 * 1024 * 1024",
+      "after": "priv const MAX_MESSAGE: u64 = 256 * 1025 * 1024",
+      "reason": "changes only how much at a time",
+      "key": "4896e6f3e7f4de254594afd88fb1277b"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
+      "before": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,",
+      "after": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 1, next_packet: 1, running: false,",
+      "reason": "a value to start with that is set before anybody looks at it",
+      "key": "3915ceccead058c2c4d132c9582d5cb4"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "BooleanLiteral",
+      "before": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,",
+      "after": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: true,",
+      "reason": "a value to start with that is set before anybody looks at it",
+      "key": "e100bad092ddd5005fed2d915724c5b7"
+    },
+    {
       "file": "pkg/tds/bulk.blood",
       "mutator": "StringLiteral",
       "before": "put_b_varchar(mut out, c.name, \"a column name\")?",

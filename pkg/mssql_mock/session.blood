@@ -51,7 +51,6 @@ pub fn Connection.is_recovery(c: Connection) -> bool {
 
 /// The lost session that the login wants to continue: how it began, and what changed since.
 pub fn Connection.lost_session(c: Connection) -> Option<(tds.SessionData, tds.SessionData)> {
-    if !c.is_recovery() { return .None }
     let .Some(f) = c.login.feature(tds.FEATURE_SESSION_RECOVERY) else { return .None }
     match move (try f.lost_session()) { .Ok(both) => .Some(move both), .Err(_) => .None }
 }
@@ -68,12 +67,12 @@ pub fn Connection.fed_auth_workflow(c: Connection) -> Option<u8> {
     if f.data.len() >= 2 && fed_auth_library(f.data) == tds.FED_AUTH_ADAL { .Some(f.data[1]) } else { .None }
 }
 
-priv fn fed_auth_library(data: [u8]) -> u8 { if data.is_empty() { 0 } else { (data[0] >> 1) & 3 } }
+priv fn fed_auth_library(data: [u8]) -> u8 { (data[0] >> 1) & 3 }
 
 /// The token inside the login, if the client already had one.
 priv fn inline_token(login: tds.Login) -> Option<Vec<u8>> {
     let .Some(f) = login.feature(tds.FEATURE_FED_AUTH) else { return .None }
-    if fed_auth_library(f.data) != tds.FED_AUTH_SECURITY_TOKEN || f.data.len() < 5 { return .None }
+    if f.data.len() < 5 || fed_auth_library(f.data) != tds.FED_AUTH_SECURITY_TOKEN { return .None }
     let len: u64 = 0
     for i in 1..5 { len = len | (f.data[i].to_u64() << ((i - 1) * 8)) }
     if len > f.data.len() - 5 { return .None }

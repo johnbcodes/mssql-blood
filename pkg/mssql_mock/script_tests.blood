@@ -1,0 +1,89 @@
+/// Answers put into tokens, and which of them a request gets.
+namespace mssql_mock
+
+/// The tokens of an answer, as a client would read them.
+priv fn read_back(bytes: [u8]) -> Vec<tds.Token> fails { tds.Error } {
+    let r = tds.TokenReader.new()
+    r.push(bytes)
+    let out: Vec<tds.Token> = []
+    while r.next()? is .Some(t) { out.push(move t) }
+    r.finish()?
+    out
+}
+
+priv fn note(text: str) -> tds.ServerMessage { tds.ServerMessage { number: 5701, message: text.clone() } }
+
+test "a query that a client probes with" {
+    let script = Script.new()?
+    let .Some(one) = script.answers.get_cloned("SELECT 1") else { fail tds.Error.Protocol("no answer") }
+    assert read_back(one.tokens)? == [.Columns([tds.Column { info: .int(4) }]), .Row([.Int(1)]), done(0, 1)] && one.delay == 0 && !one.close
+    let .Some(three) = script.answers.get_cloned("SELECT CAST(1 AS BIGINT), 2, 3") else { fail tds.Error.Protocol("no answer") }
+    assert read_back(three.tokens)?[0] == .Columns([tds.Column { info: .int(8) }, tds.Column { info: .int(4) }, tds.Column { info: .int(4) }])
+    assert read_back(three.tokens)?[1..].to_vec() == [.Row([.BigInt(1), .Int(2), .Int(3)]), done(0, 1)]
+}
+
+test "answers without rows" {
+    assert read_back(response_tokens(Response {})?)? == [done(0, 0)]
+    assert read_back(response_tokens(Response { trailing: [note("a"), note("b")], rows_affected: .Some(7) })?)? == [
+        .Info(note("a")), .Info(note("b")), .Done(tds.Done { status: tds.DONE_COUNT, command: 0xC5, rows: 7 }),
+    ]
+    let moved = Response { database: .Some("shop"), language: .Some("Deutsch"), state: .Some(tds.SessionState { sequence: 3, recoverable: true, states: [(9, [1, 2])] }) }
+    assert read_back(response_tokens(moved)?)? == [
+        .EnvChange(.Database { new: "shop", old: "" }), .EnvChange(.Language { new: "Deutsch", old: "" }),
+        .SessionState(tds.SessionState { sequence: 3, recoverable: true, states: [(9, [1, 2])] }), done(0, 0),
+    ]
+    // The batch goes on, though it has nothing more to give than a count.
+    let half = Response.affected(2)
+    half.leading_error = .Some(error_message(1, 16, "first"))
+    assert read_back(response_tokens(half)?)? == [
+        .Error(error_message(1, 16, "first")), done(tds.DONE_MORE | tds.DONE_ERROR, 0), .Done(tds.Done { status: tds.DONE_COUNT, command: 0xC5, rows: 2 }),
+    ]
+    let failed = tds.ServerMessage { number: 208, severity: 16, state: 1, message: "no such table", line: 1 }
+    assert error_message(208, 16, "no such table") == failed
+    assert read_back(response_tokens(Response.error(208, 16, "no such table"))?)? == [.Error(move failed), done(tds.DONE_ERROR, 0)]
+    // The numbers that SQL Server gives SELECT, UPDATE and BULK INSERT.
+    assert done(tds.DONE_MORE, 4) == .Done(tds.Done { status: tds.DONE_MORE, command: 0xC1, rows: 4 }) && COMMAND_BULK == 0xF0
+}
+
+test "several results, with all that may come between" {
+    let int: Vec<tds.Column> = [tds.Column { info: .int(4) }]
+    // A token that a client is to skip or refuse, here an ORDER.
+    let first = ResultSet { columns: int.clone(), rows: [[.Int(1)], [.Int(2)]], messages: [note("a")], after_columns: [0xA9, 2, 0, 1, 0] }
+    let r = Response { sets: [move first, ResultSet { columns: int.clone(), rows: [[.Int(3)]] }], trailing: [note("b")] }
+    assert read_back(response_tokens(r)?)? == [
+        .Columns(int.clone()), .Order([1]), .Info(note("a")), .Row([.Int(1)]), .Row([.Int(2)]), done(tds.DONE_MORE, 2),
+        .Columns(int.clone()), .Row([.Int(3)]), .Info(note("b")), done(0, 1),
+    ]
+}
+
+/// The count that an answer reports, or 0 without one.
+priv fn count_in(a: Option<Answer>) -> u64 fails { tds.Error } {
+    if a is .Some(x) && read_back(x.tokens)?[0] is .Done(d) { d.rows } else { 0 }
+}
+
+test "a query in the text of a procedure call" {
+    let script = Script.new()?
+    script.forget("SELECT 1")
+    script.forget("SELECT CAST(1 AS BIGINT), 2, 3")
+    script.on("  ", Response.affected(1))?
+    // An empty query is in every text.
+    assert answer_within(script, "SELECT AB") is .None
+    // The longest counts, or the last in the alphabet of those that are as long.
+    for (sql, n) in [("B", 2u64), ("AB", 3), ("SE", 4), ("CT", 5)] { script.on(sql, Response.affected(n))? }
+    assert count_in(answer_within(script, "B"))? == 2 && count_in(answer_within(script, "AB"))? == 3 && count_in(answer_within(script, "SELECT AB"))? == 4
+    assert count_in(answer_within(script, "CT AB"))? == 5 && count_in(answer_within(script, "X"))? == 0
+    assert count_in(script.answers.get_cloned(key_of("\n ab ")))? == 3
+}
+
+test "the order in which queries were given does not matter" {
+    let queries: Vec<(str, u64)> = [("B", 2), ("AB", 3), ("CT", 5)]
+    for backwards in [false, true] {
+        let script = Script.new()?
+        for i in 0..3 { let (sql, n) = queries[if backwards { 2 - i } else { i }]; script.on(sql, Response.affected(n))? }
+        assert count_in(answer_within(script, "AB"))? == 3 && count_in(answer_within(script, "AB CT"))? == 5
+    }
+}
+
+test "how long an answer takes" {
+    assert nanos_of(std.time.nanos(1)) == 1 && nanos_of(std.time.nanos(0)) == 0 && nanos_of(std.time.Duration { ns: -1 }) == 0
+}
