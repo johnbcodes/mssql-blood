@@ -212,6 +212,14 @@ blood test
 - Connecting to `localhost` takes about 2 seconds longer if the server listens only on IPv4, because Windows tries IPv6 first. Use `127.0.0.1` for such a server.
 - `ossl.Trust.System`, the default, means the certificate store of Windows. Windows fetches some trusted roots only when they are first needed, which OpenSSL does not ask it to do, so a valid certificate from a less common authority may be refused.
 
+### Continuous integration
+
+GitHub checks every pull request and every push to `main`: `blood check` and `blood test` on Linux, macOS and Windows, and on Linux also the live tests, the memory checks and 20 seconds of fuzzing per target. Pull requests get warnings on changed lines that no test would miss.
+
+On Tuesdays and Fridays, `.github/workflows/deep.yml` fuzzes each target for 15 minutes and runs the mutation tests. They stop after a number of changes, and the next run goes on from there. [zizmor](https://docs.zizmor.sh) looks for security holes in the workflows. To check them yourself, run `zizmor --persona pedantic .`
+
+To use a new version of Blood, see `.github/actions/setup-blood/action.yml`.
+
 ### Fuzzing
 
 ```sh
@@ -219,6 +227,7 @@ fuzz/run.sh list                # names the targets
 fuzz/run.sh tds_client 300      # fuzzes one of them for 5 minutes
 fuzz/run.sh all                 # fuzzes each for a minute
 fuzz/run.sh tds_client FILE     # runs an input again
+fuzz/run.sh shrink              # drops inputs that reach nothing new
 ```
 
 The targets follow those of mssql-rs and start from its seeds, which are the unchanged `fuzz/corpus-*.tar.gz`, and from messages of our own. A server in memory takes the place of the network. An input that ends the program is saved in `fuzz/artifacts`; once fixed, it belongs in `fuzz/fuzz_tests.blood`.

@@ -1,0 +1,66 @@
+name: Set up Blood
+description: Installs the version of Blood named in SHA256SUMS.txt, if the download matches it, and fetches the packages
+# To update: copy the new release's lines into SHA256SUMS.txt, and set installer-commit to its tag's commit.
+
+inputs:
+  installer-commit:
+    description: The commit of anomalyco/blood to take the installer from
+    default: f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+  sanitizers:
+    description: Whether to install what Clang 18 needs for sanitizers and fuzzing, on Linux. The job sets BLOOD_CC.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        COMMIT: ${{ inputs.installer-commit }}
+      run: | # zizmor: ignore[github-env] adds only a fixed folder, and no workflow here has a dangerous trigger
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+        Linux-X64) platform=linux-x86_64 ;;
+        macOS-ARM64) platform=macos-arm64 ;;
+        *) echo "::error::SHA256SUMS.txt has no Blood for $RUNNER_OS on $RUNNER_ARCH"; exit 1 ;;
+        esac
+        sums=$GITHUB_ACTION_PATH/SHA256SUMS.txt
+        archive=$(awk -v end="-$platform.tar.gz" 'index($2, end) { print $2 }' "$sums")
+        version=${archive#blood-} version=${version%"-$platform.tar.gz"}
+        work=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
+        cd "$work"
+        curl -sSfL --retry 3 -o install.sh "https://raw.githubusercontent.com/anomalyco/blood/$COMMIT/tools/install/install.sh"
+        curl -sSfL --retry 3 -O "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+        sh install.sh --version "$version" --archive "$archive" --checksums "$sums"
+        rm -r -- "$work"
+        echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+
+    - name: Install Blood
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        COMMIT: ${{ inputs.installer-commit }}
+      run: | # zizmor: ignore[github-env] adds only a fixed folder, and no workflow here has a dangerous trigger
+        $sums = "$env:GITHUB_ACTION_PATH\SHA256SUMS.txt"
+        $archive = (Select-String -Path $sums -Pattern 'blood-(.+)-windows-x86_64\.zip$').Matches[0]
+        $version = $archive.Groups[1].Value
+        $work = New-Item -ItemType Directory "$env:RUNNER_TEMP\blood-install"
+        $get = @{ MaximumRetryCount = 3; RetryIntervalSec = 5 }
+        Invoke-WebRequest @get "https://raw.githubusercontent.com/anomalyco/blood/$env:COMMIT/tools/install/install.ps1" -OutFile "$work\install.ps1"
+        Invoke-WebRequest @get "https://github.com/anomalyco/blood/releases/download/v$version/$($archive.Value)" -OutFile "$work\$($archive.Value)"
+        pwsh -File "$work\install.ps1" -ArchivePath "$work\$($archive.Value)" -ChecksumsPath $sums -NoPathUpdate
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+    - name: Install Clang's sanitizers and libFuzzer
+      if: inputs.sanitizers == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends libclang-rt-18-dev
+
+    - name: Fetch packages
+      shell: bash
+      run: |
+        blood --version
+        blood pkg fetch

@@ -1,0 +1,26 @@
+name: Set up Pathogen
+description: Builds Pathogen, which has no binaries to download. Needs setup-blood.
+
+inputs:
+  commit:
+    description: The commit of drj613/pathogen to build
+    default: 70c290036ad5e35118f796083cf0e4dc96bc1e93 # v0.3.2
+
+runs:
+  using: composite
+  steps:
+    - name: Build Pathogen
+      shell: bash
+      env:
+        COMMIT: ${{ inputs.commit }}
+      run: | # zizmor: ignore[github-env] adds only a fixed folder, and no workflow here has a dangerous trigger
+        src=$RUNNER_TEMP/pathogen-src bin=$RUNNER_TEMP/pathogen-bin
+        mkdir "$src" "$bin"
+        cd "$src"
+        git init -q
+        git fetch -q --depth 1 https://github.com/drj613/pathogen "$COMMIT"
+        git checkout -q FETCH_HEAD
+        blood pkg fetch
+        blood build pathogen_cli.main --release -o "$bin/pathogen"
+        "$bin/pathogen" --version
+        echo "$bin" >>"$GITHUB_PATH"

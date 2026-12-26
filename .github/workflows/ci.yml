@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+# A new push to a pull request makes the run before it pointless. On main, every run ends.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # to check out
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+      - run: blood check
+      - run: blood test
+
+  macos:
+    name: macOS
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read # to check out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for OpenSSL
+        run: |
+          [ -e /opt/homebrew/include/openssl/ssl.h ] || brew install openssl
+          /opt/homebrew/bin/openssl version
+      - uses: $/.github/actions/setup-blood
+      - run: blood check
+      - run: blood test
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 45 # building OpenSSL takes most of it, when the cache has none
+    permissions:
+      contents: read # to check out
+    env:
+      TRIPLET: x64-windows-static-md-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look up vcpkg's OpenSSL
+        id: vcpkg
+        shell: pwsh
+        run: |
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          "root=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_OUTPUT
+          "port=$((Get-FileHash "$env:VCPKG_INSTALLATION_ROOT\ports\openssl\vcpkg.json").Hash)" >> $env:GITHUB_OUTPUT
+      - name: Cache OpenSSL
+        id: openssl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\${{ env.TRIPLET }}
+          key: openssl-${{ env.TRIPLET }}-${{ steps.vcpkg.outputs.port }}
+      - name: Build OpenSSL
+        if: steps.openssl.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install "openssl:$env:TRIPLET"
+          exit $LASTEXITCODE
+      - uses: $/.github/actions/setup-blood
+      # dev/windows-env.ps1 sets up one window only, so both commands share a step.
+      - name: blood check, blood test
+        shell: pwsh
+        run: |
+          . dev/windows-env.ps1
+          blood check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test
+          exit $LASTEXITCODE
+
+  live:
+    name: SQL Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # to check out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+      - run: dev/sql-server.sh start
+      - run: dev/sql-server.sh test
+      - name: Show the server's log
+        if: failure()
+        run: docker logs --tail 200 mssql-blood-test
+
+  memory:
+    name: Memory checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+        with:
+          sanitizers: true
+      - run: dev/memory-checks.sh
+        env:
+          JOBS: 4
+
+  fuzz:
+    name: Fuzzing, briefly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # to check out
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+        with:
+          sanitizers: true
+      - run: fuzz/run.sh all 20
+        env:
+          JOBS: 4
+
+  # Says which changed lines no test would miss, as warnings. Only a test that fails by itself fails this.
+  mutation:
+    name: Mutation testing of the changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # to compare with the target branch
+      - uses: $/.github/actions/setup-blood
+        with:
+          sanitizers: true
+      - uses: $/.github/actions/setup-pathogen
+      - name: Test at most 100 changes per package
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          failed=0
+          for config in pathogen pathogen-mssql pathogen-mssql_mock pathogen-mssql_sql pathogen-ossl; do
+              echo "::group::$config.json"
+              out=$RUNNER_TEMP/$config
+              pathogen --config "$config.json" --since "origin/$BASE" --max-mutants 100 -j 2 -q -o "$out" -r text -r markdown -r github || failed=1
+              echo "::endgroup::"
+              # A package without changes has no score.
+              if [ -e "$out/mutation.md" ] && ! grep -q '^# Mutation score: n/a' "$out/mutation.md"; then
+                  cat "$out/mutation.md" >>"$GITHUB_STEP_SUMMARY"
+              fi
+          done
+          exit $failed
