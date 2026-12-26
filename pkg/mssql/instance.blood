@@ -1,0 +1,106 @@
+/// Finding a named instance. Its port may change whenever it starts, but SQL Server Browser, on the
+/// same machine, knows it.
+namespace mssql
+
+/// Datagrams get lost, so we ask more than once.
+priv const ASK_TIMES: u64 = 3
+priv const ASK_AGAIN_NS: u64 = 1_000_000_000
+
+/// One of the host's addresses, where Browser may be. The socket is connected, so the system keeps
+/// out what others send, and says so if nobody is there.
+priv linear struct Inquiry {
+    fd: std.os.Fd,
+    /// How many answers made no sense. After a few, we stop listening.
+    nonsense: u64 = 0,
+    /// Nothing useful will come from here.
+    over: bool = false,
+}
+
+/// The TCP port of the instance. Asks all addresses of the host at the same time.
+priv fn find_port(config: Config, deadline: Option<u64>) -> u16 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let found = try { std.sys.Dns.resolve(config.host)? } catch { e => fail .Dns(e) }
+    let poller = sys(try std.sys.Poll.open())?
+    defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller) }
+    let all = Vec.new_linear<Inquiry>()
+    defer Vec.drain_with(move all) { move q => { let Inquiry { fd, .. } = move q; std.sys.Net.close_quiet(move fd) } }
+    let last = Error.Protocol("the server's name has no usable address")
+    for ip in found {
+        let Ok(addr) = (try std.sys.SocketAddr.parse_ip(ip, config.browser_port)) else { continue }
+        match move (try open_inquiry(mut poller, addr)) {
+            .Ok(q) => all.push_linear(move q),
+            .Err(e) => last = move e,
+        }
+    }
+    if all.len_linear() == 0 { fail move last }
+    ask(config, mut poller, mut all, deadline)?
+}
+
+priv fn ask(config: Config, mut poller: std.sys.Poller, mut all: Vec<Inquiry>, deadline: Option<u64>) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let request = std.bytes.Bytes.new()
+    asked(try tds.write_instance_request(mut request, config.instance))?
+    // Why there is no port, as far as we know.
+    let last = Error.NoInstance("SQL Server Browser on ${config.host} does not answer, or has no instance ${config.instance}")
+    for _time in 0..ASK_TIMES {
+        for i in 0..all.len_linear() {
+            // If this fails, so will reading, or we ask again.
+            if !all[i].over { let _: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(all[i].fd, request, 0) }
+        }
+        let again = std.sys.Clock.now().saturating_add(ASK_AGAIN_NS)
+        while true {
+            for i in 0..all.len_linear() {
+                if all[i].over { continue }
+                match move (try hear(mut all[i], config)) {
+                    .Ok(port) => if port is .Some(p) { return p },
+                    .Err(e) => last = move e,
+                }
+                // What it still has to say would wake us again and again.
+                if all[i].over { let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut poller, all[i].fd.borrow()) }
+            }
+            let now = std.sys.Clock.now()
+            if now >= again || !anyone_left(all) { break }
+            if std.tasks.scope_cancelled() { fail .Cancelled }
+            let left = left_until(deadline)? ?? ASK_AGAIN_NS
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = sys(try std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(left, again - now))))?
+        }
+    }
+    fail move last
+}
+
+priv fn open_inquiry(mut poller: std.sys.Poller, addr: std.sys.SocketAddr) -> Inquiry needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd = sys(try std.sys.dial_udp(addr))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    sys(try std.sys.Net.set_nonblocking(fd, true))?
+    sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?
+    Inquiry { fd: move fd }
+}
+
+priv fn anyone_left(all: Vec<Inquiry>) -> bool {
+    for i in 0..all.len_linear() { if !all[i].over { return true } }
+    false
+}
+
+/// Reads one answer, if there is one. After a failure, another address may still know better.
+priv fn hear(mut q: Inquiry, config: Config) -> Option<u16> needs { std.sys.Net } fails { Error } {
+    let data = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(q.fd, mut data, READ_CHUNK)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .WouldBlock { return .None }
+            q.over = true
+            fail .NoInstance("SQL Server Browser cannot be reached on ${config.host}, so nobody knows the port of ${config.instance}")
+        }
+    }
+    let read = try tds.Instance.read(data.view_of())
+    if read is .Err(_) {
+        q.nonsense += 1
+        if q.nonsense == ASK_TIMES { q.over = true }
+    }
+    let i = wire(move read)?
+    if i.port is .None {
+        q.over = true
+        fail .NoInstance("the instance ${config.instance} on ${config.host} does not listen on TCP")
+    }
+    i.port
+}

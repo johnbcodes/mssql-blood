@@ -136,7 +136,7 @@ priv fn vector(v: tds.Vector) -> str {
 priv fn explain(e: mssql.Error) -> Failure {
     let error: sql.Error = match e {
         .Usage(_) => .Usage,
-        .Dns(_) | .Io(_) | .Tls(_) | .Closed | .Lost(_) | .Cancelled => .Connection,
+        .Dns(_) | .NoInstance(_) | .Io(_) | .Tls(_) | .Closed | .Lost(_) | .Cancelled => .Connection,
         .Timeout | .Exhausted => .Timeout,
         .Protocol(_) | .Busy => .Internal,
         .Server(all) => {

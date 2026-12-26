@@ -20,6 +20,11 @@ pub struct Config {
     /// A name or an address.
     pub host: str,
     pub port: u16 = 1433,
+    /// A named instance, such as `SQLEXPRESS`, in place of a port. Every login, also one after a lost
+    /// connection, first asks SQL Server Browser on `host` for the instance's port.
+    pub instance: str = "",
+    /// Where SQL Server Browser listens, over UDP. Counts only with an `instance`.
+    pub browser_port: u16 = tds.BROWSER_PORT,
     /// A SQL login. Empty when an access token takes its place.
     pub user: str = "",
     pub password: std.Redacted<str> = std.Redacted.new(""),
@@ -61,7 +66,13 @@ pub struct Config {
 
 priv fn check_config(c: Config) fails { Error } {
     if c.host.len == 0 { fail .Usage("the host is empty") }
+    if std.text.contains(c.host, "\\") { fail .Usage("the host has a backslash; the name of an instance goes into `instance`") }
     if c.port == 0 { fail .Usage("the port is 0") }
+    if c.instance.len > 0 {
+        if c.port != 1433 { fail .Usage("both a port and an instance are given, but an instance has a port of its own") }
+        if c.browser_port == 0 { fail .Usage("the port of SQL Server Browser is 0") }
+        asked(try tds.write_instance_request(mut std.bytes.Bytes.new(), c.instance))?
+    }
     let size = c.packet_size.to_u64()
     if size < tds.MIN_PACKET_SIZE || size > tds.MAX_PACKET_SIZE {
         fail .Usage("the packet size must be from ${tds.MIN_PACKET_SIZE} to ${tds.MAX_PACKET_SIZE}")

@@ -75,7 +75,7 @@ test "every kind of error" {
         for number in all { assert explain(.Server([tds.ServerMessage { number, severity: 16, message: "" }])).error == want }
     }
     let others: [(mssql.Error, sql.Error)] = [
-        (.Usage("why"), .Usage), (.Dns(.NotFound { host: "h" }), .Connection), (.Closed, .Connection), (.Lost("why"), .Connection), (.Cancelled, .Connection),
+        (.Usage("why"), .Usage), (.Dns(.NotFound { host: "h" }), .Connection), (.Closed, .Connection), (.NoInstance("why"), .Connection), (.Lost("why"), .Connection), (.Cancelled, .Connection),
         (.Timeout, .Timeout), (.Exhausted, .Timeout), (.Protocol("why"), .Internal), (.Busy, .Internal),
     ]
     for (e, want) in others { assert explain(e) == Failure { error: want, text: e.text() } }

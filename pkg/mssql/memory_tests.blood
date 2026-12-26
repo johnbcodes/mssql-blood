@@ -5,6 +5,8 @@ namespace mssql
 /// The port of the first server. The others follow.
 priv const FIRST_PORT: u16 = 1433
 priv const FIRST_FD: u64 = 1000
+/// UDP sockets have numbers from here.
+priv const FIRST_LETTERBOX: u64 = 1_000_000
 priv const START_NS: u64 = 1_000_000_000
 
 /// How far a connection is with TLS, if it has any.
@@ -54,6 +56,23 @@ priv linear struct Line {
     loads: u64 = 0,
 }
 
+/// What SQL Server Browser does with a question.
+priv enum Word { Silence, Says { after_ns: u64, data: Vec<u8> }, Several(Vec<Vec<u8>>) }
+
+/// A UDP socket of the client.
+priv struct Letterbox {
+    to: Option<std.sys.SocketAddr> = .None,
+    /// When each answer arrives.
+    coming: Vec<(u64, Vec<u8>)> = [],
+    /// The machine has said that nobody listens there.
+    refused: bool = false,
+    closed: bool = false,
+}
+
+/// A letterbox that a poller watches.
+@derive(Copy)
+priv struct Post { poller: u64, letterbox: u64, token: u64 }
+
 /// A poller, with the line it watches.
 @derive(Copy)
 priv struct Watch { line: Option<u64> = .None, reads: bool = false, writes: bool = false, closed: bool = false }
@@ -88,6 +107,15 @@ priv linear struct World {
     drain_ns: u64 = 1_000_000,
     /// What every name stands for. Nobody is at 127.0.0.2, and others do not even answer.
     addresses: Vec<str> = ["127.0.0.1"],
+    /// What Browser does with each question. The last goes for all that follow. Browser is at
+    /// 127.0.0.1, and at the other addresses it is as with servers.
+    browser: Vec<Word> = [],
+    /// The questions that reached it.
+    questions: Vec<Vec<u8>> = [],
+    letterboxes: Vec<Letterbox> = [],
+    posts: Vec<Post> = [],
+    /// How often the client waited for mail.
+    mail_waits: u64 = 0,
     /// How long each attempt to connect was allowed to take, in nanoseconds.
     dials: Vec<Option<u64>> = [],
     now: u64 = START_NS,
@@ -101,6 +129,49 @@ priv linear struct World {
 }
 
 priv fn World.blame(mut w: World, what: str) { if w.trouble is .None { w.trouble = .Some(what.clone()) } }
+
+/// Which letterbox this is, if it is one.
+priv fn World.letterbox(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
+    let raw = fd.borrow().raw_fd().to_u64()
+    if raw < FIRST_LETTERBOX { return .None }
+    if w.letterboxes[raw - FIRST_LETTERBOX].closed { w.blame("$what on a closed letterbox") }
+    .Some(raw - FIRST_LETTERBOX)
+}
+
+/// Brings a question to Browser, if it is there.
+priv fn World.ask(mut w: World, at: u64, question: [u8]) {
+    let home = std.sys.SocketAddr.localhost(tds.BROWSER_PORT)
+    let .Some(to) = w.letterboxes[at].to else { w.blame("a question to nobody"); return }
+    if (try std.sys.SocketAddr.parse_ip("127.0.0.2", tds.BROWSER_PORT)) is .Ok(nobody) && to == nobody { w.letterboxes[at].refused = true }
+    if to != home { return }
+    w.questions.push(question.to_vec())
+    if w.browser.is_empty() { return }
+    let word = w.browser[std.num.min(w.questions.len(), w.browser.len()) - 1].clone()
+    if word is .Several(all) { for data in all { w.letterboxes[at].coming.push((w.now, data.clone())) } }
+    if word is .Says { after_ns, data } { w.letterboxes[at].coming.push((w.now + after_ns, data.clone())) }
+}
+
+/// The letterboxes with news, for a poller that watches some. Otherwise the clock goes ahead.
+priv fn World.wait_for_mail(mut w: World, poller: u64, end: Option<u64>) -> Vec<u64> {
+    w.mail_waits += 1
+    for _look in 0..2 {
+        let ready: Vec<u64> = []
+        let next: Option<u64> = .None
+        for p in w.posts {
+            if p.poller != poller { continue }
+            let l = w.letterboxes[p.letterbox]
+            let first: Option<u64> = .None
+            for (when, _) in l.coming { first = sooner(first, .Some(when)) }
+            if l.refused || (first is .Some(f) && f <= w.now) { ready.push(p.token) }
+            next = sooner(next, first)
+        }
+        if !ready.is_empty() { return ready }
+        let .Some(until) = sooner(next, end) else { w.blame("waiting for ever for mail"); return [] }
+        w.now = std.num.max(w.now, until)
+        if end == .Some(until) && next != .Some(until) { return [] }
+    }
+    []
+}
 
 priv fn World.line(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
     let raw = fd.borrow().raw_fd().to_u64()
@@ -257,6 +328,7 @@ priv fn World.work(mut w: World, at: u64, name: str) {
 priv fn left_open(w: World) -> (u64, u64) {
     let sockets = 0u64
     for l in w.lines { if !l.closed { sockets += 1 } }
+    for l in w.letterboxes { if !l.closed { sockets += 1 } }
     let pollers = 0u64
     for p in w.pollers { if !p.closed { pollers += 1 } }
     (sockets, pollers)
@@ -278,6 +350,10 @@ priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.N
         forget(std.mem.replace(mut w.lines, []))
         w.now = START_NS
         w.pollers = []
+        w.questions = []
+        w.letterboxes = []
+        w.posts = []
+        w.mail_waits = 0
         w.dials = []
         w.done = []
         w.trouble = .None
@@ -421,6 +497,11 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
         // The system takes the bytes, but the line breaks before they arrive. crip does not know this.
         let lost = crip.Plot.order("Sea.send_from", .{ twist: ["lost"] }) is .Twist { .. }
         let sent = std.sync.Shared.with_mutex<World, Option<u64>>(shore) { mut w =>
+            if w.letterbox(fd, "sending") is .Some(at) {
+                let question = tx.view_of()[from..].to_vec()
+                if !lost { w.ask(at, question) }
+                return .Some(question.len())
+            }
             let .Some(at) = w.line(fd, "sending") else { return .None }
             if w.lines[at].ended { return .None }
             if lost { w.lines[at].ended = true; w.lines[at].pending = []; return .Some(tx.len() - from) }
@@ -445,6 +526,22 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
         n
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let mail = std.sync.Shared.with_mutex<World, Option<(i32, Vec<u8>)>>(shore) { mut w =>
+            let .Some(at) = w.letterbox(fd, "reading") else { return .None }
+            if w.letterboxes[at].refused { w.letterboxes[at].refused = false; return .Some((std.os.ECONNREFUSED, [])) }
+            for i in 0..w.letterboxes[at].coming.len() {
+                if w.letterboxes[at].coming[i].0 > w.now { continue }
+                let (_, data) = w.letterboxes[at].coming.remove(i) ?? (0, [])
+                // What does not fit is lost.
+                return .Some((0, data[..std.num.min(max, data.len())].to_vec()))
+            }
+            .Some((std.os.EAGAIN, []))
+        }
+        if mail is .Some((code, data)) {
+            if code != 0 { fail std.sys.io_of(code, "") }
+            into.push_bytes(data)
+            return data.len()
+        }
         let snaps = std.sync.Shared.with_mutex<World, bool>(shore) { mut w => if w.line(fd, "reading") is .Some(at) { w.lines[at].snaps } else { false } }
         if snaps { fail std.sys.io_of(std.os.ECONNRESET, "") }
         let got = std.sync.Shared.with_mutex<World, Option<Vec<u8>>>(shore) { mut w =>
@@ -463,12 +560,20 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
     }
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if w.line(fd, "closing") is .Some(at) { w.lines[at].closed = true; w.lines[at].pending = [] } }
+        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if w.letterbox(fd, "closing") is .Some(at) { w.letterboxes[at].closed = true } else if w.line(fd, "closing") is .Some(at) { w.lines[at].closed = true; w.lines[at].pending = [] } }
         let _ = std.os.into_raw(move fd)
     }
 
+    fn socket(_f: std.sys.IpFamily, k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if !(k is .Datagram) { fail unused() }
+        let id = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.letterboxes.push(Letterbox {}); w.letterboxes.len() - 1 }
+        std.os.from_raw((FIRST_LETTERBOX + id).to_i32())
+    }
+    fn connect_fd(fd: std.os.Fd, a: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if w.letterbox(fd, "connecting") is .Some(at) { w.letterboxes[at].to = .Some(a) } }
+    }
+
     // The client has no use for the rest.
-    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
@@ -494,16 +599,41 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
         std.sys.test_poll_set_tag(mut p, id)?
         p
     }
-    fn register(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+    fn register(mut p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+        if fd.to_u64() >= FIRST_LETTERBOX {
+            let tag = std.sys.test_poll_tag(p)
+            std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
+                let .Some(poller) = tag else { w.blame("watching mail with a closed poller"); return }
+                w.posts.push(Post { poller, letterbox: fd.to_u64() - FIRST_LETTERBOX, token: t.raw })
+            }
+            return
+        }
         watch(shore, p, fd, i)
     }
     fn modify(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
         watch(shore, p, fd, i)
     }
-    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let tag = std.sys.test_poll_tag(p)
+        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => for i in 0..w.posts.len() {
+            if tag == .Some(w.posts[i].poller) && w.posts[i].letterbox + FIRST_LETTERBOX == fd.to_u64() { let _ = try w.posts.remove(i); return }
+        } }
+    }
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, t: Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear()
         let tag = std.sys.test_poll_tag(p)
+        let mail = std.sync.Shared.with_mutex<World, Option<Vec<u64>>>(shore) { mut w =>
+            let .Some(id) = tag else { return .None }
+            if w.pollers[id].closed { return .None }
+            let some = false
+            for p in w.posts { if p.poller == id { some = true } }
+            if !some { return .None }
+            .Some(w.wait_for_mail(id, if t is .Some(ns) { .Some(w.now.saturating_add(ns)) } else { .None }))
+        }
+        if mail is .Some(all) {
+            for token in all { out.push(std.sys.PollEvent { token: .{ raw: token }, readable: true, writable: false, hangup: false, error: false }) }
+            return out.len()
+        }
         let ready = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>
             let .Some(id) = tag else { w.blame("waiting with a closed poller"); return false }
             let Watch { line: .Some(at), reads, writes, closed: false } = w.pollers[id] else { w.blame("waiting for nothing"); return false }

@@ -112,6 +112,43 @@ test "connecting, whatever fails" {
     }
 }
 
+/// Finds its instance twice, the second time to continue a lost session.
+priv fn search(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let wrong: Option<str> = .None
+    let all: Vec<(i32, Said)> = []
+    let r: Result<(), Error> = try {
+        let config = attacked_settings()
+        config.instance = "ONE"
+        let c = connect(config)?
+        defer c.close()
+        all.push((1, said(try work(mut c, 1, mut wrong))))
+        let _ = try c.call("bye", [])
+        all.push((2, said(try work(mut c, 2, mut wrong))))
+    }
+    crip.Plot.truce()
+    if harmless() {
+        if r is .Err(e) { return .Some("failed for no reason: ${e.text()}") }
+        for (n, s) in all { if s != .Done { return .Some("piece $n failed for no reason") } }
+    }
+    first([move wrong, compare(shore, all), untidy(shore)])
+}
+
+test "finding an instance, whatever fails" {
+    let there = workshop()?
+    there.settings.instance = "ONE"
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = std.sync.Shared.new_mutex<World>(World { scripts: [move there], browser: [says(directions(.Some(FIRST_PORT))?)] })
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("instance", .{ depth: 2, max_runs: 50_000 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { search(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
 /// A session that is lost twice, once with a transaction open.
 priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {

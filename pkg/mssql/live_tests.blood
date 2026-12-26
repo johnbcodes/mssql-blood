@@ -341,3 +341,21 @@ priv const NUMBERS: str = "WITH d AS (SELECT TOP 65536 CAST(ROW_NUMBER() OVER (O
         let _ = c.batch("DROP DATABASE mssql_blood_932")?
     }
 }
+
+@tag("live") test "live: a server knows its own instance" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        for name in ["MSSQLSERVER", "MsSqlServer", ""] {
+            let to = Target { host: config.host.clone(), port: config.port, database: "", instance: name.clone() }
+            match move knock(config, to, false, .None, .None)? {
+                .In(c) => c.close(),
+                .Elsewhere(_) => assert false,
+                .Asks(c, _) => { c.close(); assert false }
+            }
+        }
+        match move (try greet(config, Target { host: config.host.clone(), port: config.port, database: "", instance: "SQLEXPRESS" }, false, .None)) {
+            .Ok(c) => { c.close(); assert false }
+            .Err(e) => assert e is .NoInstance(_)
+        }
+    }
+}

@@ -1,0 +1,92 @@
+/// SQL Server Browser: one datagram asks where a named instance is, and another answers. This is a
+/// protocol of its own, SSRP, next to TDS.
+namespace tds
+
+/// Where Browser listens, over UDP.
+pub const BROWSER_PORT: u16 = 1434
+
+/// SQL Server allows 16 characters. In its own code pages, none of them takes more than two bytes.
+priv const MAX_INSTANCE_NAME: u64 = 32
+priv const ASKS_FOR_INSTANCE: u8 = 0x04
+priv const BROWSER_ANSWERS: u8 = 0x05
+
+/// What Browser says about an instance.
+@derive(Eq, Show)
+pub struct Instance {
+    /// The machine, by the name it gives itself.
+    pub server: str = "",
+    pub name: str,
+    pub clustered: bool = false,
+    pub version: str = "",
+    /// `None` if the instance does not listen on TCP.
+    pub port: Option<u16> = .None,
+    /// The path of its named pipe, if it has one.
+    pub pipe: Option<str> = .None,
+}
+
+/// Appends the datagram that asks for an instance.
+pub fn write_instance_request(mut out: std.bytes.Bytes, name: str) fails { Error } {
+    if name.len == 0 { fail .Protocol("the instance name is empty") }
+    if name.len > MAX_INSTANCE_NAME { fail .TooLong("the instance name is ${name.len} bytes; the limit is $MAX_INSTANCE_NAME") }
+    if std.text.contains(name, "\0") || std.text.contains(name, ";") { fail .Protocol("the instance name has a character that no instance name has") }
+    out.push_byte(ASKS_FOR_INSTANCE)
+    out.push_str(name)
+    out.push_byte(0)
+}
+
+/// Reads a datagram that asks for an instance, and says which.
+pub fn read_instance_request(data: [u8]) -> str fails { Error } {
+    let n = data.len()
+    if n < 3 || data[0] != ASKS_FOR_INSTANCE || data[n - 1] != 0 { fail .Protocol("this does not ask for an instance") }
+    text_or_marks(data[1..n - 1])
+}
+
+/// Browser writes in the code page of its machine, which it does not name. What is not UTF-8 gets
+/// replacement characters. The port is always readable.
+priv fn text_or_marks(data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+/// Appends Browser's answer.
+pub fn Instance.write(i: Instance, mut out: std.bytes.Bytes) fails { Error } {
+    out.push_byte(BROWSER_ANSWERS)
+    let at = out.len()
+    out.push_u16_le(0)
+    out.push_str("ServerName;${i.server};InstanceName;${i.name};IsClustered;${if i.clustered { "Yes" } else { "No" }};Version;${i.version}")
+    if i.port is .Some(p) { out.push_str(";tcp;$p") }
+    if i.pipe is .Some(p) { out.push_str(";np;$p") }
+    out.push_str(";;")
+    seal_u16(mut out, at, "Browser's answer")?
+}
+
+/// Reads Browser's answer, a whole datagram.
+pub fn Instance.read(data: [u8]) -> Instance fails { Error } {
+    if data.len() < 3 || data[0] != BROWSER_ANSWERS { fail .Protocol("this is not an answer from SQL Server Browser") }
+    if std.bytes.load_u16_le(data, 1).to_u64() != data.len() - 3 { fail .Protocol("SQL Server Browser's answer has the wrong length") }
+    let words = std.text.split(text_or_marks(data[3..]), ";")
+    let i = Instance { name: "" }
+    // Names and values take turns, until an empty name.
+    for k in 0..words.len() / 2 {
+        let value = words[2 * k + 1]
+        match words[2 * k] {
+            "" => break,
+            "ServerName" => i.server = value.clone(),
+            "InstanceName" => i.name = value.clone(),
+            "IsClustered" => i.clustered = std.text.upper(value) == "YES",
+            "Version" => i.version = value.clone(),
+            "tcp" => i.port = port_in(value),
+            "np" => if value.len > 0 { i.pipe = .Some(value.clone()) },
+            // Protocols that nobody uses any more, such as `via` and `rpc`.
+            _ => {}
+        }
+    }
+    if i.name.len == 0 { fail .Protocol("SQL Server Browser's answer names no instance") }
+    i
+}
+
+priv fn port_in(s: str) -> Option<u16> {
+    let n = try { std.text.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n > 0 && n <= 0xFFFF { .Some(n.to_u16()) } else { .None }
+}

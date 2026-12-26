@@ -217,10 +217,21 @@ priv fn greet(mut s: Session, settings: Settings, body: [u8]) -> Vec<Stage> fail
     tds.Prelogin {
         version: .{ major: settings.major_version },
         encryption: .Some(if s.encrypts { .On } else { .NotSupported }),
+        instance: verdict(s.record.prelogin.instance, settings.instance),
         mars: .Some(false),
         fed_auth_required: .Some(settings.fed_auth),
     }.write(mut out)?
     [Stage { tokens: out.into_vec() }]
+}
+
+/// Whether the client came to the right instance: 0 if so. Case does not matter, and an empty name
+/// fits any.
+priv fn verdict(wanted: Option<Vec<u8>>, own: str) -> Option<Vec<u8>> {
+    let .Some(name) = wanted else { return .None }
+    let b = std.bytes.Bytes.new()
+    if name.len() > 0 { b.push_bytes(name[..name.len() - 1]) }
+    let fits = b.len() == 0 || std.text.upper(b.into_str_lossy()) == std.text.upper(own)
+    .Some([if fits { 0 } else { 1 }])
 }
 
 priv fn note_request(mut s: Session, headers: Option<tds.RequestHeaders>) {

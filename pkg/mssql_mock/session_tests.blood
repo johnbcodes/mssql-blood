@@ -729,3 +729,11 @@ test "a session survives any bytes" (seed: u64, mut t: std.Tape) {
         if !going { break }
     }
 }
+
+test "whether a client came to the right instance" {
+    let cases: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = [
+        (.None, .None), (.Some([]), .Some([0])), (.Some([0]), .Some([0])), (.Some([79, 110, 69, 0]), .Some([0])),
+        (.Some([79, 78, 0]), .Some([1])), (.Some([79, 78, 69, 83, 0]), .Some([1])),
+    ]
+    for (wanted, said) in cases { assert verdict(wanted, "One") == said }
+}

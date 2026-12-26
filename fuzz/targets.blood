@@ -3,9 +3,9 @@
 /// trap is a finding: a failed `assert` here, or a check in the code under test.
 namespace fuzz
 
-const NAMES: [str; 9] = [
+const NAMES: [str; 10] = [
     "token_stream", "tds_client", "connection_provider", "connection_provider_network", "connection_provider_context",
-    "api_inputs", "parameter_encoding", "bulk_copy", "data_classification",
+    "api_inputs", "parameter_encoding", "bulk_copy", "data_classification", "browser_answer",
 ]
 
 /// Runs the target with this place in `NAMES`.
@@ -19,7 +19,8 @@ fn run_target(which: u64, data: [u8]) needs { ossl.Native } {
         5 => { let _: Option<()> = try api_inputs(data) }
         6 => { let _ = try parameter_encoding(data) }
         7 => { let _: Option<u64> = try bulk_copy(data) }
-        _ => { let _ = try data_classification(data) }
+        8 => { let _ = try data_classification(data) }
+        _ => { let _ = try browser_answer(data) }
     }
 }
 
@@ -270,4 +271,14 @@ fn data_classification(data: [u8]) -> u64 fails { tds.Error } {
     // Nothing comes from bytes that were not there.
     assert least <= used
     d.columns.len()
+}
+
+/// A datagram from SQL Server Browser, or from someone who claims to be it. Not one of Microsoft's.
+fn browser_answer(data: [u8]) -> Option<u16> fails { tds.Error } {
+    let i = tds.Instance.read(data)?
+    // Browser would say it like this, and then it is read the same.
+    let out = std.bytes.Bytes.new()
+    i.write(mut out)?
+    assert tds.Instance.read(out.view_of())? == i
+    i.port
 }

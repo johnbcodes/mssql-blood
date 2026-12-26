@@ -14,6 +14,24 @@ test "settings at their limits" {
     assert (try check_config(Config { host: "" })) is .Err(.Usage(_))
 }
 
+test "settings for an instance" {
+    let c = Config { host: "h", instance: "SQLEXPRESS" }
+    check_config(c)?
+    assert c.browser_port == 1434
+    for bad in [";", "a\0", std.text.repeat("x", 33)] { c.instance = bad.clone(); assert (try check_config(c)) is .Err(.Usage(_)) }
+    c.instance = std.text.repeat("x", 32)
+    check_config(c)?
+    c.browser_port = 0
+    assert (try check_config(c)) is .Err(.Usage(why)) && why == "the port of SQL Server Browser is 0"
+    c.browser_port = 1
+    check_config(c)?
+    c.port = 1434
+    assert (try check_config(c)) is .Err(.Usage(why)) && std.text.contains(why, "both a port and an instance")
+    // Without an instance, nobody needs Browser.
+    check_config(Config { host: "h", port: 1434, browser_port: 0 })?
+    assert (try check_config(Config { host: "h\\SQLEXPRESS" })) is .Err(.Usage(why)) && std.text.contains(why, "`instance`")
+}
+
 test "what the defaults are" {
     let c = Config { host: "h" }
     assert c.port == 1433 && c.encrypt == .On && c.trust is .System && c.certificate_host is .None && c.server_name is .None
@@ -37,7 +55,7 @@ test "errors in words" {
         (.Io(std.sys.io_of(std.os.ECONNRESET, "")), "network error: ${std.sys.io_of(std.os.ECONNRESET, "").kind.message()}"),
         (.Tls(ossl.Error { message: "why" }), "TLS error: why"), (.Server([]), "the server reported a failure without saying why"),
         (.Server([mssql_mock.error_message(208, 16, "no such table"), mssql_mock.error_message(1, 16, "other")]), "no such table (error 208)"),
-        (.Timeout, "timed out"), (.Cancelled, "cancelled"), (.Closed, "the connection is closed"),
+        (.NoInstance("why"), "why"), (.Timeout, "timed out"), (.Cancelled, "cancelled"), (.Closed, "the connection is closed"),
         (.Busy, "the last answer or bulk copy has not been finished"), (.Exhausted, "every connection of the pool is in use"),
     ]
     for (e, text) in all { assert e.text() == text }

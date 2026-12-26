@@ -16,7 +16,12 @@ pub struct State {
     pub script: Script,
     /// Clients that have logged in, oldest first.
     pub connections: Vec<Connection> = [],
+    /// Has `serve` play SQL Server Browser too, on a UDP port that `browser_port_of` tells.
+    pub browser: bool = false,
+    /// The instances that Browser was asked for, oldest first.
+    pub lookups: Vec<str> = [],
     priv port: Option<u16> = .None,
+    priv browser_port: Option<u16> = .None,
     priv failure: Option<ServerError> = .None,
 }
 
@@ -34,6 +39,8 @@ pub fn State.from_script(move script: Script) -> State { State { script: move sc
 pub linear struct Server {
     pub port: u16,
     priv listener: std.os.Fd,
+    /// Where questions to SQL Server Browser arrive.
+    priv browser: Option<std.os.Fd> = .None,
     priv tls: Option<ossl.Config>,
     priv strict: bool,
 }
@@ -67,9 +74,35 @@ pub fn Server.open(addr: std.sys.SocketAddr, security: Security) -> Server needs
     Server { port, listener: move listener, tls: move tls, strict: security is .Strict(_) }
 }
 
+/// Plays SQL Server Browser as well, for this server alone: `run` then tells those who ask for
+/// `Settings.instance` its port. Like the real one, it does not answer those who ask for others.
+/// Returns the UDP port, which is a free one if `addr` has port 0.
+pub fn Server.open_browser(mut s: Server, addr: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { ServerError } {
+    let fd = try { std.sys.bind_udp(addr)? } catch { e => fail .Io(e) }
+    errdefer hang_up(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail .Io(e) }
+    let port = try { std.sys.Net.local_port(fd)? } catch { e => fail .Io(e) }
+    if move std.mem.replace(mut s.browser, .Some(move fd)) is .Some(old) { hang_up(move old) }
+    port
+}
+
+/// Answers one question to Browser, if it is about this server.
+priv fn direct(fd: std.os.Fd, port: u16, state: std.sync.Mutex<State>) needs { std.sys.Net } {
+    let data = std.bytes.Bytes.new()
+    let Ok(from) = (try std.sys.Net.recv_from(fd, mut data, 1024)) else { return }
+    let Ok(name) = (try tds.read_instance_request(data.view_of())) else { return }
+    let (own, major) = state.with { mut s => s.lookups.push(name.clone()); (s.script.settings.instance.clone(), s.script.settings.major_version) }
+    if std.text.upper(name) != std.text.upper(own) { return }
+    let out = std.bytes.Bytes.new()
+    let i = tds.Instance { server: "MOCK", name: move own, version: "$major.0.0.0", port: .Some(port) }
+    // Who gets no answer asks again.
+    if (try i.write(mut out)) is .Ok(_) { let _: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, from.addr, out.view_of()) }
+}
+
 pub fn Server.close(move s: Server) needs { std.sys.Net, ossl.Native } {
-    let Server { listener, tls, .. } = move s
+    let Server { listener, browser, tls, .. } = move s
     hang_up(move listener)
+    if move browser is .Some(fd) { hang_up(move fd) }
     drop_config(move tls)
 }
 
@@ -192,6 +225,7 @@ priv fn receive(mut c: Client, mut buf: std.bytes.Bytes) needs { std.sys.Net, os
 }
 
 priv const LISTENER: u64 = 0xFFFF_FFFF
+priv const BROWSER: u64 = 0xFFFF_FFFE
 
 priv fn interest_in(watched: u8) -> std.sys.Interest {
     match watched {
@@ -256,6 +290,13 @@ pub fn serve(addr: std.sys.SocketAddr, security: Security, state: std.sync.Mutex
         e => { state.with { mut s => s.failure = .Some(e.clone()) }; fail e }
     }
     defer server.close()
+    let plays_browser = state.with { mut s => s.browser }
+    if plays_browser {
+        let port = try { server.open_browser(addr.with_port(0))? } catch {
+            e => { state.with { mut s => s.failure = .Some(e.clone()) }; fail e }
+        }
+        state.with { mut s => s.browser_port = .Some(port) }
+    }
     state.with { mut s => s.port = .Some(server.port) }
     try { server.run(state)? } catch { e => fail .Io(e) }
 }
@@ -271,12 +312,20 @@ pub fn port_of(state: std.sync.Mutex<State>) -> u16 needs { std.sys.Clock } fail
     }
 }
 
+/// The UDP port where `serve` plays SQL Server Browser, or 0 if `State.browser` is off.
+pub fn browser_port_of(state: std.sync.Mutex<State>) -> u16 needs { std.sys.Clock } fails { ServerError } {
+    let _ = port_of(state)?
+    let port = state.with { mut s => s.browser_port }
+    port ?? 0
+}
+
 /// Serves clients until its task is cancelled or the listener breaks. Clients still connected
 /// are then cut off.
 pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poll) }
     std.sys.Poll.register_fd(mut poll, s.listener.borrow(), .{ raw: LISTENER }, interest_in(READS))?
+    if s.browser is .Some(fd) { std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: BROWSER }, interest_in(READS))? }
     let clients = Vec.new_linear<Client>()
     defer Vec.drain_with(move clients) { move c => drop_client(move c) }
     let events: Vec<std.sys.PollEvent> = []
@@ -289,6 +338,7 @@ pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, 
                 if accept_client(s, mut poll, next_id)? is .Some(c) { clients.push_linear(move c); next_id += 1 }
                 continue
             }
+            if e.token.raw == BROWSER { if s.browser is .Some(fd) { direct(fd, s.port, state) }; continue }
             for i in 0..clients.len_linear() {
                 if clients[i].session.record.id != e.token.raw { continue }
                 if !clients[i].finished { receive(mut clients[i], mut buf) }

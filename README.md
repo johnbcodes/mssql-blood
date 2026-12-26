@@ -16,7 +16,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
@@ -37,6 +37,21 @@ let ids = c.table("dbo.id_list", [])?
 ids.add([.Int(7)])?
 let found = c.query("SELECT p.name FROM people p JOIN @ids i ON i.id = p.id", [mssql.Param.table("ids", ids)])?
 ```
+
+### Named instances
+
+Give the name of the instance in place of a port:
+
+```blood
+let c = mssql.connect(mssql.Config { host: "db.example.com", instance: "SQLEXPRESS", user: "app", password: std.Redacted.new(move secret) })?
+```
+
+The client then asks SQL Server Browser on that machine for the port, over UDP 1434. It asks up to three times, a second apart, and fails with `Error.NoInstance` if there is no answer. It also asks before it restores a lost connection, since an instance may have another port after a restart. The server confirms its name before the login, so a stale port cannot lead to the wrong instance.
+
+If a firewall blocks UDP 1434, or Browser is not running, use the instance's port instead. Named pipes are not supported.
+
+> [!NOTE]
+> Asking Browser has only been tested against this project's mock server, because SQL Server on Linux has neither Browser nor named instances. That a server confirms its name was tested with SQL Server 2025.
 
 ### Connection pool
 
@@ -192,7 +207,7 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] Automatic reconnect
 - [x] Data classification
 - [x] An adapter for Blood's `sql` package
-- [ ] Named instances
+- [x] Named instances (Browser tested only against the mock server)
 - [ ] macOS and Windows
 
 **Integration**
@@ -201,6 +216,7 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 
 **Testing**
 
+- [ ] Test named instances with a real SQL Server Browser, which needs SQL Server on Windows.
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
 - [ ] A fuzz target for DER keys, once there is Always Encrypted

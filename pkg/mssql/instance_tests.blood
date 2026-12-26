@@ -1,0 +1,283 @@
+/// Named instances, with a SQL Server Browser in memory.
+namespace mssql
+
+priv fn seconds(n: u64) -> u64 { n * 1_000_000_000 }
+
+priv fn directions(port: Option<u16>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    asked(try tds.Instance { server: "S", name: "ONE", version: "17.0", port }.write(mut out))?
+    out.into_vec()
+}
+
+priv fn says(move data: Vec<u8>) -> Word { .Says { after_ns: 0, data: move data } }
+
+priv fn named_settings() -> Config {
+    let config = plain_settings()
+    config.instance = "ONE"
+    config
+}
+
+/// A world that lets the client in, if it finds the way.
+priv fn signposted(move browser: Vec<Word>) -> World fails { Error } {
+    let w = parrot([hello()?, welcome([])?])?
+    w.browser = move browser
+    w
+}
+
+priv fn questions(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<Vec<u8>> { std.sync.Shared.with_mutex<World, Vec<Vec<u8>>>(shore) { mut w => w.questions.clone() } }
+
+test "an instance is found, and hears its name" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            within<Error>(shore, signposted([says(directions(.Some(FIRST_PORT))?)])?) { connect(named_settings())?.close() }
+            assert questions(shore) == [[4, 79, 78, 69, 0]]
+            assert wire(try tds.Prelogin.read(all_said(shore, 0)[0].body))?.instance == .Some([79, 78, 69, 0])
+            assert login_of(shore, 0)?.server_name == "localhost\\ONE"
+            // The first answer is good enough, however late.
+            within<Error>(shore, signposted([.Says { after_ns: 999_999_999, data: directions(.Some(FIRST_PORT))? }])?) {
+                let config = named_settings()
+                config.server_name = .Some("behind.the.tunnel")
+                connect(config)?.close()
+            }
+            assert questions(shore).len() == 1 && time_in(shore) == START_NS + 999_999_999 && login_of(shore, 0)?.server_name == "behind.the.tunnel"
+            // Without a name, nobody asks and nobody is told.
+            within<Error>(shore, signposted([])?) { connect(plain_settings())?.close() }
+            assert questions(shore).is_empty() && wire(try tds.Prelogin.read(all_said(shore, 0)[0].body))?.instance is .None
+        }
+    }
+}
+
+test "lost datagrams are sent again" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let good = directions(.Some(FIRST_PORT))?
+            within<Error>(shore, signposted([.Silence, .Silence, says(good.clone())])?) { connect(named_settings())?.close() }
+            assert questions(shore).len() == 3 && time_in(shore) == START_NS + seconds(2)
+            // An answer to the first question may come after the second.
+            within<Error>(shore, signposted([.Says { after_ns: 1_500_000_000, data: good.clone() }, .Silence])?) { connect(named_settings())?.close() }
+            assert questions(shore).len() == 2 && time_in(shore) == START_NS + 1_500_000_000
+            for limit in [0i64, 15] {
+                within<Error>(shore, signposted([.Silence, .Silence, .Silence, says(good.clone())])?) {
+                    let config = named_settings()
+                    config.connect_timeout = std.time.seconds(limit)
+                    assert refusal(config) is .Some(.NoInstance(why)) && why == "SQL Server Browser on localhost does not answer, or has no instance ONE"
+                }
+                assert questions(shore).len() == 3 && time_in(shore) == START_NS + seconds(3)
+            }
+            within<Error>(shore, signposted([.Silence])?) {
+                let config = named_settings()
+                config.connect_timeout = std.time.millis(1500)
+                assert refusal(config) is .Some(.Timeout)
+            }
+            assert questions(shore).len() == 2 && time_in(shore) == START_NS + 1_500_000_000
+        }
+    }
+}
+
+test "all addresses are asked at once" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let good = directions(.Some(FIRST_PORT))?
+            let w = signposted([says(good.clone())])?
+            w.addresses = ["nonsense", "127.0.0.2", "10.0.0.1", "::1", "127.0.0.1"]
+            within<Error>(shore, move w) { assert find_port(named_settings(), .None)? == FIRST_PORT }
+            assert time_in(shore) == START_NS && questions(shore).len() == 1
+            let cases: Vec<(Vec<str>, u64, str)> = [
+                // Where nobody listens, there is no use in asking again.
+                (["127.0.0.2"], 0, "SQL Server Browser cannot be reached on localhost, so nobody knows the port of ONE"),
+                (["127.0.0.2", "10.0.0.1"], 3, "SQL Server Browser cannot be reached on localhost, so nobody knows the port of ONE"),
+                (["10.0.0.1"], 3, "SQL Server Browser on localhost does not answer, or has no instance ONE"),
+                ([], 0, "protocol error: the server's name has no usable address"),
+                (["nonsense"], 0, "protocol error: the server's name has no usable address"),
+            ]
+            for (addresses, wait, text) in cases {
+                let w = signposted([says(good.clone())])?
+                w.addresses = addresses.clone()
+                within<Error>(shore, move w) { assert refusal(named_settings()) is .Some(e) && e.text() == text }
+                assert time_in(shore) == START_NS + seconds(wait) && questions(shore).is_empty()
+            }
+        }
+    }
+}
+
+test "answers of no use" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let good = directions(.Some(FIRST_PORT))?
+            // Damaged ones do not count, not even empty ones.
+            within<Error>(shore, signposted([says([]), says([5, 1, 0]), says(good.clone())])?) { connect(named_settings())?.close() }
+            assert questions(shore).len() == 3
+            within<Error>(shore, signposted([says([1, 2, 3])])?) { assert refusal(named_settings()) is .Some(.Protocol(why)) && std.text.contains(why, "not an answer") }
+            assert questions(shore).len() == 3 && time_in(shore) == START_NS + seconds(2)
+            within<Error>(shore, signposted([says(directions(.None)?)])?) {
+                assert refusal(named_settings()) is .Some(.NoInstance(why)) && why == "the instance ONE on localhost does not listen on TCP"
+            }
+            assert questions(shore).len() == 1 && time_in(shore) == START_NS
+        }
+    }
+}
+
+test "an address that is given up does not keep us awake" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let w = signposted([.Several([[], [], [], [], []])])?
+            w.addresses = ["127.0.0.1", "10.0.0.1"]
+            within<Error>(shore, move w) { assert refusal(named_settings()) is .Some(.Protocol(_)) }
+            assert time_in(shore) == START_NS + seconds(3) && questions(shore).len() == 1
+            // Nor do we listen to it any more, whatever else it has to say.
+            let late = signposted([.Several([[], [], [], directions(.Some(FIRST_PORT))?])])?
+            late.addresses = ["127.0.0.1", "10.0.0.1"]
+            within<Error>(shore, move late) { assert refusal(named_settings()) is .Some(.Protocol(_)) }
+            // Once for each second: the poller was not ready all the time.
+            assert std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.mail_waits } <= 6
+        }
+    }
+}
+
+test "another instance at the port" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let cases: Vec<(Vec<u8>, bool)> = [([0], true), ([], true), ([1], false), ([255], false)]
+            for (verdict, fine) in cases {
+                let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.NotSupported), instance: .Some(verdict.clone()) })?
+                let good = says(directions(.Some(FIRST_PORT))?)
+                let w = parrot([hi.clone(), welcome([])?])?
+                w.browser = [move good]
+                within<Error>(shore, move w) {
+                    let e = refusal(named_settings())
+                    assert if fine { e is .None } else { e is .Some(.NoInstance(why)) && why == "port 1433 of localhost belongs to another instance than ONE" }
+                }
+                // Who asked for no instance does not mind.
+                within<Error>(shore, parrot([hi, welcome([])?])?) { connect(plain_settings())?.close() }
+            }
+        }
+    }
+}
+
+test "names of one letter" {
+    assert full_name(next_target("db\\T", 7, "")) == "db\\T"
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let good = says(directions(.Some(FIRST_PORT))?)
+            let w = parrot([greeting(tds.Prelogin { encryption: .Some(.NotSupported), instance: .Some([1]) })?])?
+            w.browser = [move good]
+            within<Error>(shore, move w) {
+                let config = named_settings()
+                config.instance = "I"
+                assert refusal(config) is .Some(.NoInstance(why)) && std.text.contains(why, "another instance than I")
+            }
+            assert questions(shore) == [[4, 73, 0]]
+        }
+    }
+}
+
+test "redirects to an instance" {
+    let there = next_target("db\\TWO", 7, "shop")
+    assert there.host == "db" && there.port == 7 && there.database == "shop" && there.instance == "TWO" && full_name(there) == "db\\TWO"
+    let plain = next_target("db", 7, "")
+    assert plain.host == "db" && plain.instance == "" && full_name(plain) == "db" && claim(plain) is .None
+    let here = workshop()?
+    here.settings.instance = "ONE"
+    here.settings.redirect = .Some(mssql_mock.Redirect { host: "other\\TWO", port: FIRST_PORT + 1 })
+    let next = workshop()?
+    next.settings.instance = "two"
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = nowhere()
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            within<Error>(shore, World { scripts: [move here, move next], browser: [says(directions(.Some(FIRST_PORT))?)] }) { connect(named_settings())?.close() }
+            assert login_of(shore, 0)?.server_name == "localhost\\ONE" && login_of(shore, 1)?.server_name == "other\\TWO"
+            // The server says where to go, so Browser is not asked again.
+            assert questions(shore).len() == 1
+        }
+    }
+}
+
+test "a lost session finds its instance at a new port" {
+    let (here, there) = (workshop()?, workshop()?)
+    here.settings.instance = "ONE"
+    there.settings.instance = "ONE"
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = nowhere()
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // Browser needs a while to start, as does the server.
+            let browser: Vec<Word> = [says(directions(.Some(FIRST_PORT))?), Word.Silence, .Silence, .Silence, says(directions(.Some(FIRST_PORT + 1))?)]
+            within<Error>(shore, World { scripts: [move here, move there], browser: move browser }) {
+                let config = named_settings()
+                config.reconnects = 2
+                config.reconnect_wait = std.time.seconds(1)
+                config.timeout = std.time.seconds(30)
+                let c = connect(config)?
+                defer c.close()
+                let wrong: Option<str> = .None
+                let _ = c.call("bye", [])?
+                work(mut c, 1, mut wrong)?
+                assert wrong is .None
+            }
+            let servers = std.sync.Shared.with_mutex<World, Vec<u64>>(shore) { mut w => [l.server for l in w.lines] }
+            assert servers == [0, 1] && questions(shore).len() == 5
+        }
+    }
+}
+
+/// Asks for nothing once it is cancelled.
+priv fn ask_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
+    let end = try find_port(named_settings(), .None)
+    std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.done.push(if end is .Err(.Cancelled) { "cancelled" } else { "not cancelled" }) }
+}
+
+test "a cancelled task does not wait for Browser" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            within<Error>(shore, signposted([.Silence])?) {
+                provide { std.tasks.PoolTasks } {
+                    scope {
+                        let work = fork { ask_late(shore) }
+                        work.cancel()
+                    }
+                }
+            }
+            assert std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.done.clone() } == ["cancelled"]
+        }
+    }
+}
+
+test "an instance over real sockets" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
+        let script = mssql_mock.Script.new()?
+        script.settings.instance = "SqlExpress"
+        let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
+        defer let_go(move state)
+        state.with { mut s => s.browser = true }
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Tls(identity()), state)? }
+            defer mock.cancel()
+            let config = settings(1433, .On)
+            config.browser_port = mssql_mock.browser_port_of(state)?
+            config.instance = "SQLEXPRESS"
+            connect(config)?.close()
+            config.instance = "other"
+            assert refusal(config) is .Some(.NoInstance(_))
+        }
+        let (lookups, first) = state.with { mut s => (s.lookups.clone(), s.connections[0].login.server_name.clone()) }
+        assert lookups == ["SQLEXPRESS", "other", "other", "other"] && first == "localhost\\SQLEXPRESS"
+    }
+}

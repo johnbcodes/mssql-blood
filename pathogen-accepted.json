@@ -57,6 +57,14 @@
       "key": "4868a8a275aa429cea84d7a0e5213bcd"
     },
     {
+      "file": "pkg/mssql/instance.blood",
+      "mutator": "IntegerLiteral",
+      "before": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?",
+      "after": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 1 }, interest_in(READS)))?",
+      "reason": "the poller has only this kind of socket, so nobody looks at the token",
+      "key": "c8fb5c59d2be0cc862138634779acd21"
+    },
+    {
       "file": "pkg/mssql/param.blood",
       "mutator": "IntegerLiteral",
       "before": "if out.len > 0 { out.push(\", \") }",
@@ -318,7 +326,7 @@
       "before": "let wanted = if clients[i].finished { WRITES } else if clients[i].tx.len() > 0 { READS | WRITES } else { READS }",
       "after": "let wanted = if clients[i].finished { WRITES } else if clients[i].tx.len() > 0 { READS & WRITES } else { READS }",
       "reason": "a client that is gone is dropped right after, and gets nothing; READS & WRITES is 0, which interest_in takes for both",
-      "key": "7d4be397ebabe83556b34cdfc70dc663"
+      "key": "fa6ff1e57535ed1ec73db61b2aaf3d5f"
     },
     {
       "file": "pkg/mssql_mock/server.blood",
@@ -326,7 +334,23 @@
       "before": "if !clients[i].finished && !clients[i].gone {",
       "after": "if !clients[i].finished {",
       "reason": "a client that is gone is dropped right after, and gets nothing; READS & WRITES is 0, which interest_in takes for both",
-      "key": "e2110018d09aff29e4b7c7e3db937ba5"
+      "key": "eacfde2b47ca0ac79c533098e6f15d7f"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "BooleanLiteral",
+      "before": "try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail .Io(e) }",
+      "after": "try { std.sys.Net.set_nonblocking(fd, false)? } catch { e => fail .Io(e) }",
+      "reason": "matters only if the poller wakes for nothing, which a test cannot bring about on a real socket",
+      "key": "07d90ef4a7e8e8250260b6cf83224d59"
+    },
+    {
+      "file": "pkg/mssql_mock/server.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let Ok(from) = (try std.sys.Net.recv_from(fd, mut data, 1024)) else { return }",
+      "after": "let Ok(from) = (try std.sys.Net.recv_from(fd, mut data, 1025)) else { return }",
+      "reason": "no question is that long",
+      "key": "7149b0ac55abcdb4712dcbd8de95cdcd"
     },
     {
       "file": "pkg/mssql_mock/session.blood",
@@ -367,6 +391,14 @@
       "after": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: true,",
       "reason": "a value to start with that is set before anybody looks at it",
       "key": "e100bad092ddd5005fed2d915724c5b7"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if name.len() > 0 { b.push_bytes(name[..name.len() - 1]) }",
+      "after": "if name.len() > 1 { b.push_bytes(name[..name.len() - 1]) }",
+      "reason": "a name of one byte is only its NUL, so nothing is left to copy",
+      "key": "8f55eb93243cc6b24a57c28fa4bcd074"
     },
     {
       "file": "pkg/mssql_sql/convert.blood",
@@ -583,6 +615,14 @@
       "after": "if Native.feed(t.raw, records) == FAILED { fail Error { message: \"\" } }",
       "reason": "not tested, since it takes records of over 2 GB at once, or a TLS version that both sides refuse",
       "key": "d547ac2c1e4f5bdf2082144b5588ea91"
+    },
+    {
+      "file": "pkg/tds/browser.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.push_u16_le(0)",
+      "after": "out.push_u16_le(1)",
+      "reason": "a placeholder: the real length replaces it",
+      "key": "233a7312bb65ea4075185b31316106da"
     },
     {
       "file": "pkg/tds/bulk.blood",

@@ -7,6 +7,8 @@ pub enum Error {
     Usage(str),
     /// The server's name has no address.
     Dns(std.sys.DnsError),
+    /// SQL Server Browser does not say where the instance is, or another one is there.
+    NoInstance(str),
     /// The network failed.
     Io(std.sys.IoError),
     /// TLS failed, for instance because the certificate is not trusted.
@@ -41,6 +43,7 @@ pub fn Error.text(e: Error) -> str {
             .NotFound { host } => "there is no server named $host",
             .TemporaryFailure { host } | .ServerFailure { host } | .OutOfMemory { host } | .Platform { host, .. } => "looking up $host failed",
         },
+        .NoInstance(why) => why.clone(),
         .Io(io) => "network error: ${io.kind.message()}",
         .Tls(t) => "TLS error: ${t.message}",
         .Protocol(why) => "protocol error: $why",

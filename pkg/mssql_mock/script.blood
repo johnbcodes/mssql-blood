@@ -107,6 +107,8 @@ pub struct Settings {
     /// How every session begins, as the offer describes it.
     pub session_states: Vec<(u8, Vec<u8>)> = [],
     pub major_version: u8 = 16,
+    /// The instance that the mock is. A client that wants another hears so in the PRELOGIN answer.
+    pub instance: str = "MSSQLSERVER",
     /// Confirm a connection reset that a request asks for.
     pub reset_ack: bool = true,
     pub classification: ClassificationAck = .AsRequested,

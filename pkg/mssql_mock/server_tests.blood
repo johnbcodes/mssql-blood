@@ -220,3 +220,55 @@ test "a mock that cannot start says so" {
         assert why == "no start line"
     }
 }
+
+/// Asks Browser for an instance.
+priv fn inquire(fd: std.os.Fd, name: str) needs { std.sys.Net } fails { std.sys.IoError, tds.Error } {
+    let out = std.bytes.Bytes.new()
+    tds.write_instance_request(mut out, name)?
+    std.sys.Net.send(fd, out.view_of())?
+}
+
+priv fn next_answer(fd: std.os.Fd) -> tds.Instance needs { std.sys.Net } fails { std.sys.IoError, tds.Error } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut data, 65536)?
+    tds.Instance.read(data.view_of())?
+}
+
+test "a mock plays Browser for itself alone" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
+        let state = std.sync.Mutex.new(State.new()?)
+        defer let_go(move state)
+        state.with { mut s => s.browser = true }
+        scope {
+            let mock = fork { serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let fd = std.sys.dial_udp(std.sys.SocketAddr.localhost(browser_port_of(state)?))?
+            defer hang_up(move fd)
+            inquire(fd, "mssqlserver")?
+            assert next_answer(fd)? == tds.Instance { server: "MOCK", name: "MSSQLSERVER", version: "16.0.0.0", port: .Some(port_of(state)?) }
+            std.sys.Net.send(fd, "what?")?
+            inquire(fd, "OTHER")?
+            // An answer to either would have the old name, and come before that to the last question.
+            while state.with({ mut s => s.lookups.len() }) < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+            state.with { mut s => s.script.settings.instance = "NEW" }
+            inquire(fd, "NEW")?
+            assert next_answer(fd)?.name == "NEW"
+            // It is still a server.
+            let (p, _) = log_on(port_of(state)?, .Plain)?
+            drop_probe(move p)
+        }
+        assert state.with { mut s => s.lookups.clone() } == ["mssqlserver", "OTHER", "NEW"]
+    }
+}
+
+test "a mock without Browser says so" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
+        let state = std.sync.Mutex.new(State.new()?)
+        defer let_go(move state)
+        scope {
+            let mock = fork { serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            assert browser_port_of(state)? == 0
+        }
+    }
+}

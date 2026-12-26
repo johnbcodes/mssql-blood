@@ -3,6 +3,7 @@ namespace fuzz
 test "the token seeds are read to the end" {
     for s in seeds(0)? { assert token_stream(s)? > 0 }
     for s in seeds(8)? { assert data_classification(s)? == 3 }
+    for s in seeds(9)? { assert browser_answer(s)? == .Some(49172) }
 }
 
 test "the seeds get a client through" {

@@ -11,6 +11,8 @@ Usage: mssql-mock-tds [OPTIONS]
   -k, --key FILE            PEM private key, with --cert
       --pfx FILE            PKCS#12 file, instead of --cert and --key
       --pfx-password TEXT   Its password [default: empty]
+      --instance NAME       Be this named instance, and tell its port as SQL Server Browser does
+      --browser-port PORT   UDP port for that, 0 for any free one [default: 1434]
       --redirect-host HOST  Send every login on to this server
       --redirect-port PORT  Its port [default: 1433]
   -h, --help                Show this help
@@ -27,6 +29,8 @@ struct Options {
     key: str = "",
     pfx: str = "",
     pfx_password: str = "",
+    instance: str = "",
+    browser_port: u16 = tds.BROWSER_PORT,
     redirect_host: str = "",
     redirect_port: u16 = 1433,
     help: bool = false,
@@ -64,6 +68,8 @@ priv fn parse(args: [str]) -> Options fails { Misuse } {
             "-k" | "--key" => o.key = value,
             "--pfx" => o.pfx = value,
             "--pfx-password" => o.pfx_password = value,
+            "--instance" => o.instance = value,
+            "--browser-port" => o.browser_port = port_in(value, flag)?,
             "--redirect-host" => o.redirect_host = value,
             "--redirect-port" => o.redirect_port = port_in(value, flag)?,
             _ => fail Misuse { why: "unknown option $flag" },
@@ -95,11 +101,16 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
     if o.redirect_host.len > 0 {
         state.script.settings.redirect = .Some(mssql_mock.Redirect { host: o.redirect_host.clone(), port: o.redirect_port })
     }
+    if o.instance.len > 0 { state.script.settings.instance = o.instance.clone() }
     let shared = std.sync.Mutex.new(move state)
     defer { let _ = std.sync.Mutex.into_inner(move shared) }
     let server = mssql_mock.Server.open(addr, security(o)?)?
     defer server.close()
     std.sys.Stdio.write_out("Mock TDS Server listening on ${addr.with_port(server.port).text()}\n")?
+    if o.instance.len > 0 {
+        let port = server.open_browser(addr.with_port(o.browser_port))?
+        std.sys.Stdio.write_out("Telling the port of ${o.instance} on UDP ${addr.with_port(port).text()}\n")?
+    }
     if o.redirect_host.len > 0 { std.sys.Stdio.write_out("Sending logins on to ${o.redirect_host}:${o.redirect_port}\n")? }
     std.sys.Stdio.write_out("Press Ctrl+C to stop the server.\n")?
     server.run(shared)?

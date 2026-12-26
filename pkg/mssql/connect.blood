@@ -5,7 +5,13 @@ namespace mssql
 priv const MAX_REDIRECTS: u64 = 10
 
 /// Where a login goes.
-priv struct Target { host: str, port: u16, database: str }
+priv struct Target {
+    host: str,
+    port: u16,
+    database: str,
+    /// Empty for whatever listens at the port.
+    instance: str = "",
+}
 
 /// How far one server has let us in.
 priv enum Login {
@@ -30,7 +36,7 @@ pub fn connect(config: Config) -> Client
 /// Logs in with settings that make sense. `past` is a lost session to continue.
 priv fn enter(config: Config, past: Option<tds.Feature>, deadline: Option<u64>) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    let to = first_target(config)
+    let to = first_target(config, deadline)?
     for _hop in 0..MAX_REDIRECTS + 1 {
         match move knock(config, to, false, past, deadline)? {
             .In(c) => return move c,
@@ -83,7 +89,8 @@ priv fn set_out(config: Config) -> Progress
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
     check_credentials(config, true)?
-    seek(config, first_target(config), deadline_in(config.connect_timeout), 0)?
+    let deadline = deadline_in(config.connect_timeout)
+    seek(config, first_target(config, deadline)?, deadline, 0)?
 }
 
 /// Sends the token, and tries the next server if this one redirects us after all.
@@ -110,7 +117,29 @@ priv fn seek(config: Config, move to: Target, deadline: Option<u64>, hops: u64) 
     fail lost()
 }
 
-priv fn first_target(config: Config) -> Target { Target { host: config.host.clone(), port: config.port, database: config.database.clone() } }
+priv fn first_target(config: Config, deadline: Option<u64>) -> Target needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let port = if config.instance.len > 0 { find_port(config, deadline)? } else { config.port }
+    Target { host: config.host.clone(), port, database: config.database.clone(), instance: config.instance.clone() }
+}
+
+/// Where a redirect leads. The server's name may have an instance after a backslash.
+priv fn next_target(server: str, port: u16, database: str) -> Target {
+    match (try std.text.split_once(server, "\\")) {
+        .Ok(p) => Target { host: p.before.clone(), port, database: database.clone(), instance: p.after.clone() },
+        .Err(_) => Target { host: server.clone(), port, database: database.clone() },
+    }
+}
+
+/// The server's name as the login gives it.
+priv fn full_name(t: Target) -> str { if t.instance.len > 0 { "${t.host}\\${t.instance}" } else { t.host.clone() } }
+
+/// The instance as PRELOGIN names it, so that the server can object.
+priv fn claim(t: Target) -> Option<Vec<u8>> {
+    if t.instance.len == 0 { return .None }
+    let name = std.bytes.of_str(t.instance)
+    name.push(0)
+    .Some(move name)
+}
 
 priv fn lost() -> Error { .Protocol("the server redirected the login more than $MAX_REDIRECTS times") }
 
@@ -193,11 +222,16 @@ priv fn greet(config: Config, to: Target, with_token: bool, deadline: Option<u64
     let hello = std.bytes.Bytes.new()
     asked(try tds.Prelogin {
         encryption: .Some(match config.encrypt { .Strict | .On => .On, .LoginOnly => .Off, .Never => .NotSupported }),
+        instance: claim(to),
         mars: .Some(false),
         fed_auth_required: if with_token { .Some(true) } else { .None },
     }.write(mut hello))?
     wire_send(mut w, .Prelogin, hello.view_of(), tds.DEFAULT_PACKET_SIZE, deadline)?
     let answer = wire(try tds.Prelogin.read(wire_message(mut w, deadline)?))?
+    // The port may have gone to another instance since Browser heard of it.
+    if to.instance.len > 0 && answer.instance is .Some(verdict) && !verdict.is_empty() && verdict[0] != 0 {
+        fail .NoInstance("port ${to.port} of ${to.host} belongs to another instance than ${to.instance}")
+    }
     let whole = agree(config.encrypt, answer.encryption ?? .NotSupported)?
     if config.encrypt is .On | .LoginOnly { wire_shake(mut w, true, deadline)? }
     Client {
@@ -242,7 +276,7 @@ priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, past: Opt
         user_name: config.user.clone(),
         password: config.password.clone(),
         app_name: config.app_name.clone(),
-        server_name: (config.server_name ?? to.host).clone(),
+        server_name: config.server_name.clone() ?? full_name(to),
         library_name: "mssql-blood",
         language: config.language.clone(),
         database: to.database.clone(),
@@ -268,7 +302,7 @@ priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Opti
             match t {
                 .LoginAck(ack) => { check_version(ack.tds_version)?; accepted = true }
                 .EnvChange(.Routing { server, port, database }) => if route is .None {
-                    route = .Some(Target { host: server.clone(), port, database: (database ?? to.database).clone() })
+                    route = .Some(next_target(server, port, database ?? to.database))
                 },
                 .FeatureExtAck(all) => for f in all {
                     if f.id == tds.FEATURE_FED_AUTH { c.token_used = true }

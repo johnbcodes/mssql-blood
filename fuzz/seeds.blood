@@ -77,6 +77,11 @@ fn seeds(which: u64) -> Vec<Vec<u8>> fails { tds.Error } {
             out
         }
         8 => [after([0], tokens_v1()?), after([1], tokens([classification()])?[1..])],
+        9 => {
+            let out = std.bytes.Bytes.new()
+            tds.Instance { server: "DB1", name: "SQLEXPRESS", version: "17.0.1000.7", port: .Some(49172), pipe: .Some("\\\\DB1\\pipe\\sql\\query") }.write(mut out)?
+            [out.into_vec()]
+        }
         // Any bytes will do for these.
         _ => [[((k * 37 + n * 11) % 256).to_u8() for k in 0..200] for n in 0..8],
     }

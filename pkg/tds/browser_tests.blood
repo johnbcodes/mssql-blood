@@ -1,0 +1,79 @@
+/// Questions to SQL Server Browser and its answers.
+namespace tds
+
+priv fn browser_says(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(5)
+    out.push_u16_le(text.len.to_u16())
+    out.push_str(text)
+    out.into_vec()
+}
+
+priv fn datagram(i: Instance) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    i.write(mut out)?
+    out.into_vec()
+}
+
+priv fn question(name: str) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_instance_request(mut out, name)?
+    out.into_vec()
+}
+
+test "asking for an instance" {
+    assert BROWSER_PORT == 1434
+    assert question("AB")? == [4, 65, 66, 0]
+    let longest = std.text.repeat("x", 32)
+    for name in ["A", "SQLEXPRESS", "É", longest.clone()] { assert read_instance_request(question(name)?)? == name }
+    assert (try question("")) is .Err(.Protocol(_))
+    assert (try question("${longest}x")) is .Err(.TooLong(why)) && why == "the instance name is 33 bytes; the limit is 32"
+    for name in ["a;b", "a\0"] { assert (try question(name)) is .Err(.Protocol(_)) }
+    let bad: Vec<Vec<u8>> = [[], [4], [4, 0], [4, 65, 66], [3, 65, 0], [5, 65, 0]]
+    for b in bad { assert (try read_instance_request(b)) is .Err(.Protocol(_)) }
+}
+
+test "what a real Browser answers" {
+    let i = Instance.read(browser_says("ServerName;ILSUNG1;InstanceName;YUKONSTD;IsClustered;No;Version;9.00.1399.06;tcp;57137;;"))?
+    assert i == Instance { server: "ILSUNG1", name: "YUKONSTD", version: "9.00.1399.06", port: .Some(57137) }
+    let both = Instance.read(browser_says("ServerName;S;InstanceName;I;IsClustered;Yes;Version;16.0.1000.6;np;\\\\S\\pipe\\MSSQL$$I\\sql\\query;tcp;1435;;"))?
+    assert both.clustered && both.port == .Some(1435) && both.pipe == .Some("\\\\S\\pipe\\MSSQL$$I\\sql\\query")
+}
+
+test "an answer is read as it was written" {
+    let plain = Instance { server: "S", name: "I", version: "17.0.1.2" }
+    let full = Instance { server: "S", name: "I", clustered: true, version: "17.0.1.2", port: .Some(65535), pipe: .Some("\\\\S\\pipe\\x") }
+    for i in [plain.clone(), full] { assert Instance.read(datagram(i)?)? == i }
+    assert datagram(plain)? == browser_says("ServerName;S;InstanceName;I;IsClustered;No;Version;17.0.1.2;;")
+    let most = Instance { name: std.text.repeat("x", 65535 - 51) }
+    assert datagram(most)?.len() == 3 + 65535
+    most.name.push("x")
+    assert (try datagram(most)) is .Err(.TooLong(why)) && why == "Browser's answer is 65536 bytes; the limit is 65535"
+}
+
+test "which ports count" {
+    let cases: Vec<(str, Option<u16>)> = [("1", .Some(1)), ("65535", .Some(65535)), ("0", .None), ("65536", .None), ("", .None), ("x", .None), ("-1", .None), ("99999999999999999999999", .None)]
+    for (text, port) in cases { assert Instance.read(browser_says("InstanceName;I;tcp;$text;;"))?.port == port }
+}
+
+test "odd answers" {
+    // What follows the end does not count, nor does a name without a value.
+    assert Instance.read(browser_says("InstanceName;I;;;tcp;5;;"))?.port is .None
+    assert Instance.read(browser_says("InstanceName;I;tcp"))? == Instance { name: "I" }
+    assert Instance.read(browser_says("InstanceName;I;via;x;np;;tcp;5;;"))? == Instance { name: "I", port: .Some(5) }
+    assert Instance.read(browser_says("InstanceName;I;np;p;;"))?.pipe == .Some("p")
+    // One that is empty, but whole.
+    assert (try Instance.read([5, 0, 0])) is .Err(.Protocol(why)) && std.text.contains(why, "names no instance")
+    // A name from some other code page.
+    let foreign = browser_says("InstanceName;?;tcp;5;;")
+    foreign[16] = 0xC9
+    assert Instance.read(foreign)? == Instance { name: "\u{FFFD}", port: .Some(5) }
+    let good = browser_says("InstanceName;I;tcp;5;;")
+    for n in 0..good.len() { assert (try Instance.read(good[..n])) is .Err(.Protocol(_)) }
+    good.push(0)
+    assert (try Instance.read(good)) is .Err(.Protocol(_))
+    let question = browser_says("InstanceName;I;tcp;5;;")
+    question[0] = 4
+    assert (try Instance.read(question)) is .Err(.Protocol(_))
+    for text in ["", ";;", "tcp;5;;", "ServerName;S;InstanceName;;"] { assert (try Instance.read(browser_says(text))) is .Err(.Protocol(_)) }
+}

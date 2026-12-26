@@ -2,10 +2,10 @@
     "mutate": ["pkg/mssql"],
     "tests": [
         "pkg/mssql/answer_tests.blood", "pkg/mssql/bulk_tests.blood", "pkg/mssql/classification_tests.blood", "pkg/mssql/client_tests.blood",
-        "pkg/mssql/config_tests.blood", "pkg/mssql/connect_tests.blood", "pkg/mssql/param_tests.blood", "pkg/mssql/pool_tests.blood",
+        "pkg/mssql/config_tests.blood", "pkg/mssql/connect_tests.blood", "pkg/mssql/instance_tests.blood", "pkg/mssql/param_tests.blood", "pkg/mssql/pool_tests.blood",
         "pkg/mssql/recovery_tests.blood", "pkg/mssql/table_tests.blood", "pkg/mssql/token_tests.blood", "pkg/mssql/wire_tests.blood"
     ],
-    "ignoreCalls": ["Protocol", "TooLong", "Unsupported", "Usage", "Lost"],
+    "ignoreCalls": ["Protocol", "TooLong", "Unsupported", "Usage", "Lost", "NoInstance"],
     "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
     "output": "pathogen-report/mssql",
     "incremental": true,
