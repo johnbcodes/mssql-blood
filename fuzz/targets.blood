@@ -3,9 +3,10 @@
 /// trap is a finding: a failed `assert` here, or a check in the code under test.
 namespace fuzz
 
-const NAMES: [str; 10] = [
+const NAMES: [str; 12] = [
     "token_stream", "tds_client", "connection_provider", "connection_provider_network", "connection_provider_context",
     "api_inputs", "parameter_encoding", "bulk_copy", "data_classification", "browser_answer",
+    "der_framing", "always_encrypted",
 ]
 
 /// Runs the target with this place in `NAMES`.
@@ -20,7 +21,9 @@ fn run_target(which: u64, data: [u8]) needs { ossl.Native } {
         6 => { let _ = try parameter_encoding(data) }
         7 => { let _: Option<u64> = try bulk_copy(data) }
         8 => { let _ = try data_classification(data) }
-        _ => { let _ = try browser_answer(data) }
+        9 => { let _ = try browser_answer(data) }
+        10 => { let _ = try der_framing(data) }
+        _ => { let _: Option<u64> = try always_encrypted(data) }
     }
 }
 
@@ -240,7 +243,7 @@ fn bulk_copy(data: [u8]) -> u64 needs { ossl.Native } fails { tds.Error, mssql.E
         // The server can read every row.
         let seen = 0u64
         for m in messages()? {
-            if m.kind is .BulkLoad { seen += tds.read_bulk_load(m.body)?.rows.len() }
+            if m.kind is .BulkLoad { seen += tds.read_bulk_load(m.body, false)?.rows.len() }
         }
         assert seen == taken
         taken
@@ -255,7 +258,7 @@ fn data_classification(data: [u8]) -> u64 fails { tds.Error } {
     let wire: Vec<u8> = [0xA3]
     wire.push_bytes(data[1..])
     let r = std.bytes.Reader.new(wire)
-    let token = tds.read_token(mut r, [], version)?
+    let token = tds.read_token(mut r, [], .{ classification: version })?
     let used = r.pos()
     let .DataClassification(d) = token else { assert false; return 0 }
     let least = 7 + 2 * (d.labels.len() + d.info_types.len() + d.columns.len())
@@ -281,4 +284,74 @@ fn browser_answer(data: [u8]) -> Option<u16> fails { tds.Error } {
     i.write(mut out)?
     assert tds.Instance.read(out.view_of())? == i
     i.port
+}
+
+/// A private key in DER form, which has to become PEM first. A key that OpenSSL takes also works.
+fn der_framing(data: [u8]) -> u64 needs { ossl.Native } fails { ossl.Error } {
+    let pem = "-----BEGIN PRIVATE KEY-----\n${std.enc.base64_str(data, .Standard)}\n-----END PRIVATE KEY-----\n"
+    let key = std.bytes.of_str(pem)
+    let size = ossl.rsa_size(key)?
+    assert size > 0
+    // Its numbers may still not fit each other, so that anything can come out, but only so much.
+    if (try ossl.rsa_wrap(key, [1, 2, 3])) is .Ok(hidden) {
+        assert hidden.len() == size
+        let _ = try ossl.rsa_unwrap(key, hidden)
+    }
+    if (try ossl.rsa_sign(key, [1, 2, 3])) is .Ok(signature) {
+        assert signature.len() <= size
+        let _ = ossl.rsa_verify(key, [1, 2, 3], signature)?
+    }
+    size
+}
+
+/// The first byte picks what to do with the rest: read it as an answer, as decrypted bytes, as a
+/// request, or as what a server says to a client that encrypts. Returns how much of it made sense.
+fn always_encrypted(data: [u8]) -> u64 needs { ossl.Native } fails { tds.Error, mssql.Error } {
+    if data.is_empty() { return 0 }
+    let rest = data[1..]
+    match data[0] % 4 {
+        0 => {
+            let r = tds.TokenReader.new()
+            r.agreed = tds.Agreed { classification: 2, encryption: true }
+            r.push(rest)
+            let n = 0u64
+            while r.next()? is .Some(_) { n += 1 }
+            r.finish()?
+            n
+        }
+        1 => {
+            let i = Input.new(rest)
+            let info = i.info()
+            let value = tds.Value.from_normal(i.blob(400), info)?
+            // A column may hold more than it should, which we then would not write.
+            if (try value.normal(info)) is .Ok(plain) {
+                let again = tds.Value.from_normal(plain, info)?.normal(info)?
+                assert again == plain
+            }
+            1
+        }
+        2 => {
+            let n = 0u64
+            if (try tds.read_rpc(rest)) is .Ok(all) { n += all.calls.len() }
+            if (try tds.read_bulk_load(rest, true)) is .Ok(load) { n += load.rows.len() + 1 }
+            n
+        }
+        _ => {
+            // Two bytes say how much of it is about the parameters.
+            if rest.len() < 2 { return 0 }
+            let cut = 2 + std.bytes.load_u16_le(rest, 0).to_u64() % (rest.len() - 1)
+            let answers: Vec<Vec<u8>> = [framed(greeting()?), framed(welcome_with([tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [1] }])?), framed(rest[2..cut]), framed(rest[cut..])]
+            let script = std.sync.Shared.new_mutex<Script>(Script { answers: move answers })
+            defer std.sync.Shared.release_mutex<Script>(move script)
+            provide { Server(script), Queue, std.sys.Clock.Fixed } {
+                let settings = config()
+                settings.master_keys = [mssql.MasterKey { path: MASTER_PATH, pem: std.Redacted.new(MASTER_PEM.clone()) }]
+                let c = mssql.connect(settings)?
+                defer c.close()
+                let r = c.query("SELECT @a", [mssql.Param.int("a", 1), mssql.Param.text("b", "x").out()])?
+                assert !c.is_open() || c.next()? is .None
+                r.sets.len()
+            }
+        }
+    }
 }

@@ -6,6 +6,14 @@ test "the token seeds are read to the end" {
     for s in seeds(9)? { assert browser_answer(s)? == .Some(49172) }
 }
 
+test "the seeds for Always Encrypted are understood" {
+    provide { ossl.Native } {
+        assert der_framing(seeds(10)?[0])? == 256
+        // Five tokens; one result that a client decrypted; a call; a load of one row; a value.
+        assert [always_encrypted(s)? for s in seeds(11)?] == [6, 1, 1, 2, 1]
+    }
+}
+
 test "the seeds get a client through" {
     provide { ossl.Native } {
         for s in seeds(2)? {
@@ -46,6 +54,9 @@ test "what fuzzing has found stays fixed" {
         let answer: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 97, 15, 38, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0, 1]
         let why: str = try { let _ = bulk_copy(answer)?; "" } catch { mssql.Error.Protocol(why) => why.clone(), _ => ? }
         assert std.text.contains(why, "vector")
+        // A decrypted value that would have to fill a column of gigabytes.
+        let refused: Option<u64> = try always_encrypted([1, 0x1E, 0x1E, 0x9F])
+        assert refused is .None
     }
 }
 

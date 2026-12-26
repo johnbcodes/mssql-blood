@@ -1,0 +1,91 @@
+namespace ossl
+
+/// Made for these tests, and good for nothing else.
+priv const RSA: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDI7aKkdmZVglL7\nKKtxzVcaI+fnL3jT0ucJ97lUfvzUBvTA/tSZsMhsN1+kk3FbYIegmSccCmUfF4cg\nWmZ/jHpTJtz37qgmNLKTW5ktj8MJW6ujHFFv9qBP8I6dQMNKV0sA8whwGVhcF4Pt\n8Lfx6NtsuG36MZPtsYpLq3bUhjIyYUnyhABgRGrtoMLEOECb2RPSZRDViOVxdEtz\nnM6Jv4G3i6SORAFNrMmw6JHRZVGgrBpk3LQcftm5EKoLBk/QIj3TsAAvpHJtbFKR\nZJp28ZMPTs6kTjXK0JCwL3MfZ97FvAYWgViIPr99tfC1mlzU6jPJeW2BYbovfZT3\nJC9mTvXTAgMBAAECggEANCBCM3xr6/8VXAcfAzUMRcHO5dEQ/ZMXUSStNdiD6tWr\nJW525TBRrpFnBKEjpVsTlHxnAwVHWpuV+LS7JpfhHDVW2hNWGCNPuJ7ozEMhjAn2\nKyirj+phiJuVxAILJ/whfyuNotdQbwPCvDXY4q9QTZJDJcc6401N3XesKlJuL1dM\nRgL2vKxzOf/+KRgNRG/s6XDwm530nxxlodRNsuiOIOOJqxtoy5JZGHFdMaaimC/v\nKijiMwIUXJJZ0Y/n7+sW1XPecTZuVK5gA9HPT0+mG972Uy/PaLOk2X6d3RjHUtEF\njpiN4bOCaVueMgDUwWjlJ/gWtbxGTvFr/fNRWtQX8QKBgQDp997cIpJnH5664Vwj\nXTxO9vNWPjTOYyFGkqxxkcvRbI+5WvG0Nd3YA3DCH8YIIItlK7ZFiaNFikwvhTUD\njNm86zlFQQb01vYbEUOjk3l6g3mKfH/JV5Yn53niVx7KNE5fumFQoaqalzF8djPq\nKGUlmmQrTs2psreTvFEO+Q6zJQKBgQDb2UpGqrh9q3LdrhEMpPPHRp9hkMFPcZCm\nxMh/ytZP0NDwAk9C1uUwNnM9SzyhLi3oWwcbnGZS8hthzOQYvYA7wgcRlY39Gq6j\n4NPqX9Nw0WFqESDd+PqqHU7LuFC5FmgxjZIgQlh0z2tgMoaomsmtSziSfAMIwoWT\nn7ekmGmvlwKBgCv5uNura9USLmV1wjmrZpB4/hexrX81RqXbH6pg+uwr+X+fRlrW\n3RGi4+i4zCHu7ARiCOpdCmEhs1wjL2mxaaOGmscXh9UxKiTAQ/RU3bpXR9rtt58C\nZWiuq0wNj+31kt2PTIc5O7W+wUBhfzR9zzUYJce2EhXZT4PnG10zFr45AoGBAIO/\nYZ2brVfSKNHkAF+dcmGXVuf3AYGEQvVNtAGxImFOeAd8utcJROtxlfnDXqAQtn4q\nHsZTIZbPc81WJdMVrQUir23APAjTtpiKoTQxHNrc/w27GgErtbvAOHopCGcCoIoh\nltIyMCRAMM7DOKNNr1JkY5CVNJRJThc7fafrllodAoGAawelUEXMoJzesKJghaIy\n7Oo29mYcVrU28+kzoMephpjmvyVIoUK52g+JHY5R5dZz+Ye3m/VcPwnYwL4+Xquj\nvof7tlzZhoHMYfNGJo4CbwZade0YZjisA9TdxkNqVMG9/93baMu9e0q6ESzfHzQI\nEmp2gksjXkJzOojHOk2kdcs=\n-----END PRIVATE KEY-----\n"
+priv const OTHER_RSA: str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCbcsb41fsx/fMT\n5NAvNUj6wfVZsVAQK4reJz+j2HwVTOuH2iFxWHW1ynK6UIK+jA09+cTQD2X5mt47\nZ5AvSDsOd5MZuFhMLuKDO40TAYojsYFH9L/DG0suH0NdS+IGqlxKzQ1dkY1EJ+3f\nQs6xmvgrIpjz6hJuUFZHGMDbNMq0cLmiUnpJxK+wsinYrZ/1Y4Vq2e4tfCrXXxwC\nsF2pzunoUlzgVoYmJ0E43RVZBr1fdqFJr6mDReyn2ASAC2W1WYlRlbDKPQlT4P2/\n6jcCYAm84F+O0JZdQ4ZYnrb2oS67qmP+/Ap5cdRAk9YKrvmdYIrdat5WGOk15FZG\n88SigaiXAgMBAAECggEATReRIhtNJq/g+37A2Ii+ls3WVhMft8VAa4hfgWx9rTqm\nnItLhqDuT6gFWe1Pyhw+/Pt/5gec9Tse96sW0LwrvbMDmv/XmoCuCZNhFYnv7l+7\n0+nHqIVCta7/g6d8gv2+I8Kp3DuxKZn72HuTcnV+mjXgUSdG2Lqy7zORgaUe2nk/\nV+YCVG83+TFYMAsLOanHbC3NlA8+4UwRkPw5S8RWcWLSU6jPHwhwOOfPmmdrE7ph\nBbdVb+D1emHVCRJOe9hlI9R1W8UzSKFGfm4/bMEOLrtXAuRkK8nd2fTxk7EDHiLS\nuXDz/Psw0+/90qMwsOWJ/SdE1YXTRuXewGm6d6TbsQKBgQDI3QcH8r6Ei8wU2GVg\nm0OGwXgaUW0SjCsCBa9R4iDG6GZL1XS9uGJ+tP6ZlH2IvnuNCMbi5H9JkwWhx85R\n6Ds9WatDhF4rKoycDKyfi1uhjw2T4chYUCJPSLkCt56Vemh7fJVPge8XIMeKCUJi\n1nZMkiGn8xLosw8PXMhvPZxs1QKBgQDGHl3YHaPR8rcouoDGSR6lsJJRHJ+ewYwj\nNhAKYMkKfYqXDGarBPfaLly5F4uqyDm47vG67AppNeB1IK9yXVQ6EkYBNNZaW8QT\nkXXoygPtTuiBTgP7EZJe7xv59p78oXn7UPSe+Xh0Idru5q7+HX2y9FYA/nu/moAq\nvxDMfaYFuwKBgQCie1kyrsQ6yDNAMYRgT3iiS2JyN6f5tvUbX6ngnQFSpbAKbBNR\nXRQf1x2U8q9RrHSZM55e7+OfipSlt9FIJIm3KRAHP85FMNgpa39AWCS5XdTn6V59\nQeVfKT6v2gUoeaqHKdJGTJ8xoEyJdtACz+VGL3eWOmTzY9Us4ispATfGOQKBgQCq\nsaUnO7pWfClklPO4Y21dUjluWxwHuzhTahP97Q+p0ypiI9QdSwWE3OcUrf2u4h4h\ngPWSmCYMKdg+8i9XeKPF+NKJ3Y1FgsT4Gx6ct9kUUCUwqxfw7F3RH3BaOCsY/MNN\nTZ3FjqlCXZz0sppY5O3VDoE/EANsvN/qdH4zwZoWWwKBgFoX+/CJ/cMesivBIipL\nxK4W/KN67HH9kvQnRgXbFItPhxUsEZCE1K4tC/97MTWtsdc2ap1idBSmCOmAShvx\npIdEv2/zJKxooQk01oUaD1pEEMPpfNzL3oP3v6gzctm3fxF5aORH78u5DahEb3jt\no9JLUJLRj+PsSd0wG4bAPa9G\n-----END PRIVATE KEY-----\n"
+
+priv fn key_bytes(pem: str) -> Vec<u8> { std.bytes.of_str(pem).clone() }
+
+priv fn hex_of(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+test "keys that RSA wraps" {
+    provide { Native } {
+        let (key, other) = (key_bytes(RSA), key_bytes(OTHER_RSA))
+        assert rsa_size(key)? == 256
+        // OAEP with SHA-1 leaves 42 bytes less than the key has.
+        for n in [0u64, 1, 32, 214] {
+            let secret = random(n)?
+            let hidden = rsa_wrap(key, secret)?
+            assert hidden.len() == 256 && rsa_unwrap(key, hidden)? == secret && rsa_wrap(key, secret)? != hidden
+            assert (try rsa_unwrap(other, hidden)) is .Err(_)
+            hidden[100] ^= 1
+            assert (try rsa_unwrap(key, hidden)) is .Err(_)
+        }
+        assert (try rsa_wrap(key, random(215)?)) is .Err(_) && (try rsa_unwrap(key, [])) is .Err(_) && (try rsa_unwrap(key, random(257)?)) is .Err(_)
+    }
+}
+
+test "signatures" {
+    provide { Native } {
+        let (key, other) = (key_bytes(RSA), key_bytes(OTHER_RSA))
+        let data = std.bytes.of_str("signed")
+        let made = rsa_sign(key, data)?
+        // What `openssl dgst -sha256 -sign` makes of it.
+        assert std.enc.hex_str(made) == "28be0c4e7198a975222cdd907855d041faf4fa6636169260332133a01d6eef0ded0f44ff961bb546c6cc1f1431e0f0f0098e2aeb07f78b6feb4283a24ed83c973df19ee4c15878a2b9b57ca396f548731822572d4f29da8fcb7420cc0be17636eb1d0dfb3a4c29e165b7cacfc1de3eaa82681a17bc6c6cb38e936625a0e1cb8cb34d843c3270e1936933891e238db3fccbe0cf062d608ccb15d9b6686a298cb6ca8f411a591871dbe74ae602b8544d4204fdb0e38abdcb4e8a2f87abef132b7f5564bdcc6fb0925f88f96a146f0cae5f2c5c1dcf86e4bf275d447ff67bcc680984e3be1acb7b818000deaf15493559c089aa2fb8f83a9058653229b02dab852d"
+        assert rsa_verify(key, data, made)? && !rsa_verify(other, data, made)? && !rsa_verify(key, std.bytes.of_str("Signed"), made)?
+        assert !rsa_verify(key, data, made[0..255])? && !rsa_verify(key, data, [])?
+        made[255] ^= 1
+        assert !rsa_verify(key, data, made)?
+        assert rsa_verify(key, [], rsa_sign(key, [])?)?
+    }
+}
+
+test "RSA needs an RSA private key" {
+    provide { Native } {
+        let why = "this is not an RSA private key in PEM form without a password"
+        // An Ed25519 or EC key, one with a password, a certificate, noise and nothing.
+        for pem in [KEY, LOCKED_KEY, CERT, "noise", ""] {
+            let bad = key_bytes(pem)
+            assert (try rsa_size(bad)) is .Err(e) && e.message == why
+            assert (try rsa_wrap(bad, [1])) is .Err(e) && e.message == why
+            assert (try rsa_unwrap(bad, [1])) is .Err(e) && e.message == why
+            assert (try rsa_sign(bad, [1])) is .Err(e) && e.message == why
+            assert (try rsa_verify(bad, [1], [1])) is .Err(e) && e.message == why
+        }
+        // Text around the key does no harm.
+        assert rsa_size(key_bytes("Bag Attributes\n$RSA"))? == 256
+    }
+}
+
+test "AES" {
+    provide { Native } {
+        // The first block of F.2.5 in NIST SP 800-38A. Another block of padding follows it.
+        let key = hex_of("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?
+        let iv = hex_of("000102030405060708090a0b0c0d0e0f")?
+        let plain = hex_of("6bc1bee22e409f96e93d7e117393172a")?
+        let hidden = aes_encrypt(key, iv, plain)?
+        assert hidden.len() == 32 && std.enc.hex_str(hidden[0..16]) == "f58c4c04d6e5f1ba779eabfb5f7bfbd6"
+        for n in [0u64, 1, 15, 16, 17, 31, 32, 10_000] {
+            let data = random(n)?
+            let sealed = aes_encrypt(key, iv, data)?
+            assert sealed.len() == (n / 16 + 1) * 16 && aes_decrypt(key, iv, sealed)? == data
+        }
+        assert (try aes_decrypt(key, iv, hidden[0..31])) is .Err(_) && (try aes_decrypt(key, iv, [])) is .Err(_) && (try aes_decrypt(key, iv, hidden[0..16])) is .Err(_)
+        assert AES_KEY_LEN == 32 && AES_BLOCK_LEN == 16 && (try aes_decrypt(key, iv, [])) is .Err(e) && e.message == "AES failed"
+        for (k, i) in [(31u64, 16u64), (33, 16), (0, 16), (32, 15), (32, 17), (32, 0)] {
+            assert (try aes_encrypt(random(k)?, random(i)?, plain)) is .Err(_) && (try aes_decrypt(random(k)?, random(i)?, hidden)) is .Err(_)
+        }
+    }
+}
+
+test "random bytes" {
+    provide { Native } {
+        assert random(0)? == [] && random(1)?.len() == 1
+        let (a, b) = (random(32)?, random(32)?)
+        assert a.len() == 32 && a != b && a != Vec.filled(32, 0u8)
+    }
+}

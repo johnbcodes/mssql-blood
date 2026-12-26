@@ -9,6 +9,9 @@ priv const COMMAND_BULK: u16 = 0x00F0
 /// One statement's outcome.
 pub struct ResultSet {
     pub columns: Vec<tds.Column> = [],
+    /// The keys that encrypted columns name. A client that did not turn on Always Encrypted gets such
+    /// columns as plain `varbinary` ones.
+    pub keys: Vec<tds.ColumnKey> = [],
     pub rows: Vec<Vec<tds.Value>> = [],
     /// Sent before the rows, as PRINT and low-severity RAISERROR do.
     pub messages: Vec<tds.ServerMessage> = [],
@@ -112,6 +115,8 @@ pub struct Settings {
     /// Confirm a connection reset that a request asks for.
     pub reset_ack: bool = true,
     pub classification: ClassificationAck = .AsRequested,
+    /// The answer to a client that asks for Always Encrypted. The mock does not encrypt or decrypt.
+    pub column_encryption: Option<u8> = .None,
     /// The answer to a client that offers the JSON type.
     pub json: Option<Vec<u8>> = .None,
     pub collation: tds.Collation = tds.Collation.latin1(),
@@ -124,7 +129,13 @@ pub struct Settings {
 }
 
 /// A response in wire form.
-priv struct Answer { tokens: Vec<u8>, delay: u64, close: bool }
+priv struct Answer {
+    tokens: Vec<u8>,
+    /// The same for a client with Always Encrypted.
+    for_encryption: Vec<u8>,
+    delay: u64,
+    close: bool,
+}
 
 /// The queries the mock knows, and its settings. Queries match without regard to case or
 /// surrounding space. Any other query gets a bare DONE.
@@ -144,7 +155,7 @@ priv fn key_of(sql: str) -> str { std.text.upper(std.text.trim(sql)) }
 
 /// Sets the answer to a query, replacing any before it. Fails if a value does not fit its column.
 pub fn Script.on(mut s: Script, sql: str, response: Response) fails { tds.Error } {
-    let answer = Answer { tokens: response_tokens(response)?, delay: nanos_of(response.delay), close: response.close }
+    let answer = Answer { tokens: response_tokens(response, false)?, for_encryption: response_tokens(response, true)?, delay: nanos_of(response.delay), close: response.close }
     s.answers.insert(key_of(sql), move answer)
 }
 
@@ -183,8 +194,9 @@ priv fn error_tokens(number: u32, message: str) -> Vec<u8> fails { tds.Error } {
     tokens_of([.Error(error_message(number, 16, message.clone())), done(tds.DONE_ERROR, 0)])?
 }
 
-priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
+priv fn response_tokens(r: Response, encryption: bool) -> Vec<u8> fails { tds.Error } {
     let w = tds.TokenWriter.new()
+    w.agreed.encryption = encryption
     if r.database is .Some(d) { w.push(.EnvChange(.Database { new: d.clone(), old: "" }))? }
     if r.language is .Some(l) { w.push(.EnvChange(.Language { new: l.clone(), old: "" }))? }
     if r.transaction is .Some(change) {
@@ -207,7 +219,7 @@ priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
         let last = i + 1 == r.sets.len() || set.error is .Some(_)
         let more: u16 = if last { 0 } else { tds.DONE_MORE }
         if set.error is .None {
-            w.push(.Columns(set.columns.clone()))?
+            w.push(if set.keys.is_empty() { .Columns(set.columns.clone()) } else { .EncryptedColumns { keys: set.keys.clone(), columns: set.columns.clone() } })?
             w.push_raw(set.after_columns)
         }
         for m in set.messages { w.push(.Info(m.clone()))? }

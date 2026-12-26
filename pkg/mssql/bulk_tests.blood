@@ -239,7 +239,7 @@ test "a bulk copy in packets" {
                 let all = heard(shore, 0)
                 assert [m.kind for m in all] == [.SqlBatch, .SqlBatch, .BulkLoad, .SqlBatch, .BulkLoad]
                 for (at, start) in [(2u64, 0i32), (4, 60000)] {
-                    let load = wire(try tds.read_bulk_load(all[at].body))?
+                    let load = wire(try tds.read_bulk_load(all[at].body, false))?
                     assert load.rows.len() == 60000 && load.rows[0] == [.Int(start)] && load.rows[59999] == [.Int(start + 59999)]
                 }
             }?

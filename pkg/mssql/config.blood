@@ -60,6 +60,9 @@ pub struct Config {
     /// Asks for what the database's owner declared about sensitive data: `RowSet.classification`.
     /// Servers before 2019 do not tell, so see `Client.classifies`.
     pub classification: bool = false,
+    /// The keys for Always Encrypted, which is on if there are any. The client then encrypts and decrypts
+    /// by itself what the server keeps encrypted. See `Client.always_encrypted`.
+    pub master_keys: Vec<MasterKey> = [],
     /// The language of messages. The login's own default if empty.
     pub language: str = "",
 }

@@ -20,6 +20,12 @@ pub shareable extern service ossl.Native {
     priv fn version(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_version"
     priv fn alpn(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_alpn"
     priv fn error(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_error"
+    priv fn rsa_size(pem: [u8], mut err: [u8]) -> i32 = "bossl_rsa_size"
+    priv fn rsa_crypt(wrap: i32, pem: [u8], d: [u8], mut out: [u8], mut err: [u8]) -> i32 = "bossl_rsa_crypt"
+    priv fn rsa_sign(pem: [u8], d: [u8], mut out: [u8], mut err: [u8]) -> i32 = "bossl_rsa_sign"
+    priv fn rsa_verify(pem: [u8], d: [u8], signature: [u8], mut err: [u8]) -> i32 = "bossl_rsa_verify"
+    priv fn aes_cbc(encrypt: i32, key: [u8], iv: [u8], d: [u8], mut out: [u8]) -> i32 = "bossl_aes_cbc"
+    priv fn random(mut out: [u8]) -> i32 = "bossl_random"
 }
 
 /// What went wrong, in OpenSSL's words where it gave any.

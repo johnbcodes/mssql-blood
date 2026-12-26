@@ -174,6 +174,7 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
                 match move (try reset_by(mut c, .Some(now.saturating_add(RESET_NS)))) {
                     .Ok(_) => {
                         c.timeout = p.config.timeout
+                        c.always_encrypted = !p.config.master_keys.is_empty()
                         return .Ready(Lease { client: move c, ticket: move ticket })
                     }
                     // Lost while idle, most likely. Another may do.

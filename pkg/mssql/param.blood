@@ -13,6 +13,8 @@ pub struct Param {
     pub value: tds.Value = .Null,
     /// The server sends back what the parameter holds in the end.
     pub output: bool = false,
+    /// Fail rather than send the value to a server that says it does not need to be encrypted.
+    pub secret: bool = false,
 }
 
 pub fn Param.bit(name: str, v: bool) -> Param { Param { name: name.clone(), info: .bit(), value: .Bit(v) } }
@@ -63,6 +65,21 @@ pub fn Param.null(name: str, info: tds.TypeInfo) -> Param { Param { name: name.c
 /// The same parameter, to be sent back.
 pub fn Param.out(move p: Param) -> Param {
     p.output = true
+    move p
+}
+
+/// The same parameter as a `varchar(size)`, `nvarchar(size)` or `varbinary(size)`. Encrypted columns
+/// take no longer type than their own, but a `varchar` of the same size does for a `char`. Do not follow the value's length: the server sees the size.
+pub fn Param.sized(move p: Param, size: u32) -> Param {
+    if p.info.id is .NVarChar | .NChar { p.info.len = size.saturating_mul(2) }
+    else if p.info.id is .VarChar | .Char | .VarBinary | .Binary { p.info.len = size }
+    move p
+}
+
+/// The same parameter, for an encrypted column. Without this the server alone decides what is encrypted
+/// before it gets it, so one that was taken over could ask for everything as it is.
+pub fn Param.encrypted(move p: Param) -> Param {
+    p.secret = true
     move p
 }
 

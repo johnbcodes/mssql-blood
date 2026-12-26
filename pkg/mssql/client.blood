@@ -49,6 +49,7 @@ pub linear struct Client {
     priv token_used: bool = false,
     /// The version of data classification in use, or 0.
     priv classification: u8 = 0,
+    priv sealing: Sealing = .{},
     /// What a reset goes back to.
     priv home: Home = .{},
     /// Differs for every login. A statement's handle is good for one.
@@ -60,6 +61,10 @@ pub linear struct Client {
     /// How long a request may keep us waiting for the server, all waits together. Zero is forever.
     /// A change applies from the next request on.
     pub timeout: std.time.Duration,
+    /// Encrypt parameters and bulk copied values, and decrypt results, where the server keeps them
+    /// encrypted. `Config.master_keys` turns this on. While it is off, encrypted columns give and take
+    /// the encrypted bytes as `varbinary`. A change applies from the next request on.
+    pub always_encrypted: bool = false,
     /// TLS protects everything, not just the login.
     pub encrypted: bool,
     pub server_version: tds.Version,
@@ -206,6 +211,8 @@ priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net
         .Timeout if c.wire.tx.len() == 0 => {
             if (try c.interrupt(.None)) is .Err(_) { c.phase = .Broken }
         }
+        // The answer is not to blame, just what is in it.
+        .Encryption(_) => { let _ = try c.cancel() }
         _ => c.phase = .Broken,
     }
     move e
@@ -271,7 +278,7 @@ priv fn open_request(mut c: Client) fails { Error } {
     c.phase = .Answering
     c.last_packet = false
     c.tokens = tds.TokenReader.new()
-    c.tokens.classification = c.classification
+    c.tokens.agreed = tds.Agreed { classification: c.classification, encryption: c.sealing.agreed }
     c.budget = if c.timeout.ns <= 0 { .None } else { .Some(c.timeout.ns.to_u64().saturating_sub(c.spent)) }
     c.spent = 0
 }
@@ -300,7 +307,8 @@ pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.P
 priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     while true {
         while wire(try c.tokens.next())? is .Some(t) {
-            if absorb(mut c, move t)? is .Some(item) { return .Some(move item) }
+            let shown = reveal(mut c, move t)?
+            if absorb(mut c, move shown)? is .Some(item) { return .Some(move item) }
         }
         if c.last_packet { break }
         let began = std.sys.Clock.now()
@@ -317,7 +325,7 @@ priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std
     let errors = std.mem.take(mut c.errors)
     let failed = c.failed
     c.finish()
-    if failed || !errors.is_empty() { fail .Server(move errors) }
+    if failed || !errors.is_empty() { forget_description(mut c); fail .Server(move errors) }
     .None
 }
 
@@ -389,11 +397,14 @@ pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs {
 
 pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let all: Vec<tds.Parameter> = [text_argument(sql)]
+    let declared = declarations(params)?
     if !params.is_empty() {
-        all.push(text_argument(declarations(params)?))
+        all.push(text_argument(declared))
         for p in params { all.push(argument(p)?) }
     }
-    c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE_SQL), params: move all })?
+    revive(mut c)?
+    if must_ask(mut c, params)? { protect(mut c, mut all, 2, params, sql, declared)? }
+    send_rpc(mut c, tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE_SQL), params: move all })?
 }
 
 /// Calls a stored procedure. Parameters go by name, and those marked `out` come back in
@@ -407,18 +418,25 @@ pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs {
     if procedure.len == 0 { fail .Usage("the procedure has no name") }
     let all: Vec<tds.Parameter> = []
     for p in params { all.push(argument(p)?) }
-    c.start_rpc(tds.RpcCall { procedure: .Name(procedure.clone()), params: move all })?
+    revive(mut c)?
+    if must_ask(mut c, params)? { protect(mut c, mut all, 0, params, call_text(procedure, params)?, declarations(params)?)? }
+    send_rpc(mut c, tds.RpcCall { procedure: .Name(procedure.clone()), params: move all })?
 }
 
 priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     revive(mut c)?
-    c.send_rpc(move call)?
+    send_rpc(mut c, move call)?
 }
 
 /// For calls that only make sense in the session as it is.
-priv fn Client.send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     for i in 0..call.params.len() {
         if call.params[i].info.id is .NVarChar | .NChar { call.params[i].info.collation = c.collation }
+        if call.params[i].encryption is .Some(how) && how.info.id is .NVarChar | .NChar {
+            let same = how.clone()
+            same.info.collation = c.collation
+            call.params[i].encryption = .Some(move same)
+        }
     }
     let body = std.bytes.Bytes.new()
     asked(try tds.write_rpc(mut body, [move call], c.headers()))?
@@ -526,7 +544,8 @@ pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs 
         s = c.statement(p)?
     }
     all[0].value = .Int(s.handle)
-    c.send_rpc(tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
+    if must_ask(mut c, params)? { protect(mut c, mut all, 1, params, s.sql, s.declared)? }
+    send_rpc(mut c, tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: move all })?
     c.collect()?
 }
 
@@ -535,7 +554,7 @@ pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys
     let s = c.statement(p)?
     revive(mut c)?
     if s.session == c.session {
-        c.send_rpc(tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(s.handle) }] })?
+        send_rpc(mut c, tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [tds.Parameter { info: .int(4), value: .Int(s.handle) }] })?
         let _ = c.collect()?
     }
     let _ = c.statements.remove(p.id)

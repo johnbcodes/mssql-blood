@@ -1,7 +1,7 @@
 /* Runs the C half of `ossl` out of memory at every allocation in turn, OpenSSL's own included. Built with
  * sanitizers by memory-checks.sh, it shows that nothing then crashes, leaks, or spoils the next connection.
  *
- *   ossl-memory FOLDER pem|pfx STEP FROM    fails allocation FROM, FROM + STEP, and so on */
+ *   ossl-memory FOLDER pem|pfx|rsa STEP FROM    fails allocation FROM, FROM + STEP, and so on */
 #include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +28,7 @@ static void plain_free(void *p, const char *file, int line) { (void)file; (void)
 #undef calloc
 
 typedef struct { unsigned char data[8192]; size_t len; } File;
-static File chain, key, pfx, root;
+static File chain, key, pfx, root, rsa;
 
 static void load(File *f, const char *folder, const char *name) {
     char path[4096];
@@ -86,14 +86,30 @@ static int unpack(void) {
     return server != NULL;
 }
 
+/* Wraps, signs, encrypts, and undoes all of it. */
+static int seal(void) {
+    unsigned char secret[32], iv[16], hidden[512], signature[512], body[64], out[512], plain[80];
+    char why[256];
+    int ok = bossl_random(secret, sizeof secret) == 1 && bossl_random(iv, sizeof iv) == 1;
+    int n = bossl_rsa_crypt(1, rsa.data, rsa.len, secret, sizeof secret, hidden, sizeof hidden, why, sizeof why);
+    int signed_len = bossl_rsa_sign(rsa.data, rsa.len, secret, sizeof secret, signature, sizeof signature, why, sizeof why);
+    int body_len = bossl_aes_cbc(1, secret, sizeof secret, iv, sizeof iv, secret, sizeof secret, body, sizeof body);
+    ok = ok && n > 0 && signed_len > 0 && body_len == 48 && bossl_rsa_size(rsa.data, rsa.len, why, sizeof why) == n;
+    ok = bossl_rsa_crypt(0, rsa.data, rsa.len, hidden, n > 0 ? (size_t)n : 0, out, sizeof out, why, sizeof why) == 32 && ok && !memcmp(out, secret, 32);
+    ok = bossl_rsa_verify(rsa.data, rsa.len, secret, sizeof secret, signature, signed_len > 0 ? (size_t)signed_len : 0, why, sizeof why) == 1 && ok;
+    ok = bossl_aes_cbc(0, secret, sizeof secret, iv, sizeof iv, body, body_len > 0 ? (size_t)body_len : 0, plain, sizeof plain) == 32 && ok && !memcmp(plain, secret, 32);
+    return ok;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) { fputs("usage: ossl-memory FOLDER pem|pfx STEP FROM\n", stderr); return 2; }
+    if (argc != 5) { fputs("usage: ossl-memory FOLDER pem|pfx|rsa STEP FROM\n", stderr); return 2; }
     if (CRYPTO_set_mem_functions(scarce_malloc, scarce_realloc, plain_free) != 1) { fputs("OpenSSL keeps its own allocator\n", stderr); return 2; }
     load(&chain, argv[1], "chain.pem");
     load(&key, argv[1], "key.pem");
     load(&pfx, argv[1], "leaf.pfx");
     load(&root, argv[1], "root.pem");
-    int (*work)(void) = strcmp(argv[2], "pfx") ? converse : unpack;
+    load(&rsa, argv[1], "rsa.pem");
+    int (*work)(void) = !strcmp(argv[2], "pfx") ? unpack : !strcmp(argv[2], "rsa") ? seal : converse;
     long step = atol(argv[3]), tried = 0;
     if (step < 1 || !work()) { fputs("this does not work even with enough memory\n", stderr); return 1; }
     for (long at = atol(argv[4]);; at += step, tried++) {

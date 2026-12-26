@@ -108,6 +108,8 @@ pub struct Session {
     priv awaits_token: bool,
     /// The client asked for a reset that has not been confirmed.
     priv owes_reset: bool,
+    /// The login turned on Always Encrypted.
+    priv encryption: bool,
 }
 
 /// `encrypts` is what the PRELOGIN answer says about TLS.
@@ -115,7 +117,7 @@ pub fn Session.new(id: u64, encrypts: bool) -> Session {
     Session {
         record: Connection { id, login: tds.Login {} }, changed: false, greeted: false, ended: false, encrypts,
         messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,
-        awaits_token: false, owes_reset: false,
+        awaits_token: false, owes_reset: false, encryption: false,
     }
 }
 
@@ -185,12 +187,12 @@ priv fn answer(mut s: Session, script: Script, m: tds.Message) -> Vec<Stage> fai
             .SqlBatch => {
                 let batch = tds.read_sql_batch(m.body)?
                 note_request(mut s, batch.headers)
-                respond(script.answers.get_cloned(key_of(batch.sql)), 0)?
+                respond(s, script.answers.get_cloned(key_of(batch.sql)), 0)?
             }
             .RpcRequest => call(mut s, script, m.body)?,
             .TransactionManager => transact(mut s, script.settings, tds.read_transaction(m.body)?)?,
             .BulkLoad => {
-                let load = tds.read_bulk_load(m.body)?
+                let load = tds.read_bulk_load(m.body, s.encryption)?
                 let rows = load.rows.len()
                 s.record.loads.push(move load)
                 s.changed = true
@@ -239,8 +241,8 @@ priv fn note_request(mut s: Session, headers: Option<tds.RequestHeaders>) {
     s.changed = true
 }
 
-priv fn respond(found: Option<Answer>, unknown_delay: u64) -> Vec<Stage> fails { tds.Error } {
-    if found is .Some(a) { return [Stage { delay: a.delay, tokens: a.tokens.clone(), close: a.close }] }
+priv fn respond(s: Session, found: Option<Answer>, unknown_delay: u64) -> Vec<Stage> fails { tds.Error } {
+    if found is .Some(a) { return [Stage { delay: a.delay, tokens: if s.encryption { a.for_encryption.clone() } else { a.tokens.clone() }, close: a.close }] }
     [Stage { delay: unknown_delay, tokens: tokens_of([done(0, 0)])? }]
 }
 
@@ -267,7 +269,7 @@ priv fn call(mut s: Session, script: Script, body: [u8]) -> Vec<Stage> fails { t
         }
         _ => ?
     }
-    respond(answer_within(script, std.text.upper(text)), nanos_of(script.settings.rpc_delay))?
+    respond(s, answer_within(script, std.text.upper(text)), nanos_of(script.settings.rpc_delay))?
 }
 
 priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Stage> fails { tds.Error } {
@@ -276,6 +278,7 @@ priv fn log_in(mut s: Session, script: Script, move login: tds.Login) -> Vec<Sta
     s.record.login = move login
     s.awaits_token = false
     s.record.authenticated = true
+    s.encryption = (script.settings.column_encryption ?? 0) != 0 && s.record.login.feature(tds.FEATURE_COLUMN_ENCRYPTION) is .Some(_)
     s.changed = true
     let fed_auth = s.record.login.feature(tds.FEATURE_FED_AUTH) is .Some(_)
     let asks = fed_auth && script.settings.fed_auth && s.record.token is .None
@@ -339,6 +342,9 @@ priv fn welcome_tokens(settings: Settings, c: Connection) -> Vec<u8> fails { tds
     if c.classification() is .Some(asked) {
         let version: Option<u8> = match settings.classification { .AsRequested => .Some(asked), .Version(v) => .Some(v), .Omitted => .None }
         if version is .Some(v) { acks.push(tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [v, 1] }) }
+    }
+    if settings.column_encryption is .Some(version) && c.login.feature(tds.FEATURE_COLUMN_ENCRYPTION) is .Some(_) {
+        acks.push(tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [version] })
     }
     if settings.json is .Some(data) && c.login.feature(tds.FEATURE_JSON) is .Some(_) {
         acks.push(tds.Feature { id: tds.FEATURE_JSON, data: data.clone() })

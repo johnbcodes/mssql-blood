@@ -1,0 +1,76 @@
+/// The cryptography that SQL Server's Always Encrypted needs besides HMAC, which Blood has itself.
+namespace ossl
+
+// 2048 bytes is what the longest RSA key that OpenSSL takes, of 16384 bits, encrypts to and signs with.
+
+pub const AES_KEY_LEN: u64 = 32
+pub const AES_BLOCK_LEN: u64 = 16
+
+priv fn rsa_result(n: i32, out: [u8], err: [u8]) -> Vec<u8> fails { Error } {
+    if n < 0 { fail Error { message: message_in(err) } }
+    out[0..n.to_u64()].to_vec()
+}
+
+/// How many bytes the RSA key encrypts to and signs with. Every `pem` here is a private key in PEM
+/// form without a password; this fails if it is something else.
+pub fn rsa_size(pem: [u8]) -> u64 needs { Native } fails { Error } {
+    let err = [0u8; 256]
+    let n = Native.rsa_size(pem, mut err)
+    if n <= 0 { fail Error { message: message_in(err) } }
+    n.to_u64()
+}
+
+/// Encrypts another key, or anything as short, with RSA-OAEP and SHA-1.
+pub fn rsa_wrap(pem: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let out = [0u8; 2048]
+    let err = [0u8; 256]
+    let n = Native.rsa_crypt(1, pem, data, mut out, mut err)
+    rsa_result(n, out, err)?
+}
+
+/// Undoes `rsa_wrap`.
+pub fn rsa_unwrap(pem: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let out = [0u8; 2048]
+    let err = [0u8; 256]
+    let n = Native.rsa_crypt(0, pem, data, mut out, mut err)
+    rsa_result(n, out, err)?
+}
+
+/// Signs with PKCS #1 v1.5 and SHA-256.
+pub fn rsa_sign(pem: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let out = [0u8; 2048]
+    let err = [0u8; 256]
+    let n = Native.rsa_sign(pem, data, mut out, mut err)
+    rsa_result(n, out, err)?
+}
+
+/// Whether `rsa_sign` made this signature with the same key.
+pub fn rsa_verify(pem: [u8], data: [u8], signature: [u8]) -> bool needs { Native } fails { Error } {
+    let err = [0u8; 256]
+    let n = Native.rsa_verify(pem, data, signature, mut err)
+    if n < 0 { fail Error { message: message_in(err) } }
+    n == 1
+}
+
+/// AES-256 in CBC mode with PKCS #7 padding. On its own this does not show whether anybody changed the
+/// data, so it needs a MAC next to it.
+pub fn aes_encrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } { aes(1, key, iv, data)? }
+
+/// Undoes `aes_encrypt`. Check the MAC first, because how this fails can give data away.
+pub fn aes_decrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } { aes(0, key, iv, data)? }
+
+priv fn aes(encrypt: i32, key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let room = data.len() + AES_BLOCK_LEN
+    let out = std.bytes.Bytes.zeroed(room)
+    let n = Native.aes_cbc(encrypt, key, iv, data, mut out.slice_mut(0, room))
+    if n < 0 { fail Error { message: "AES failed" } }
+    out.truncate(n.to_u64())
+    out.into_vec()
+}
+
+/// So many bytes that nobody can guess.
+pub fn random(n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.zeroed(n)
+    if Native.random(mut out.slice_mut(0, n)) < 0 { fail Error { message: "there are no random numbers" } }
+    out.into_vec()
+}

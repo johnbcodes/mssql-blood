@@ -50,6 +50,61 @@ priv fn after(first: [u8], rest: [u8]) -> Vec<u8> {
     out
 }
 
+const MASTER_PATH: str = "CurrentUser/My/0123456789ABCDEF0123456789ABCDEF01234567"
+/// Made for this, and good for nothing else.
+const MASTER_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDI7aKkdmZVglL7\nKKtxzVcaI+fnL3jT0ucJ97lUfvzUBvTA/tSZsMhsN1+kk3FbYIegmSccCmUfF4cg\nWmZ/jHpTJtz37qgmNLKTW5ktj8MJW6ujHFFv9qBP8I6dQMNKV0sA8whwGVhcF4Pt\n8Lfx6NtsuG36MZPtsYpLq3bUhjIyYUnyhABgRGrtoMLEOECb2RPSZRDViOVxdEtz\nnM6Jv4G3i6SORAFNrMmw6JHRZVGgrBpk3LQcftm5EKoLBk/QIj3TsAAvpHJtbFKR\nZJp28ZMPTs6kTjXK0JCwL3MfZ97FvAYWgViIPr99tfC1mlzU6jPJeW2BYbovfZT3\nJC9mTvXTAgMBAAECggEANCBCM3xr6/8VXAcfAzUMRcHO5dEQ/ZMXUSStNdiD6tWr\nJW525TBRrpFnBKEjpVsTlHxnAwVHWpuV+LS7JpfhHDVW2hNWGCNPuJ7ozEMhjAn2\nKyirj+phiJuVxAILJ/whfyuNotdQbwPCvDXY4q9QTZJDJcc6401N3XesKlJuL1dM\nRgL2vKxzOf/+KRgNRG/s6XDwm530nxxlodRNsuiOIOOJqxtoy5JZGHFdMaaimC/v\nKijiMwIUXJJZ0Y/n7+sW1XPecTZuVK5gA9HPT0+mG972Uy/PaLOk2X6d3RjHUtEF\njpiN4bOCaVueMgDUwWjlJ/gWtbxGTvFr/fNRWtQX8QKBgQDp997cIpJnH5664Vwj\nXTxO9vNWPjTOYyFGkqxxkcvRbI+5WvG0Nd3YA3DCH8YIIItlK7ZFiaNFikwvhTUD\njNm86zlFQQb01vYbEUOjk3l6g3mKfH/JV5Yn53niVx7KNE5fumFQoaqalzF8djPq\nKGUlmmQrTs2psreTvFEO+Q6zJQKBgQDb2UpGqrh9q3LdrhEMpPPHRp9hkMFPcZCm\nxMh/ytZP0NDwAk9C1uUwNnM9SzyhLi3oWwcbnGZS8hthzOQYvYA7wgcRlY39Gq6j\n4NPqX9Nw0WFqESDd+PqqHU7LuFC5FmgxjZIgQlh0z2tgMoaomsmtSziSfAMIwoWT\nn7ekmGmvlwKBgCv5uNura9USLmV1wjmrZpB4/hexrX81RqXbH6pg+uwr+X+fRlrW\n3RGi4+i4zCHu7ARiCOpdCmEhs1wjL2mxaaOGmscXh9UxKiTAQ/RU3bpXR9rtt58C\nZWiuq0wNj+31kt2PTIc5O7W+wUBhfzR9zzUYJce2EhXZT4PnG10zFr45AoGBAIO/\nYZ2brVfSKNHkAF+dcmGXVuf3AYGEQvVNtAGxImFOeAd8utcJROtxlfnDXqAQtn4q\nHsZTIZbPc81WJdMVrQUir23APAjTtpiKoTQxHNrc/w27GgErtbvAOHopCGcCoIoh\nltIyMCRAMM7DOKNNr1JkY5CVNJRJThc7fafrllodAoGAawelUEXMoJzesKJghaIy\n7Oo29mYcVrU28+kzoMephpjmvyVIoUK52g+JHY5R5dZz+Ye3m/VcPwnYwL4+Xquj\nvof7tlzZhoHMYfNGJo4CbwZade0YZjisA9TdxkNqVMG9/93baMu9e0q6ESzfHzQI\nEmp2gksjXkJzOojHOk2kdcs=\n-----END PRIVATE KEY-----\n"
+/// The bytes from 1 to 32 as a column key, wrapped in the key above.
+priv const WRAPPED: str = "016e000001630075007200720065006e00740075007300650072002f006d0079002f00300031003200330034003500360037003800390061006200630064006500660030003100320033003400350036003700380039006100620063006400650066003000310032003300340035003600370037985b8cf88491900e58ee5b228dd741969a55789731c81cda99a418798c32f2135ed5998d9e00c3860affe6774a6905764b7dd0b99b93b33a00e9a8fef206227365aeda3bfb374c70baecdb9f04b60ef392582b92c742f88a147e9a099c0179240cc580f2980bfb2fad736c6cc1a3d059bc75e8828f40f64261037bd104784cfeca7d17f000172c76669298038771b270e7a85bd9d43be75e7f8e97ef134aa363a666b47be8611bf4989c94213f09a562907f07ff720c3ce87f5474720427c27a6f16f611ee1630f6e5fbef4719b5ad8080fb005fa13a977679bba2da77feac0339593bccf05129a0ef48713497cabccaab71c442a5a78cad2db82f6639fc9f73e794682b2e4fee1c2079c58662b95d974111d030b0627d27b266b22a95059a8d9849176f5cb3afa6d123be2bf685e77b13627e239a57923a486df18c00adc5b0690e8c6f2f0ee3fab54bdae62092981360835831bc59747baad156ee762544d3d6af382161f58ec5d050a24df40bfb3299f0100c1af55577392083d20c43ce186a2c5a226a15fd8dfcf6ea2e3a6c77eeb10d9c37958b30dda41276d25601c9095328d515abaf4403cbb3efe636c71b58615f8176e55c908373d8a9e9e1a27c52b85ac8ef6280b5e11cd75ca9fa997e39491fc7e42587c254d4c9b990982102a998ff9f6f24334fb26131a29cdcf9b7825d91bcc27f07ac667fbfde7be47f9e"
+/// The integer 42, encrypted with that.
+priv const SEALED: str = "01f3bf0ef12ac840f812e64ccc8acb5f73d88727899c3599ace8f81ec0dc8cd0f2000102030405060708090a0b0c0d0e0f4d77b46b120695eaeb66b70af77bfc6f"
+
+priv fn hex_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = out.push_hex_decoded(s) catch { std.Malformed { .. } => 0u64 }
+    assert n > 0
+    out
+}
+
+/// An answer with an encrypted column and return value.
+priv fn sealed_answer() -> Vec<u8> fails { tds.Error } {
+    let id = tds.KeyId { database: 5, id: 1, version: 1, stamp: 77 }
+    let how = tds.Cipher { info: .int(4), kind: tds.RANDOMIZED, key: id }
+    let key = tds.ColumnKey { id, wrapped: [tds.WrappedKey { data: hex_of(WRAPPED), store: "MSSQL_CERTIFICATE_STORE", path: MASTER_PATH }] }
+    sealed_tokens([
+        .EncryptedColumns { keys: [move key], columns: [tds.Column { name: "s", info: .varbinary(65), encryption: .Some(how.clone()) }, tds.Column { name: "n", info: .int(4) }] },
+        .Row([.Binary(hex_of(SEALED)), .Int(1)]), .Row([.Null, .Null]), .Done(tds.Done { kind: .InProc, status: tds.DONE_MORE }),
+        .ReturnValue(tds.ReturnValue { name: "@b", status: 1, info: .varbinary(8000), value: .Binary(hex_of(SEALED)), encryption: .Some(move how) }), .Done(tds.Done { kind: .Proc }),
+    ])?
+}
+
+/// The server wants @b encrypted, and @a as it is.
+priv fn sealed_description() -> Vec<u8> fails { tds.Error } {
+    let of: Vec<tds.TypeInfo> = [.int(4), .int(4), .int(4), .int(4), .varbinary(8), .varbinary_max(), .nvarchar(100), .nvarchar(100), .nvarchar(100)]
+    let about: Vec<tds.TypeInfo> = [.int(4), .nvarchar(100), .int(1), .int(1), .int(4), .int(1)]
+    sealed_tokens([
+        .Columns([tds.Column { info: t.clone() } for t in of]),
+        .Row([.Int(1), .Int(5), .Int(1), .Int(1), .Binary([77, 0, 0, 0, 0, 0, 0, 0]), .Binary(hex_of(WRAPPED)), .Text(.from_str("MSSQL_CERTIFICATE_STORE")), .Text(.from_str(MASTER_PATH)), .Text(.from_str("RSA_OAEP"))]),
+        .Done(tds.Done { status: tds.DONE_MORE }),
+        .Columns([tds.Column { info: t.clone() } for t in about]),
+        .Row([.Int(1), .Text(.from_str("@a")), .TinyInt(0), .TinyInt(0), .Int(0), .TinyInt(0)]),
+        .Row([.Int(2), .Text(.from_str("@b")), .TinyInt(2), .TinyInt(1), .Int(1), .TinyInt(1)]),
+        .Done(tds.Done {}),
+    ])?
+}
+
+/// A request and a bulk load with encrypted values.
+priv fn sealed_requests() -> Vec<Vec<u8>> fails { tds.Error } {
+    let how = tds.Cipher { info: .int(4), key: .{ database: 5, id: 1, version: 1, stamp: 77 } }
+    let rpc = std.bytes.Bytes.new()
+    tds.write_rpc(mut rpc, [tds.RpcCall { procedure: .Name("add"), params: [tds.Parameter { name: "@a", info: .varbinary(8000), value: .Binary(hex_of(SEALED)), encryption: .Some(how.clone()) }] }], tds.RequestHeaders {})?
+    let load = std.bytes.Bytes.new()
+    tds.write_bulk_columns(mut load, [tds.Column { name: "s", info: .varbinary(65), flags: 9, encryption: .Some(move how) }], true)?
+    tds.start_bulk_row(mut load)
+    tds.write_bulk_value(mut load, .Binary(hex_of(SEALED)), .varbinary(65))?
+    tds.end_bulk_load(mut load)
+    [rpc.into_vec(), load.into_vec()]
+}
+
 /// Seeds for the target with this place in `NAMES`.
 fn seeds(which: u64) -> Vec<Vec<u8>> fails { tds.Error } {
     match which {
@@ -82,6 +137,20 @@ fn seeds(which: u64) -> Vec<Vec<u8>> fails { tds.Error } {
             tds.Instance { server: "DB1", name: "SQLEXPRESS", version: "17.0.1000.7", port: .Some(49172), pipe: .Some("\\\\DB1\\pipe\\sql\\query") }.write(mut out)?
             [out.into_vec()]
         }
+        10 => {
+            let text = std.text.replace(MASTER_PEM, "\n", "")
+            let body = text["-----BEGIN PRIVATE KEY-----".len..text.len - "-----END PRIVATE KEY-----".len]
+            [std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard) catch { std.Malformed { .. } => [] }]
+        }
+        11 => {
+            let about = sealed_description()?
+            let length: Vec<u8> = [(about.len() % 256).to_u8(), (about.len() / 256).to_u8()]
+            let out: Vec<Vec<u8>> = [after([0], sealed_answer()?), after([3], after(length, after(about, sealed_answer()?)))]
+            for r in sealed_requests()? { out.push(after([2], r)) }
+            // The type int, then a length and the bytes of 42. For the pick of 401 the length takes two.
+            out.push([1, 1, 2, 0, 8, 42, 0, 0, 0, 0, 0, 0, 0])
+            out
+        }
         // Any bytes will do for these.
         _ => [[((k * 37 + n * 11) % 256).to_u8() for k in 0..200] for n in 0..8],
     }
@@ -89,6 +158,6 @@ fn seeds(which: u64) -> Vec<Vec<u8>> fails { tds.Error } {
 
 priv fn tokens_v1() -> Vec<u8> fails { tds.Error } {
     let out = std.bytes.Bytes.new()
-    tds.write_token(mut out, classification(), [], 1)?
+    tds.write_token(mut out, classification(), [], .{ classification: 1 })?
     out.view_of()[1..].to_vec()
 }

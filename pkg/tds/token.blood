@@ -35,6 +35,8 @@ pub struct Column {
     pub user_type: u32 = 0,
     /// The source table's name parts, sent only for `text`, `ntext` and `image`.
     pub table: Vec<str> = [],
+    /// How Always Encrypted protects the column.
+    pub encryption: Option<Cipher> = .None,
 }
 
 /// Which statement a DONE ends: a batch's, a procedure, or one inside a procedure.
@@ -108,6 +110,7 @@ pub struct ReturnValue {
     pub flags: u16 = 0,
     pub info: TypeInfo,
     pub value: Value,
+    pub encryption: Option<Cipher> = .None,
 }
 
 @derive(Eq, Show)
@@ -171,6 +174,8 @@ priv fn name_at(names: [ClassificationName], at: Option<u16>) -> Option<Classifi
 pub enum Token {
     /// The shape of the rows that follow.
     Columns(Vec<Column>),
+    /// The same if some are encrypted, with the keys that they name.
+    EncryptedColumns { keys: Vec<ColumnKey>, columns: Vec<Column> },
     /// A COLMETADATA that repeats no columns, because the client asked for none.
     NoColumns,
     Row(Vec<Value>),
@@ -194,18 +199,26 @@ pub enum Token {
     ColInfo(Vec<u8>),
 }
 
+/// What the login agreed on that changes how later tokens look.
+@derive(Copy, Eq, Show)
+pub struct Agreed {
+    /// The version of data classification, or 0.
+    pub classification: u8 = 0,
+    /// Always Encrypted is on.
+    pub encryption: bool = false,
+}
+
 /// Cuts a server's answer into tokens. Push packet payloads as they arrive; `next` returns `None`
 /// when the next token is not all here yet. It remembers the columns that rows need.
 pub struct TokenReader {
     priv buf: std.bytes.Bytes,
     priv need: u64,
     priv columns: Vec<Column>,
-    /// The data classification version from the login's feature answer, or 0.
-    pub classification: u8,
+    pub agreed: Agreed,
 }
 
 pub fn TokenReader.new() -> TokenReader {
-    TokenReader { buf: std.bytes.Bytes.new(), need: 1, columns: [], classification: 0 }
+    TokenReader { buf: std.bytes.Bytes.new(), need: 1, columns: [], agreed: .{} }
 }
 
 pub fn TokenReader.push(mut t: TokenReader, bytes: [u8]) { t.buf.push_bytes(bytes) }
@@ -220,7 +233,7 @@ pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
     // A cut-off token is not tried again until enough bytes for it could be here.
     if t.buf.len() < t.need { return .None }
     let r = std.bytes.Reader.new(t.buf.view_of())
-    let token = try { read_token(mut r, t.columns, t.classification)? } catch {
+    let token = try { read_token(mut r, t.columns, t.agreed)? } catch {
         Error.Incomplete { need } => { t.need = need; return .None }
         _ => ?
     }
@@ -228,6 +241,7 @@ pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
     t.buf.consume(used)
     t.need = 1
     if token is .Columns(cs) { t.columns = cs.clone() }
+    if token is .EncryptedColumns { columns, .. } { t.columns = columns.clone() }
     if token is .NoColumns { t.columns = [] }
     .Some(move token)
 }
@@ -237,12 +251,11 @@ pub fn TokenReader.finish(t: TokenReader) fails { Error } {
     if t.buf.len() > 0 { fail .Protocol("the answer ends inside a token, with ${t.buf.len()} bytes left") }
 }
 
-/// Reads one token. `columns` describes any row; `classification` is the negotiated data
-/// classification version, or 0.
-pub fn read_token(mut r: std.bytes.Reader, columns: [Column], classification: u8) -> Token fails { Error } {
+/// Reads one token. `columns` describes any row.
+pub fn read_token(mut r: std.bytes.Reader, columns: [Column], agreed: Agreed) -> Token fails { Error } {
     let kind = get_u8(mut r)?
     match kind {
-        TOK_COL_METADATA => read_columns(mut r)?,
+        TOK_COL_METADATA => read_columns(mut r, agreed.encryption)?,
         TOK_ROW => {
             if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
             let row: Vec<Value> = []
@@ -264,7 +277,7 @@ pub fn read_token(mut r: std.bytes.Reader, columns: [Column], classification: u8
             .Done(Done { kind: k, status: get_u16(mut r)?, command: get_u16(mut r)?, rows: get_u64(mut r)? })
         }
         TOK_RETURN_STATUS => .ReturnStatus(get_u32(mut r)?.to_i32()),
-        TOK_RETURN_VALUE => read_return_value(mut r)?,
+        TOK_RETURN_VALUE => read_return_value(mut r, agreed.encryption)?,
         TOK_FEATURE_EXT_ACK => {
             let features = read_features(mut r)?
             for f in features {
@@ -273,8 +286,8 @@ pub fn read_token(mut r: std.bytes.Reader, columns: [Column], classification: u8
             .FeatureExtAck(move features)
         }
         TOK_DATA_CLASSIFICATION => {
-            if classification == 0 { fail .Protocol("data classification arrived without being asked for") }
-            .DataClassification(read_classification(mut r, classification)?)
+            if agreed.classification == 0 { fail .Protocol("data classification arrived without being asked for") }
+            .DataClassification(read_classification(mut r, agreed.classification)?)
         }
         TOK_SESSION_STATE | TOK_FED_AUTH_INFO => {
             let n = get_u32(mut r)?.to_u64()
@@ -329,34 +342,46 @@ priv fn read_short_token(kind: u8, body: [u8]) -> Token fails { Error } {
     }
 }
 
-priv fn read_columns(mut r: std.bytes.Reader) -> Token fails { Error } {
+priv fn read_columns(mut r: std.bytes.Reader, encryption: bool) -> Token fails { Error } {
     let count = get_u16(mut r)?
     if count == 0xFFFF { return .NoColumns }
+    let keys = if encryption { get_keys(mut r)? } else { [] }
     let out: Vec<Column> = []
     for _i in 0..count.to_u64() {
         let user_type = get_u32(mut r)?
         let flags = get_u16(mut r)?
-        if flags & COLUMN_ENCRYPTED != 0 { fail .Unsupported("an encrypted column") }
         let info = TypeInfo.read(mut r)?
         let table: Vec<str> = []
         if info.id is .Text | .NText | .Image {
             for _part in 0..get_u8(mut r)?.to_u64() { table.push(get_us_varchar(mut r)?) }
         }
-        out.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table })
+        let e: Option<Cipher> = if flags & COLUMN_ENCRYPTED != 0 { .Some(get_column_encryption(mut r, keys)?) } else { .None }
+        out.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table, encryption: move e })
     }
+    if !keys.is_empty() { return .EncryptedColumns { keys: move keys, columns: move out } }
     .Columns(move out)
 }
 
-priv fn read_return_value(mut r: std.bytes.Reader) -> Token fails { Error } {
+/// Without Always Encrypted there are no keys, so an encrypted column fails.
+priv fn get_column_encryption(mut r: std.bytes.Reader, keys: [ColumnKey]) -> Cipher fails { Error } {
+    let at = get_u16(mut r)?.to_u64()
+    if at >= keys.len() { fail .Protocol("a column names encryption key $at of ${keys.len()}") }
+    let e = get_encryption(mut r)?
+    e.key = keys[at].id
+    e
+}
+
+priv fn read_return_value(mut r: std.bytes.Reader, encryption: bool) -> Token fails { Error } {
     let ordinal = get_u16(mut r)?
     let name = get_b_varchar(mut r)?
     let status = get_u8(mut r)?
     let user_type = get_u32(mut r)?
     let flags = get_u16(mut r)?
-    if flags & COLUMN_ENCRYPTED != 0 { fail .Unsupported("an encrypted return value") }
+    if flags & COLUMN_ENCRYPTED != 0 && !encryption { fail .Protocol("an encrypted return value arrived without being asked for") }
     let info = TypeInfo.read(mut r)?
+    let e: Option<Cipher> = if flags & COLUMN_ENCRYPTED != 0 { .Some(get_encryption(mut r)?) } else { .None }
     let value = Value.read(mut r, info)?
-    .ReturnValue(ReturnValue { ordinal, name: move name, status, user_type, flags, info: move info, value: move value })
+    .ReturnValue(ReturnValue { ordinal, name: move name, status, user_type, flags, info: move info, value: move value, encryption: move e })
 }
 
 priv fn get_packet_size(mut r: std.bytes.Reader) -> u32 fails { Error } {

@@ -16,10 +16,10 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | Package | What it is |
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
-| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification |
+| `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification, Always Encrypted |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
-| `pkg/ossl` | TLS through the system's OpenSSL 3 |
+| `pkg/ossl` | TLS and cryptography through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
 | `fuzz` | Fuzz targets for libFuzzer |
 
@@ -96,6 +96,7 @@ In your `package.blood`, `mssql_sql` needs `Dep { name: "mssql_sql", allow_ffi: 
 - `INTEGER PRIMARY KEY` does not number rows by itself. Use `bigint IDENTITY PRIMARY KEY`.
 - `TxMode.ReadOnly` refuses `exec` and `returning_*`, and always rolls back. A write inside a query call is undone without a word.
 - `decimal`, `money`, dates, times and GUIDs arrive as text. Access tokens work only if they are set in the `Config`.
+- Encrypted columns can be read. To write them or search in them, use `mssql` itself: the adapter sends numbers as `bigint` and text as `nvarchar(4000)`, which most of them refuse.
 
 ### Data classification
 
@@ -113,6 +114,32 @@ if set.classification is .Some(d) {
 ```
 
 Declarations follow a column into expressions, but not into a temporary table. `Client.classifies` says whether the server takes part at all.
+
+### Always Encrypted
+
+With [Always Encrypted](https://learn.microsoft.com/sql/relational-databases/security/encryption/always-encrypted-database-engine), only clients can read certain columns. The server stores their values without having the keys. Give the client the master key, and it encrypts and decrypts by itself:
+
+```blood
+config.master_keys = [mssql.MasterKey { path: "CurrentUser/My/A1B2...", pem: std.Redacted.new(move pem) }]
+let c = mssql.connect(config)?
+defer c.close()
+
+// ssn char(11) and name nvarchar(50) are encrypted.
+let ssn = mssql.Param.varchar("ssn", "123-45-6789", c.collation)?.sized(11).encrypted()
+let r = c.query("SELECT name FROM people WHERE ssn = @ssn", [move ssn])?
+let _ = c.query("UPDATE people SET name = @name WHERE id = @id", [mssql.Param.text("name", "Ada").sized(50).encrypted(), mssql.Param.int("id", 7)])?
+```
+
+`path` is the `KEY_PATH` of the server's `COLUMN MASTER KEY`, and `pem` the RSA private key that belongs to it. For a certificate in a PFX file, `openssl pkcs12 -in key.pfx -nodes -nocerts` writes that. `MasterKey.new_column_key` makes the `ENCRYPTED_VALUE` for a new `COLUMN ENCRYPTION KEY`, and `MasterKey.wrap_again` the one for changing the master key.
+
+- Before it sends a statement with parameters for the first time, the client asks the server which of them to encrypt. Mark those that must be with `Param.encrypted`, and columns with `BulkOptions.encrypted`. Without that, a server that was taken over could ask for them as they are.
+- The server does not convert encrypted values. A parameter needs the column's type, or a smaller one of its kind: `int` for `bigint`, or `varchar(11)` for `char(11)`, but not `Param.text` for a `varchar`. `Param.sized` sets the size. Values can only be compared for equality, and only in `DETERMINISTIC` columns.
+- If the table's encryption changes, the next statement can fail once. The client then asks again.
+- A value that was changed, or whose key is missing, fails with `Error.Encryption`. The connection stays usable. A server that does not support Always Encrypted fails the login.
+- Values have the same format as in Microsoft's .NET client. Its Rust client, which this project otherwise follows, writes times with fewer than 7 fraction digits in another way.
+- `Client.always_encrypted` turns it off for a while, to get the encrypted bytes as they are.
+
+Keys in Azure Key Vault or a Windows certificate store have to be exported first, and secure enclaves are not supported.
 
 ### Microsoft Entra tokens
 
@@ -200,7 +227,8 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] Table-valued parameters
 - [x] Microsoft Entra access tokens (tested only against the mock server)
 - [ ] Getting Entra tokens without outside help, for service principals and managed identities
-- [ ] Always Encrypted
+- [x] Always Encrypted, with master keys that the program has itself
+- [ ] Always Encrypted with keys in Azure Key Vault, and with secure enclaves
 - [ ] Kerberos
 - [ ] MARS (several active queries on one connection)
 - [x] Connection reset and pooling
@@ -219,7 +247,7 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [ ] Test named instances with a real SQL Server Browser, which needs SQL Server on Windows.
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
-- [ ] A fuzz target for DER keys, once there is Always Encrypted
+- [ ] Test Always Encrypted against values that Microsoft's own clients wrote, not just against their source code
 - [x] Fault-injection testing with [crip](https://github.com/drj613/crip)
 - [x] Mutation testing with [pathogen](https://github.com/drj613/pathogen)
 - [x] Memory checks of the C code with AddressSanitizer and UBSan

@@ -117,7 +117,15 @@ fn framed(body: [u8]) -> Vec<u8> {
 
 fn tokens(all: [tds.Token]) -> Vec<u8> fails { tds.Error } {
     let w = tds.TokenWriter.new()
-    w.classification = tds.CLASSIFICATION_VERSION
+    w.agreed.classification = tds.CLASSIFICATION_VERSION
+    for t in all { w.push(t)? }
+    w.into_vec()
+}
+
+/// The same for a client with Always Encrypted.
+fn sealed_tokens(all: [tds.Token]) -> Vec<u8> fails { tds.Error } {
+    let w = tds.TokenWriter.new()
+    w.agreed = tds.Agreed { classification: tds.CLASSIFICATION_VERSION, encryption: true }
     for t in all { w.push(t)? }
     w.into_vec()
 }
@@ -130,13 +138,17 @@ fn greeting() -> Vec<u8> fails { tds.Error } {
 }
 
 /// The tokens that let a client in.
-fn welcome() -> Vec<u8> fails { tds.Error } {
+fn welcome() -> Vec<u8> fails { tds.Error } { welcome_with([])? }
+
+fn welcome_with(more: [tds.Feature]) -> Vec<u8> fails { tds.Error } {
+    let features: Vec<tds.Feature> = [tds.Feature { id: tds.FEATURE_UTF8, data: [1] }, tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [2, 1] }]
+    for f in more { features.push(f.clone()) }
     tokens([
         .EnvChange(.Database { new: "master", old: "" }),
         .EnvChange(.Collation { new: .Some(tds.Collation.latin1()), old: .None }),
         .EnvChange(.PacketSize { new: 4096, old: 4096 }),
         .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }),
-        .FeatureExtAck([tds.Feature { id: tds.FEATURE_UTF8, data: [1] }, tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [2, 1] }]),
+        .FeatureExtAck(move features),
         .Done(tds.Done {}),
     ])?
 }

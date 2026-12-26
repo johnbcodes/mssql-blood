@@ -658,7 +658,7 @@ test "a bulk load" {
     s.changed = false
     let columns: Vec<tds.Column> = [tds.Column { name: "n", info: .int(4) }]
     let body = std.bytes.Bytes.new()
-    tds.write_bulk_columns(mut body, columns)?
+    tds.write_bulk_columns(mut body, columns, false)?
     for i in 0i32..3 { tds.start_bulk_row(mut body); tds.write_bulk_value(mut body, .Int(i), columns[0].info)? }
     tds.end_bulk_load(mut body)
     assert ask(mut s, script, .BulkLoad, body.view_of(), 0)? == [.Done(tds.Done { status: tds.DONE_COUNT, command: 0xF0, rows: 3 })]
@@ -736,4 +736,46 @@ test "whether a client came to the right instance" {
         (.Some([79, 78, 0]), .Some([1])), (.Some([79, 78, 69, 83, 0]), .Some([1])),
     ]
     for (wanted, said) in cases { assert verdict(wanted, "One") == said }
+}
+
+priv fn sealed_int_column() -> tds.Column {
+    tds.Column { name: "s", info: .varbinary(65), encryption: .Some(tds.Cipher { info: .int(4) }) }
+}
+
+test "Always Encrypted takes both sides" {
+    let keys: Vec<tds.ColumnKey> = [tds.ColumnKey { id: .{} }]
+    let load = std.bytes.Bytes.new()
+    tds.write_bulk_columns(mut load, [sealed_int_column()], true)?
+    tds.end_bulk_load(mut load)
+    for (setting, asks) in [(Option<u8>.None, true), (.Some(0), true), (.Some(1), false), (.Some(1), true)] {
+        let on = setting == .Some(1) && asks
+        let script = Script.new()?
+        script.settings.column_encryption = setting
+        let r = Response.rows([sealed_int_column()], [[.Binary([1, 2])]])
+        r.sets[0].keys = keys.clone()
+        script.on("people", r)?
+        let s = greeted_session(script)?
+        let wish = tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [1] }
+        let welcome = ask(mut s, script, .Login7, login_body(if asks { [move wish] } else { [] })?, 0)?
+        let acks: Vec<tds.Token> = [t.clone() for t in welcome if t is .FeatureExtAck(_)]
+        if setting is .Some(version) && asks { assert acks == [.FeatureExtAck([tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [version] }])] } else { assert acks.is_empty() }
+        // The same answer, with and without what it takes to decrypt it.
+        let out = std.bytes.Bytes.new()
+        let request = std.bytes.Bytes.new()
+        tds.write_message(mut request, .SqlBatch, sql_body("people"), PACKET_SIZE, .Keep)
+        s.push(request.view_of())
+        s.step(script, 0, mut out)?
+        let tokens = tds.TokenReader.new()
+        tokens.agreed.encryption = on
+        tokens.push(out.view_of()[tds.HEADER_LEN..])
+        let first = tokens.next()?
+        if on { assert first is .Some(.EncryptedColumns { keys: got, columns }) && got == keys && columns[0].encryption == sealed_int_column().encryption }
+        else { assert first == .Some(.Columns([tds.Column { name: "s", info: .varbinary(65) }])) }
+        assert tokens.next()? == .Some(.Row([.Binary([1, 2])]))
+        // Only then can a bulk load say how it is encrypted.
+        if on {
+            let _ = ask(mut s, script, .BulkLoad, load.view_of(), 0)?
+            assert s.record.loads[0].columns[0].encryption is .Some(_)
+        }
+    }
 }

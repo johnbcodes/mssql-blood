@@ -1,0 +1,291 @@
+namespace tds
+
+priv fn hex_of(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+/// The value has just these bytes before it is encrypted, and they make the same value again.
+priv fn normally(t: TypeInfo, v: Value, bytes: str) fails { Error, std.Malformed } {
+    let plain = v.normal(t)?
+    assert std.enc.hex_str(plain) == bytes
+    assert Value.from_normal(hex_of(bytes)?, t)? == v
+}
+
+test "values before they are encrypted" {
+    for t in [TypeInfo.bit(), .fixed(.Bit)] {
+        normally(t, .Bit(true), "0100000000000000")?
+        normally(t, .Bit(false), "0000000000000000")?
+    }
+    for t in [TypeInfo.int(1), .fixed(.Int1)] { normally(t, .TinyInt(255), "ff00000000000000")?; normally(t, .TinyInt(0), "0000000000000000")? }
+    for t in [TypeInfo.int(2), .fixed(.Int2)] { normally(t, .SmallInt(-32768), "0080ffffffffffff")?; normally(t, .SmallInt(32767), "ff7f000000000000")? }
+    for t in [TypeInfo.int(4), .fixed(.Int4)] { normally(t, .Int(std.i32.MIN), "00000080ffffffff")?; normally(t, .Int(std.i32.MAX), "ffffff7f00000000")? }
+    for t in [TypeInfo.int(8), .fixed(.Int8)] { normally(t, .BigInt(std.i64.MIN), "0000000000000080")?; normally(t, .BigInt(-2), "feffffffffffffff")? }
+    for t in [TypeInfo.float(4), .fixed(.Float4)] { normally(t, .Real(1.5), "0000c03f")? }
+    for t in [TypeInfo.float(8), .fixed(.Float8)] { normally(t, .Float(-2.0), "00000000000000c0")? }
+    // The high half comes first, for both kinds of money.
+    for t in [TypeInfo { id: .MoneyN, len: 4 }, .fixed(.SmallMoney)] {
+        normally(t, .SmallMoney(1), "0000000001000000")?
+        normally(t, .SmallMoney(std.i32.MIN), "ffffffff00000080")?
+        normally(t, .SmallMoney(std.i32.MAX), "00000000ffffff7f")?
+    }
+    for t in [TypeInfo { id: .MoneyN, len: 8 }, .fixed(.Money)] { normally(t, .Money(0x0000_0002_0000_0001), "0200000001000000")?; normally(t, .Money(-1), "ffffffffffffffff")? }
+    normally(.decimal(5, 2), .Decimal(Decimal { negative: true, lo: 12345, precision: 5, scale: 2 }), "0039300000000000000000000000000000")?
+    normally(TypeInfo { id: .NumericN, len: 17, precision: 38, scale: 0 }, .Decimal(Decimal { hi: 1, lo: 2, precision: 38, scale: 0 }), "0102000000000000000100000000000000")?
+    normally(TypeInfo { id: .Guid, len: 16 }, decoded([16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], TypeInfo { id: .Guid, len: 16 })?, "0102030405060708090a0b0c0d0e0f10")?
+    normally(TypeInfo { id: .DateN, len: 3 }, .Date(1), "010000")?
+    for t in [TypeInfo { id: .DateTimeN, len: 4 }, .fixed(.SmallDateTime)] { normally(t, .SmallDateTime { days: 1, minutes: 2 }, "01000200")? }
+    for t in [TypeInfo { id: .DateTimeN, len: 8 }, .fixed(.DateTime)] { normally(t, .DateTime { days: -1, ticks: 3 }, "ffffffff03000000")? }
+}
+
+test "times always have seven fraction digits before they are encrypted" {
+    // One second is 10^7 ticks of 100 ns, whatever the column keeps.
+    for scale in 0u8..8 {
+        normally(.time(.TimeN, scale), .Time(10_000_000), "8096980000")?
+        normally(.time(.DateTime2N, scale), .DateTime2 { days: 1, ticks: 10_000_000 }, "8096980000010000")?
+        normally(.time(.DateTimeOffsetN, scale), .DateTimeOffset { days: 1, ticks: 10_000_000, offset: -60 }, "8096980000010000c4ff")?
+    }
+    // Digits that the column does not have are still an error.
+    assert (try Value.normal(.Time(1), .time(.TimeN, 6))) is .Err(.TooLong(_)) && (try Value.normal(.Time(10), .time(.TimeN, 6))) is .Ok(_)
+}
+
+test "encrypted text and bytes keep their length, and fill their column later" {
+    let latin = Collation.latin1()
+    normally(.nvarchar(3), .Text(.from_str("é")), "e900")?
+    normally(.nvarchar(3), .Text(.from_str("")), "")?
+    normally(.nvarchar_max(), .Text(.from_str("ab")), "61006200")?
+    normally(.varbinary(3), .Binary([1, 2]), "0102")?
+    normally(.varbinary_max(), .Binary([]), "")?
+    normally(.varchar(3, latin), .Text(.CodePage { bytes: [0x61], collation: latin }), "61")?
+    let fixed: Vec<(TypeInfo, Value, Value)> = [
+        (TypeInfo { id: .Char, len: 3, collation: latin }, .Text(.CodePage { bytes: [0x61], collation: latin }), .Text(.CodePage { bytes: [0x61, 0x20, 0x20], collation: latin })),
+        (TypeInfo { id: .NChar, len: 6, collation: latin }, .Text(.from_str("a")), .Text(.from_str("a  "))),
+        (TypeInfo { id: .Binary, len: 3 }, .Binary([1]), .Binary([1, 0, 0])),
+    ]
+    for (t, short, full) in fixed {
+        let plain = short.normal(t)?
+        assert plain.len() <= 2 && Value.from_normal(plain, t)? == full
+        let whole = full.normal(t)?
+        assert whole.len() == t.len.to_u64() && Value.from_normal(whole, t)? == full
+        // One too many, and longer than the column when it comes back.
+        whole.push_bytes([0x20, 0])
+        assert Value.from_normal(whole, t)? is .Text(_) | .Binary(_)
+    }
+    assert (try Value.normal(.Text(.from_str("abcd")), .nvarchar(3))) is .Err(.TooLong(_)) && (try Value.normal(.Binary([1, 2, 3, 4]), .varbinary(3))) is .Err(.TooLong(_))
+}
+
+test "a server cannot have us fill more than a column can hold" {
+    for id in [TypeId.Char, .NChar, .Binary] {
+        let t = TypeInfo { id, len: 8000, collation: .latin1() }
+        assert Value.from_normal([], t)?.normal(t)?.len() == 8000
+        for len in [8001u32, 0xFFFF, MAX_LEN] { assert (try Value.from_normal([], TypeInfo { id, len, collation: .latin1() })) is .Err(.Protocol(_)) }
+    }
+}
+
+test "what is not encrypted" {
+    for id in [TypeId.Null, .Text, .NText, .Image, .Xml, .Json, .Udt, .Vector, .Variant, .Table] {
+        assert (try Value.normal(.Null, .fixed(id))) is .Err(.Unsupported(_)) && (try Value.from_normal([], .fixed(id))) is .Err(.Unsupported(_))
+    }
+    assert (try Value.normal(.Null, .int(4))) is .Err(.Protocol(why)) && why == "NULL is not encrypted"
+    assert (try Value.normal(.BigInt(1), .int(4))) is .Err(.TooLong(_)) && (try Value.normal(.Text(.from_str("1")), .int(4))) is .Err(_)
+    assert (try Value.normal(.Money(1), TypeInfo { id: .MoneyN, len: 4 })) is .Err(.TooLong(_))
+    // Eight bytes would later be read as another type.
+    assert (try Value.normal(.Real(1.0), .float(8))) is .Err(_) && (try Value.normal(.Float(1.0), .float(4))) is .Err(_)
+    assert (try Value.normal(.SmallDateTime { days: 1, minutes: 1 }, TypeInfo { id: .DateTimeN, len: 8 })) is .Err(_)
+}
+
+test "decrypted bytes that no value has" {
+    let sizes: Vec<(TypeInfo, u64)> = [
+        (.bit(), 8), (.fixed(.Bit), 8), (.int(1), 8), (.fixed(.Int1), 8), (.int(2), 8), (.fixed(.Int2), 8), (.int(4), 8), (.fixed(.Int4), 8), (.int(8), 8), (.fixed(.Int8), 8),
+        (.float(4), 4), (.fixed(.Float4), 4), (.float(8), 8), (.fixed(.Float8), 8), (TypeInfo { id: .MoneyN, len: 4 }, 8), (.fixed(.SmallMoney), 8), (.fixed(.Money), 8), (TypeInfo { id: .MoneyN, len: 8 }, 8),
+        (TypeInfo { id: .Guid, len: 16 }, 16), (TypeInfo { id: .DateN, len: 3 }, 3), (.time(.TimeN, 0), 5), (.time(.DateTime2N, 3), 8), (.time(.DateTimeOffsetN, 7), 10),
+        (TypeInfo { id: .DateTimeN, len: 4 }, 4), (.fixed(.SmallDateTime), 4), (TypeInfo { id: .DateTimeN, len: 8 }, 8), (.fixed(.DateTime), 8),
+    ]
+    for (t, size) in sizes {
+        for n in 0u64..20 {
+            let zeros = [0u8 for _i in 0..n]
+            assert (try Value.from_normal(zeros, t)) is .Ok(_) == (n == size)
+        }
+    }
+    // More than the column can hold: 256, -1, 32768, 2^31, and as much money.
+    for (t, bytes) in [
+        (TypeInfo.int(1), "0001000000000000"), (.int(1), "ffffffffffffffff"), (.fixed(.Int1), "0001000000000000"), (.int(2), "0080000000000000"), (.int(2), "ff7fffffffffffff"),
+        (.int(4), "0000008000000000"), (.int(4), "ffffff7fffffffff"), (.fixed(.SmallMoney), "0000000000000080"), (TypeInfo { id: .MoneyN, len: 4 }, "ffffffffffffff7f"),
+    ] { assert (try Value.from_normal(hex_of(bytes)?, t)) is .Err(.Protocol(_)) }
+}
+
+// --- On the wire ---
+
+priv const KEY_A: KeyId = KeyId { database: 5, id: 6, version: 7, stamp: 0x0807060504030201 }
+priv const KEY_B: KeyId = KeyId { database: 5, id: -1, version: 1, stamp: 9 }
+
+priv fn wrapped(data: Vec<u8>) -> WrappedKey { WrappedKey { data: data.clone(), store: "S", path: "P" } }
+
+priv fn sealed_column(name: str, key: KeyId) -> Column {
+    Column { name: name.clone(), info: .varbinary(65), flags: 1 | COLUMN_ENCRYPTED, encryption: .Some(Cipher { info: .int(4), user_type: 3, kind: RANDOMIZED, key }) }
+}
+
+/// Writes and reads the tokens as if the login had turned on Always Encrypted.
+priv fn sealed_trip(tokens: [Token]) -> Vec<Token> fails { Error } {
+    let w = TokenWriter.new()
+    w.agreed.encryption = true
+    for t in tokens { w.push(t)? }
+    sealed_read(w.into_vec())?
+}
+
+priv fn sealed_read(wire: [u8]) -> Vec<Token> fails { Error } {
+    let r = TokenReader.new()
+    r.agreed.encryption = true
+    r.push(wire)
+    let out: Vec<Token> = []
+    while r.next()? is .Some(t) { out.push(move t) }
+    r.finish()?
+    out
+}
+
+test "encrypted columns on the wire" {
+    let keys: Vec<ColumnKey> = [ColumnKey { id: KEY_A, wrapped: [wrapped([0xAA, 0xBB])] }]
+    let w = TokenWriter.new()
+    w.agreed.encryption = true
+    w.push(.EncryptedColumns { keys: move keys, columns: [sealed_column("a", KEY_A)] })?
+    let wire = w.into_vec()
+    let expected: [u8] = [
+        0x81, 1, 0,
+        // One key, wrapped once: 2 bytes, the store, the path and the algorithm.
+        1, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1,
+        2, 0, 0xAA, 0xBB, 1, 0x53, 0, 1, 0, 0x50, 0, 8, 0x52, 0, 0x53, 0, 0x41, 0, 0x5F, 0, 0x4F, 0, 0x41, 0, 0x45, 0, 0x50, 0,
+        // The column as the server keeps it, then the first key and what is inside.
+        0, 0, 0, 0, 1, 8, 0xA5, 65, 0,
+        0, 0, 3, 0, 0, 0, 0x26, 4, 2, 2, 1,
+        1, 0x61, 0,
+    ]
+    assert wire == expected
+    for n in 1..wire.len() { assert (try sealed_read(wire[0..n])) is .Err(_) }
+    // A key that is not there.
+    let at = wire.len() - 14
+    assert wire[at] == 0
+    wire[at] = 1
+    assert (try sealed_read(wire)) is .Err(.Protocol(_))
+}
+
+test "encrypted results survive a trip" {
+    let named = sealed_column("b", KEY_B)
+    named.encryption = .Some(Cipher { info: .nvarchar(20), algorithm: ALGORITHM_NAMED, algorithm_name: "Mine", normal_form: 3, key: KEY_B })
+    let all: Vec<Token> = [
+        .EncryptedColumns {
+            keys: [ColumnKey { id: KEY_A, wrapped: [wrapped([1]), wrapped([])] }, ColumnKey { id: KEY_B }],
+            columns: [sealed_column("a", KEY_A), move named, Column { name: "c", info: .int(4) }, Column { name: "d", info: TypeInfo { id: .Image, len: 9 }, table: ["t"], encryption: sealed_column("", KEY_A).encryption.clone(), flags: COLUMN_ENCRYPTED }],
+        },
+        .Row([.Binary([1, 2]), .Null, .Int(3), .Null]),
+        .NoColumns,
+        // Without encrypted columns there is still a list of keys, which is empty.
+        .Columns([Column { name: "e", info: .int(4) }]),
+        .Row([.Int(4)]),
+        .ReturnValue(ReturnValue { ordinal: 1, name: "@x", status: 1, flags: COLUMN_ENCRYPTED, info: .varbinary(100), value: .Binary([5]), encryption: .Some(Cipher { info: .int(8), user_type: 2 }) }),
+        .ReturnValue(ReturnValue { ordinal: 1, name: "@z", status: 1, flags: 1 | COLUMN_ENCRYPTED, info: .varbinary(100), value: .Null, encryption: .Some(Cipher { info: .int(8) }) }),
+        .ReturnValue(ReturnValue { ordinal: 2, name: "@y", status: 1, info: .int(4), value: .Null }),
+        .Done(Done { status: 0 }),
+    ]
+    assert sealed_trip(all)? == all
+}
+
+test "a client that did not ask gets the encrypted bytes alone" {
+    let plain = sealed_column("a", KEY_A)
+    plain.encryption = .None
+    plain.flags = 1
+    let w = TokenWriter.new()
+    w.push(.EncryptedColumns { keys: [ColumnKey { id: KEY_A }], columns: [sealed_column("a", KEY_A)] })?
+    w.push(.Row([.Binary([1])]))?
+    let wire = w.into_vec()
+    assert wire == written([.Columns([move plain]), .Row([.Binary([1])])])?
+    assert failure(wire) is .None
+    // The flag, but no login that explains it.
+    wire[8] = 8
+    assert failure(wire) is .Some(.Protocol(_))
+}
+
+test "keys and columns that do not belong together" {
+    assert (try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A }], columns: [sealed_column("a", KEY_B)] }])) is .Err(.Protocol(_))
+    let often: Vec<WrappedKey> = [wrapped([]) for _i in 0..256]
+    assert (try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A, wrapped: often.clone() }], columns: [sealed_column("a", KEY_A)] }])) is .Err(.TooLong(_))
+    let _ = often.pop()?
+    assert (try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A, wrapped: move often }], columns: [sealed_column("a", KEY_A)] }])) is .Ok(_)
+    for (n, fits) in [(0xFFFFu64, true), (0x10000, false)] {
+        let r = try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A, wrapped: [wrapped([7u8 for _i in 0..n])] }], columns: [sealed_column("a", KEY_A)] }])
+        assert r is .Ok(_) == fits && r is .Err(.TooLong(_)) != fits
+    }
+    let many: Vec<ColumnKey> = [ColumnKey { id: KEY_A } for _i in 0..0xFFFF]
+    assert (try sealed_trip([.EncryptedColumns { keys: many.clone(), columns: [sealed_column("a", KEY_A)] }])) is .Ok(_)
+    many.push(ColumnKey { id: KEY_A })
+    assert (try sealed_trip([.EncryptedColumns { keys: move many, columns: [sealed_column("a", KEY_A)] }])) is .Err(.TooLong(_))
+}
+
+test "names around encryption that are too long" {
+    let long = std.text.repeat("n", 256)
+    for (w, what) in [
+        (WrappedKey { data: [], store: long.clone(), path: "" }, "a key store's name"), (WrappedKey { data: [], store: "", path: std.text.repeat("n", 65536) }, "a master key's path"),
+        (WrappedKey { data: [], store: "", path: "", algorithm: long.clone() }, "a key's algorithm"),
+    ] {
+        let r = try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A, wrapped: [w.clone()] }], columns: [sealed_column("a", KEY_A)] }])
+        assert r is .Err(.TooLong(why)) && std.text.contains(why, what)
+    }
+    let named = sealed_column("a", KEY_A)
+    named.encryption = .Some(Cipher { info: .int(4), algorithm: ALGORITHM_NAMED, algorithm_name: move long, key: KEY_A })
+    let r = try sealed_trip([.EncryptedColumns { keys: [ColumnKey { id: KEY_A }], columns: [move named] }])
+    assert r is .Err(.TooLong(why)) && std.text.contains(why, "an encryption algorithm")
+}
+
+test "numbers that the server also knows" {
+    assert [ENCRYPTION_VERSION, ALGORITHM_NAMED, ALGORITHM_AEAD_AES_256, DETERMINISTIC, RANDOMIZED, NORMAL_FORM] == [1, 0, 2, 1, 2, 1]
+}
+
+test "encrypted parameters on the wire" {
+    let p = Parameter { name: "@a", status: PARAM_OUTPUT, info: .varbinary(8000), value: .Binary([9]), encryption: .Some(Cipher { info: .int(4), kind: RANDOMIZED, key: KEY_A }) }
+    let calls: Vec<RpcCall> = [RpcCall { procedure: .Id(PROC_EXECUTE_SQL), params: [p.clone(), Parameter { info: .int(4), value: .Int(1) }] }]
+    let body = rpc_body(calls)?
+    let got = read_rpc(body)?.calls.clone()
+    assert got == calls
+    let tail: [u8] = [
+        2, 0x40, 0, 0x61, 0, 9, 0xA5, 0x40, 0x1F, 1, 0, 9,
+        0x26, 4, 2, 2, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1,
+        // The next one is plain.
+        0, 0, 0x26, 4, 4, 1, 0, 0, 0,
+    ]
+    assert body[body.len() - tail.len()..] == tail
+    let named = calls.clone()
+    named[0].params[0].value = .Null
+    named[0].params[0].encryption = .Some(Cipher { info: .nvarchar_max(), algorithm: ALGORITHM_NAMED, algorithm_name: "Mine", key: KEY_B })
+    assert read_rpc(rpc_body(named)?)?.calls == named
+}
+
+test "a bulk load of encrypted columns" {
+    let a = sealed_column("a", KEY_A)
+    let columns: Vec<Column> = [a.clone(), Column { name: "n", info: .int(4), flags: 9 }, sealed_column("b", KEY_B), sealed_column("c", KEY_A)]
+    let out = std.bytes.Bytes.new()
+    write_bulk_columns(mut out, columns, true)?
+    start_bulk_row(mut out)
+    for (i, v) in [(0u64, Value.Binary([1])), (1, .Int(2)), (2, .Null), (3, .Binary([4]))] { write_bulk_value(mut out, v, columns[i].info)? }
+    end_bulk_load(mut out)
+    let all = out.into_vec()
+    // Each key once, and without its wrapping.
+    assert all[0..24] == [0x81, 4, 0, 2, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]
+    assert read_bulk_load(all, true)? == BulkLoad { columns: columns.clone(), rows: [[.Binary([1]), .Int(2), .Null, .Binary([4])]] }
+    // Without encrypted columns the list of keys is empty, but there.
+    let plain = std.bytes.Bytes.new()
+    write_bulk_columns(mut plain, [Column { name: "n", info: .int(4), flags: 9 }], true)?
+    assert plain.view_of()[0..5] == [0x81, 1, 0, 0, 0]
+    end_bulk_load(mut plain)
+    assert read_bulk_load(plain.view_of(), true)?.columns.len() == 1
+    // And a server that never agreed gets no such thing.
+    let old = std.bytes.Bytes.new()
+    write_bulk_columns(mut old, [move a], false)?
+    end_bulk_load(mut old)
+    let seen = read_bulk_load(old.view_of(), false)?
+    assert seen.columns[0].encryption is .None && seen.columns[0].flags == 1
+}
+
+test "the server's word on Always Encrypted" {
+    assert (try Feature { id: 4, data: [1] }.encryption()) is .Ok(1) && (try Feature { id: 4, data: [0] }.encryption()) is .Ok(0)
+    assert (try Feature { id: 4, data: [2] }.encryption()) is .Err(.Protocol(_)) && (try Feature { id: 4, data: [] }.encryption()) is .Err(.Protocol(_))
+}

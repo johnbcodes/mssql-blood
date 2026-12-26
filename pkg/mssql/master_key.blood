@@ -1,0 +1,97 @@
+/// Column master keys, which Always Encrypted keeps away from the server.
+namespace mssql
+
+/// The only way that column encryption keys are wrapped.
+priv const WRAPPING: str = "RSA_OAEP"
+priv const WRAPPED_VERSION: u8 = 1
+priv const WRAPPED_HEADER_LEN: u64 = 5
+
+/// A column master key: an RSA key that wraps the column encryption keys. The server knows only its
+/// path, as `KEY_PATH` in `CREATE COLUMN MASTER KEY`.
+///
+/// Wherever the key is kept, this package needs it as PEM. For a certificate in a Windows store or a
+/// PFX file, `openssl pkcs12 -in key.pfx -nodes -nocerts` writes that.
+pub struct MasterKey {
+    /// Such as `CurrentUser/My/` and the certificate's thumbprint. Case does not matter.
+    pub path: str,
+    /// The private key, without a password.
+    pub pem: std.Redacted<str>,
+}
+
+/// A new column encryption key that nobody has seen, wrapped in this master key. It is the
+/// `ENCRYPTED_VALUE` for `CREATE COLUMN ENCRYPTION KEY`.
+pub fn MasterKey.new_column_key(k: MasterKey) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let fresh = crypto(try ossl.random(ossl.AES_KEY_LEN))?
+    wrap_key(k, fresh)?
+}
+
+/// The same column encryption key, wrapped in this master key instead of `from`. While master keys
+/// change, `ALTER COLUMN ENCRYPTION KEY ... ADD VALUE` takes it as a second `ENCRYPTED_VALUE`.
+pub fn MasterKey.wrap_again(k: MasterKey, from: MasterKey, wrapped: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let secret = from.unwrap(wrapped)?
+    wrap_key(k, secret)?
+}
+
+/// Wraps a column encryption key of 32 bytes.
+priv fn wrap_key(k: MasterKey, column_key: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let pem = std.bytes.of_str(k.pem.expose())
+    let secret = crypto(try ossl.rsa_wrap(pem, column_key))?
+    let path = tds.Text.from_str(std.text.lower(k.path))
+    if path.bytes().len() / 2 > 32767 { fail .Usage("the master key's path is over 32767 characters") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(WRAPPED_VERSION)
+    out.push_u16_le(path.bytes().len().to_u16())
+    out.push_u16_le(secret.len().to_u16())
+    out.push_bytes(path.bytes())
+    out.push_bytes(secret)
+    let signature = crypto(try ossl.rsa_sign(pem, out.view_of()))?
+    out.push_bytes(signature)
+    out.into_vec()
+}
+
+/// The column encryption key inside. The signature shows that it was wrapped by someone who has the
+/// master key, and not by a server that would like us to use a key it knows.
+priv fn MasterKey.unwrap(k: MasterKey, wrapped: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    if wrapped.len() < WRAPPED_HEADER_LEN { fail .Encryption("a wrapped key is cut short") }
+    if wrapped[0] != WRAPPED_VERSION { fail .Encryption("a wrapped key has the unknown version ${wrapped[0]}") }
+    let from = WRAPPED_HEADER_LEN + std.bytes.load_u16_le(wrapped, 1).to_u64()
+    let to = from + std.bytes.load_u16_le(wrapped, 3).to_u64()
+    if to > wrapped.len() { fail .Encryption("a wrapped key is cut short") }
+    let pem = std.bytes.of_str(k.pem.expose())
+    if !crypto(try ossl.rsa_verify(pem, wrapped[0..to], wrapped[to..]))? {
+        fail .Encryption("a wrapped key was not signed with the master key ${k.path}: it was changed, or that is another key")
+    }
+    crypto(try ossl.rsa_unwrap(pem, wrapped[from..to]))?
+}
+
+/// Finds a mistake in the settings before the first encrypted column does.
+priv fn check_master_keys(all: [MasterKey]) needs { ossl.Native } fails { Error } {
+    for k in all {
+        if k.path.len == 0 { fail .Usage("a master key has no path") }
+        if (try ossl.rsa_size(std.bytes.of_str(k.pem.expose()))) is .Err(e) { fail .Usage("the master key ${k.path}: ${e.message}") }
+    }
+}
+
+/// Unwraps a column encryption key with the first master key that fits, and says which wrapping that
+/// was. Only the caller's own keys count, so a server cannot have us use another.
+priv fn unwrap_any(all: [MasterKey], key: tds.ColumnKey) -> (CellKey, u64) needs { ossl.Native } fails { Error } {
+    let why = Error.Encryption("the server does not say how a column encryption key is wrapped")
+    for i in 0..key.wrapped.len() {
+        let w = key.wrapped[i]
+        let path = std.text.lower(w.path)
+        why = .Encryption("there is no master key for ${w.path} in ${w.store}")
+        for k in all {
+            if std.text.lower(k.path) != path { continue }
+            if std.text.upper(w.algorithm) != WRAPPING { why = .Encryption("a column encryption key is wrapped with ${w.algorithm}, which is not supported"); continue }
+            match move (try k.unwrap(w.data)) {
+                .Ok(root) => return (cell_key(root)?, i),
+                .Err(e) => why = move e,
+            }
+        }
+    }
+    fail move why
+}
+
+priv fn crypto<T>(move r: Result<T, ossl.Error>) -> T fails { Error } {
+    match move r { .Ok(x) => move x, .Err(e) => fail .Encryption(e.message.clone()) }
+}

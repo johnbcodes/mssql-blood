@@ -1,0 +1,240 @@
+/// Always Encrypted: finding out what is encrypted, and doing it on the way out and in.
+namespace mssql
+
+/// How many statements a client remembers the encryption of.
+priv const MAX_DESCRIBED: u64 = 1000
+
+/// A parameter that the server says has to be encrypted.
+priv struct Described { name: str, how: tds.Cipher, key: tds.ColumnKey }
+
+/// What a client knows about encryption.
+priv struct Sealing {
+    master_keys: Vec<MasterKey> = [],
+    /// The server takes part.
+    agreed: bool = false,
+    /// The column encryption keys unwrapped so far, by their wrapping.
+    keys: Vec<(Vec<u8>, CellKey)> = [],
+    /// One for each column of the current result, if any is encrypted.
+    locks: Vec<Option<Lock>> = [],
+    /// The keys of the last call's parameters, for the values that come back in them.
+    outputs: Vec<(str, CellKey)> = [],
+    /// The parameters to encrypt, for each statement that was asked about, and the one in use.
+    described: Map<str, Vec<Described>> = Map.new<str, Vec<Described>>(),
+    using: str = "",
+}
+
+/// Whether requests encrypt and answers get decrypted.
+priv fn seals(c: Client) -> bool { c.always_encrypted && c.sealing.agreed }
+
+priv fn Client.cell_key(mut c: Client, key: tds.ColumnKey) -> CellKey needs { ossl.Native } fails { Error } {
+    for w in key.wrapped { for (data, known) in c.sealing.keys { if data == w.data { return known } } }
+    let (fresh, at) = unwrap_any(c.sealing.master_keys, key)?
+    c.sealing.keys.push((key.wrapped[at].data.clone(), fresh))
+    fresh
+}
+
+/// Decrypts what a token holds, and gives encrypted columns the type of their values.
+priv fn reveal(mut c: Client, move t: tds.Token) -> tds.Token needs { ossl.Native } fails { Error } {
+    match move t {
+        .Columns(cs) => { c.sealing.locks = []; .Columns(move cs) }
+        .EncryptedColumns { keys, columns } => {
+            c.sealing.locks = []
+            if !seals(c) { return .Columns(move columns) }
+            let locks: Vec<Option<Lock>> = []
+            for i in 0..columns.len() {
+                let .Some(how) = columns[i].encryption.clone() else { locks.push(.None); continue }
+                let lock: Option<Lock> = .None
+                for k in keys { if k.id == how.key { lock = .Some(lock_of(c.cell_key(k)?, how, columns[i].info)?); break } }
+                if lock is .None { fail .Protocol("the key of the column \"${columns[i].name}\" is missing") }
+                locks.push(move lock)
+                columns[i].info = how.info.clone()
+                columns[i].user_type = how.user_type
+            }
+            c.sealing.locks = move locks
+            .Columns(move columns)
+        }
+        .Row(row) => {
+            for i in 0..c.sealing.locks.len() { if c.sealing.locks[i] is .Some(l) { row[i] = opened_value(l, row[i])? } }
+            .Row(move row)
+        }
+        .ReturnValue(v) => {
+            if v.encryption.clone() is .Some(how) && seals(c) {
+                let name = std.text.upper(v.name)
+                let key: Option<CellKey> = .None
+                for (n, k) in c.sealing.outputs { if n == name { key = .Some(k) } }
+                let .Some(k) = key else { fail .Encryption("the value of ${v.name} came back encrypted, although it was not sent like that") }
+                v.value = opened_value(lock_of(k, how, v.info)?, v.value)?
+                v.info = how.info.clone()
+                v.user_type = how.user_type
+            }
+            .ReturnValue(move v)
+        }
+        other => move other,
+    }
+}
+
+/// Whether the server has to say which parameters to encrypt. Every request with parameters comes by
+/// here, so this fails for those that must be encrypted and cannot be.
+priv fn must_ask(mut c: Client, params: [Param]) -> bool fails { Error } {
+    c.sealing.outputs = []
+    c.sealing.using = ""
+    if seals(c) { return !params.is_empty() }
+    for p in params { if p.secret { fail .Usage("${at_name(p.name)} has to be encrypted, but Always Encrypted is off") } }
+    false
+}
+
+/// Encrypts the arguments of a request that the server says it needs encrypted. Those for `params`
+/// start at number `first`. `sql` and `declared` are the statement and its parameters.
+priv fn protect(mut c: Client, mut args: Vec<tds.Parameter>, first: u64, params: [Param], sql: str, declared: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let all = c.described(sql, declared, params)?
+    for p in params {
+        let name = std.text.upper(at_name(p.name))
+        // Whoever controls the server could have it say that nothing needs to be encrypted.
+        if p.secret && !names(all, name) { fail .Encryption("${at_name(p.name)} has to be encrypted, but the server wants it as it is") }
+    }
+    for d in all {
+        let found = false
+        for i in 0..params.len() {
+            if std.text.upper(at_name(params[i].name)) != d.name { continue }
+            found = true
+            let how = d.how.clone()
+            how.info = args[first + i].info.clone()
+            let key = c.cell_key(d.key)?
+            let lock = lock_of(key, how, .varbinary_max())?
+            let sealed: tds.Value = match move (try sealed_value(lock, args[first + i].value)) {
+                .Ok(v) => move v,
+                .Err(.Usage(why)) => fail .Usage("${at_name(params[i].name)}: $why"),
+                .Err(e) => fail move e,
+            }
+            let long = sealed is .Binary(b) && b.len() > NARROW_BYTES
+            args[first + i].info = if long { .varbinary_max() } else { .varbinary(NARROW_BYTES.to_u32()) }
+            args[first + i].value = move sealed
+            args[first + i].encryption = .Some(move how)
+            c.sealing.outputs.push((d.name.clone(), key))
+        }
+        if !found { fail .Protocol("the server wants ${d.name} encrypted, which is not a parameter") }
+    }
+}
+
+priv fn names(all: [Described], name: str) -> bool {
+    for d in all { if d.name == name { return true } }
+    false
+}
+
+/// The parameters to encrypt, from memory if the server has said so before.
+priv fn Client.described(mut c: Client, sql: str, declared: str, params: [Param]) -> Vec<Described>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let about = "${c.database.len} ${sql.len} ${c.database}$sql$declared"
+    if c.sealing.described.get_cloned(about) is .Some(known) { c.sealing.using = move about; return known }
+    let before = c.spent
+    let began = std.sys.Clock.now()
+    send_rpc(mut c, tds.RpcCall { procedure: .Name("sp_describe_parameter_encryption"), params: [text_argument(sql), text_argument(declared)] })?
+    let fresh = read_description(c.collect()?)?
+    c.spent = before + (std.sys.Clock.now() - began)
+    // If the key had changed since, we would only find out from an output that we cannot decrypt, after
+    // the statement has run.
+    for p in params { if p.output { return fresh } }
+    if c.sealing.described.len() >= MAX_DESCRIBED { c.sealing.described = Map.new<str, Vec<Described>>() }
+    c.sealing.described.insert(about.clone(), fresh.clone())
+    c.sealing.using = move about
+    fresh
+}
+
+/// After an error the server may want something else by now. Asking again costs little.
+priv fn forget_description(mut c: Client) {
+    let _ = c.sealing.described.remove(c.sealing.using)
+}
+
+/// The first result has a row for each wrapping of each key, the second one for each parameter.
+priv fn read_description(r: Results) -> Vec<Described> fails { Error } {
+    if r.sets.len() < 2 { fail .Protocol("the server did not say which parameters are encrypted") }
+    let keys: Vec<(i64, tds.ColumnKey)> = []
+    for row in r.sets[0].rows {
+        let number = whole(row, 0)?
+        let stamp = bytes_at(row, 4)?
+        if stamp.len() != 8 { fail odd_description() }
+        let id = tds.KeyId { database: small(row, 1)?, id: small(row, 2)?, version: small(row, 3)?, stamp: std.bytes.load_u64_le(stamp, 0) }
+        let w = tds.WrappedKey { data: bytes_at(row, 5)?, store: text_at(row, 6)?, path: text_at(row, 7)?, algorithm: text_at(row, 8)? }
+        let known = false
+        for i in 0..keys.len() { if keys[i].0 == number { keys[i].1.wrapped.push(w.clone()); known = true } }
+        if !known { keys.push((number, tds.ColumnKey { id, wrapped: [move w] })) }
+    }
+    let out: Vec<Described> = []
+    for row in r.sets[1].rows {
+        let kind = byte_at(row, 3)?
+        if kind == 0 { continue }
+        let number = whole(row, 4)?
+        let key: Option<tds.ColumnKey> = .None
+        for (n, k) in keys { if n == number { key = .Some(k.clone()) } }
+        let .Some(k) = key else { fail odd_description() }
+        // The type is the parameter's own.
+        let how = tds.Cipher { info: .fixed(.Null), algorithm: byte_at(row, 2)?, kind, normal_form: byte_at(row, 5)?, key: k.id }
+        out.push(Described { name: std.text.upper(text_at(row, 1)?), how: move how, key: move k })
+    }
+    out
+}
+
+priv fn odd_description() -> Error { .Protocol("the server's answer about encrypted parameters makes no sense") }
+
+priv fn whole(row: [tds.Value], at: u64) -> i64 fails { Error } {
+    if at >= row.len() { fail odd_description() }
+    match row[at] {
+        .TinyInt(n) => n.to_i64(),
+        .SmallInt(n) => n.to_i64(),
+        .Int(n) => n.to_i64(),
+        .BigInt(n) => n,
+        _ => fail odd_description(),
+    }
+}
+
+priv fn small(row: [tds.Value], at: u64) -> i32 fails { Error } {
+    let n = whole(row, at)?
+    if n < -2147483648 || n > 2147483647 { fail odd_description() }
+    n.to_i32()
+}
+
+priv fn byte_at(row: [tds.Value], at: u64) -> u8 fails { Error } {
+    let n = whole(row, at)?
+    if n < 0 || n > 255 { fail odd_description() }
+    n.to_u8()
+}
+
+priv fn bytes_at(row: [tds.Value], at: u64) -> Vec<u8> fails { Error } {
+    if at < row.len() && row[at] is .Binary(b) { b.clone() } else { fail odd_description() }
+}
+
+priv fn text_at(row: [tds.Value], at: u64) -> str fails { Error } {
+    if at < row.len() && row[at] is .Text(t) { wire(try t.text())? } else { fail odd_description() }
+}
+
+/// The statement that stands for a procedure call when asking about its parameters.
+priv fn call_text(procedure: str, params: [Param]) -> str fails { Error } {
+    let out = "EXEC ${quoted_name(procedure)?}"
+    for i in 0..params.len() {
+        let name = checked_name(params[i].name)?
+        out.push(if i == 0 { " " } else { ", " })
+        out.push("$name = $name")
+        if params[i].output { out.push(" OUTPUT") }
+    }
+    out
+}
+
+/// A row of a bulk copy as it goes to the server, or what is wrong with it.
+priv fn seal_row(row: [tds.Value], columns: [tds.Column], locks: [Option<Lock>]) -> Vec<tds.Value> needs { ossl.Native } fails { Error } {
+    let out = row.to_vec()
+    // `put_values` complains about any other length.
+    if row.len() != locks.len() { return move out }
+    for i in 0..row.len() {
+        let .Some(l) = locks[i] else { continue }
+        let done: Result<tds.Value, Error> = try {
+            let fitting = asked(try converted(row[i], l.info))? ?? row[i].clone()
+            sealed_value(l, fitting)?
+        }
+        match move done {
+            .Ok(v) => out[i] = move v,
+            .Err(e) => fail .Usage("column \"${columns[i].name}\": ${e.text()}"),
+        }
+    }
+    out
+}

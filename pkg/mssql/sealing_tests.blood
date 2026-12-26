@@ -1,0 +1,617 @@
+/// Always Encrypted, against `mssql_mock` and against bytes that OpenSSL's own tools made.
+namespace mssql
+
+priv const MASTER_PATH: str = "CurrentUser/My/0123456789ABCDEF0123456789ABCDEF01234567"
+/// Made for these tests, as is OTHER_PEM, and good for nothing else.
+priv const MASTER_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDI7aKkdmZVglL7\nKKtxzVcaI+fnL3jT0ucJ97lUfvzUBvTA/tSZsMhsN1+kk3FbYIegmSccCmUfF4cg\nWmZ/jHpTJtz37qgmNLKTW5ktj8MJW6ujHFFv9qBP8I6dQMNKV0sA8whwGVhcF4Pt\n8Lfx6NtsuG36MZPtsYpLq3bUhjIyYUnyhABgRGrtoMLEOECb2RPSZRDViOVxdEtz\nnM6Jv4G3i6SORAFNrMmw6JHRZVGgrBpk3LQcftm5EKoLBk/QIj3TsAAvpHJtbFKR\nZJp28ZMPTs6kTjXK0JCwL3MfZ97FvAYWgViIPr99tfC1mlzU6jPJeW2BYbovfZT3\nJC9mTvXTAgMBAAECggEANCBCM3xr6/8VXAcfAzUMRcHO5dEQ/ZMXUSStNdiD6tWr\nJW525TBRrpFnBKEjpVsTlHxnAwVHWpuV+LS7JpfhHDVW2hNWGCNPuJ7ozEMhjAn2\nKyirj+phiJuVxAILJ/whfyuNotdQbwPCvDXY4q9QTZJDJcc6401N3XesKlJuL1dM\nRgL2vKxzOf/+KRgNRG/s6XDwm530nxxlodRNsuiOIOOJqxtoy5JZGHFdMaaimC/v\nKijiMwIUXJJZ0Y/n7+sW1XPecTZuVK5gA9HPT0+mG972Uy/PaLOk2X6d3RjHUtEF\njpiN4bOCaVueMgDUwWjlJ/gWtbxGTvFr/fNRWtQX8QKBgQDp997cIpJnH5664Vwj\nXTxO9vNWPjTOYyFGkqxxkcvRbI+5WvG0Nd3YA3DCH8YIIItlK7ZFiaNFikwvhTUD\njNm86zlFQQb01vYbEUOjk3l6g3mKfH/JV5Yn53niVx7KNE5fumFQoaqalzF8djPq\nKGUlmmQrTs2psreTvFEO+Q6zJQKBgQDb2UpGqrh9q3LdrhEMpPPHRp9hkMFPcZCm\nxMh/ytZP0NDwAk9C1uUwNnM9SzyhLi3oWwcbnGZS8hthzOQYvYA7wgcRlY39Gq6j\n4NPqX9Nw0WFqESDd+PqqHU7LuFC5FmgxjZIgQlh0z2tgMoaomsmtSziSfAMIwoWT\nn7ekmGmvlwKBgCv5uNura9USLmV1wjmrZpB4/hexrX81RqXbH6pg+uwr+X+fRlrW\n3RGi4+i4zCHu7ARiCOpdCmEhs1wjL2mxaaOGmscXh9UxKiTAQ/RU3bpXR9rtt58C\nZWiuq0wNj+31kt2PTIc5O7W+wUBhfzR9zzUYJce2EhXZT4PnG10zFr45AoGBAIO/\nYZ2brVfSKNHkAF+dcmGXVuf3AYGEQvVNtAGxImFOeAd8utcJROtxlfnDXqAQtn4q\nHsZTIZbPc81WJdMVrQUir23APAjTtpiKoTQxHNrc/w27GgErtbvAOHopCGcCoIoh\nltIyMCRAMM7DOKNNr1JkY5CVNJRJThc7fafrllodAoGAawelUEXMoJzesKJghaIy\n7Oo29mYcVrU28+kzoMephpjmvyVIoUK52g+JHY5R5dZz+Ye3m/VcPwnYwL4+Xquj\nvof7tlzZhoHMYfNGJo4CbwZade0YZjisA9TdxkNqVMG9/93baMu9e0q6ESzfHzQI\nEmp2gksjXkJzOojHOk2kdcs=\n-----END PRIVATE KEY-----\n"
+priv const OTHER_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCbcsb41fsx/fMT\n5NAvNUj6wfVZsVAQK4reJz+j2HwVTOuH2iFxWHW1ynK6UIK+jA09+cTQD2X5mt47\nZ5AvSDsOd5MZuFhMLuKDO40TAYojsYFH9L/DG0suH0NdS+IGqlxKzQ1dkY1EJ+3f\nQs6xmvgrIpjz6hJuUFZHGMDbNMq0cLmiUnpJxK+wsinYrZ/1Y4Vq2e4tfCrXXxwC\nsF2pzunoUlzgVoYmJ0E43RVZBr1fdqFJr6mDReyn2ASAC2W1WYlRlbDKPQlT4P2/\n6jcCYAm84F+O0JZdQ4ZYnrb2oS67qmP+/Ap5cdRAk9YKrvmdYIrdat5WGOk15FZG\n88SigaiXAgMBAAECggEATReRIhtNJq/g+37A2Ii+ls3WVhMft8VAa4hfgWx9rTqm\nnItLhqDuT6gFWe1Pyhw+/Pt/5gec9Tse96sW0LwrvbMDmv/XmoCuCZNhFYnv7l+7\n0+nHqIVCta7/g6d8gv2+I8Kp3DuxKZn72HuTcnV+mjXgUSdG2Lqy7zORgaUe2nk/\nV+YCVG83+TFYMAsLOanHbC3NlA8+4UwRkPw5S8RWcWLSU6jPHwhwOOfPmmdrE7ph\nBbdVb+D1emHVCRJOe9hlI9R1W8UzSKFGfm4/bMEOLrtXAuRkK8nd2fTxk7EDHiLS\nuXDz/Psw0+/90qMwsOWJ/SdE1YXTRuXewGm6d6TbsQKBgQDI3QcH8r6Ei8wU2GVg\nm0OGwXgaUW0SjCsCBa9R4iDG6GZL1XS9uGJ+tP6ZlH2IvnuNCMbi5H9JkwWhx85R\n6Ds9WatDhF4rKoycDKyfi1uhjw2T4chYUCJPSLkCt56Vemh7fJVPge8XIMeKCUJi\n1nZMkiGn8xLosw8PXMhvPZxs1QKBgQDGHl3YHaPR8rcouoDGSR6lsJJRHJ+ewYwj\nNhAKYMkKfYqXDGarBPfaLly5F4uqyDm47vG67AppNeB1IK9yXVQ6EkYBNNZaW8QT\nkXXoygPtTuiBTgP7EZJe7xv59p78oXn7UPSe+Xh0Idru5q7+HX2y9FYA/nu/moAq\nvxDMfaYFuwKBgQCie1kyrsQ6yDNAMYRgT3iiS2JyN6f5tvUbX6ngnQFSpbAKbBNR\nXRQf1x2U8q9RrHSZM55e7+OfipSlt9FIJIm3KRAHP85FMNgpa39AWCS5XdTn6V59\nQeVfKT6v2gUoeaqHKdJGTJ8xoEyJdtACz+VGL3eWOmTzY9Us4ispATfGOQKBgQCq\nsaUnO7pWfClklPO4Y21dUjluWxwHuzhTahP97Q+p0ypiI9QdSwWE3OcUrf2u4h4h\ngPWSmCYMKdg+8i9XeKPF+NKJ3Y1FgsT4Gx6ct9kUUCUwqxfw7F3RH3BaOCsY/MNN\nTZ3FjqlCXZz0sppY5O3VDoE/EANsvN/qdH4zwZoWWwKBgFoX+/CJ/cMesivBIipL\nxK4W/KN67HH9kvQnRgXbFItPhxUsEZCE1K4tC/97MTWtsdc2ap1idBSmCOmAShvx\npIdEv2/zJKxooQk01oUaD1pEEMPpfNzL3oP3v6gzctm3fxF5aORH78u5DahEb3jt\no9JLUJLRj+PsSd0wG4bAPa9G\n-----END PRIVATE KEY-----\n"
+
+priv fn master() -> MasterKey { MasterKey { path: MASTER_PATH, pem: std.Redacted.new(MASTER_PEM.clone()) } }
+priv fn other_master() -> MasterKey { MasterKey { path: "LocalMachine/My/żółć", pem: std.Redacted.new(OTHER_PEM.clone()) } }
+
+priv fn hex(d: [u8]) -> str { "0x${std.enc.hex_str(d)}" }
+
+priv fn hex_of(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+/// 1, 2, 3 and so on up to 32.
+priv fn root() -> Vec<u8> { [i.to_u8() for i in 1u64..33] }
+
+/// `root`, wrapped in `master` with `openssl pkeyutl` and `openssl dgst`.
+priv const WRAPPED: str = "016e000001630075007200720065006e00740075007300650072002f006d0079002f00300031003200330034003500360037003800390061006200630064006500660030003100320033003400350036003700380039006100620063006400650066003000310032003300340035003600370037985b8cf88491900e58ee5b228dd741969a55789731c81cda99a418798c32f2135ed5998d9e00c3860affe6774a6905764b7dd0b99b93b33a00e9a8fef206227365aeda3bfb374c70baecdb9f04b60ef392582b92c742f88a147e9a099c0179240cc580f2980bfb2fad736c6cc1a3d059bc75e8828f40f64261037bd104784cfeca7d17f000172c76669298038771b270e7a85bd9d43be75e7f8e97ef134aa363a666b47be8611bf4989c94213f09a562907f07ff720c3ce87f5474720427c27a6f16f611ee1630f6e5fbef4719b5ad8080fb005fa13a977679bba2da77feac0339593bccf05129a0ef48713497cabccaab71c442a5a78cad2db82f6639fc9f73e794682b2e4fee1c2079c58662b95d974111d030b0627d27b266b22a95059a8d9849176f5cb3afa6d123be2bf685e77b13627e239a57923a486df18c00adc5b0690e8c6f2f0ee3fab54bdae62092981360835831bc59747baad156ee762544d3d6af382161f58ec5d050a24df40bfb3299f0100c1af55577392083d20c43ce186a2c5a226a15fd8dfcf6ea2e3a6c77eeb10d9c37958b30dda41276d25601c9095328d515abaf4403cbb3efe636c71b58615f8176e55c908373d8a9e9e1a27c52b85ac8ef6280b5e11cd75ca9fa997e39491fc7e42587c254d4c9b990982102a998ff9f6f24334fb26131a29cdcf9b7825d91bcc27f07ac667fbfde7be47f9e"
+
+test "a value's bytes once encrypted" {
+    provide { ossl.Native } {
+        let k = cell_key(root())?
+        assert std.enc.hex_str(k.cipher) == "a95fcb709ee9984771c647c765f5351c3bc77fbf91d0e13c699289d143a4d4d7"
+        assert std.enc.hex_str(k.mac) == "5e63796429de42ebd1a886f948ff46d898a153262c54ee4ac52c338062c05bda"
+        assert std.enc.hex_str(k.iv) == "cc7f08850c91bd6515d404140272116039cfdac80c19cb10def7f25d40661548"
+        // Microsoft's client in Rust has the same numbers in its tests.
+        let pinned = "019dac660c4165242f51d710f8596605a1617825f2089614c621012369280c2364f3fd11c3adb0c685e19a7c6046bc330d64fe00eb7a744ec7ac22966e4946a040"
+        let same = seal_bytes(k, std.bytes.of_str("pinned"), false)?
+        assert std.enc.hex_str(same) == pinned && open_bytes(k, same)? == std.bytes.of_str("pinned")
+        // A random start, here 0 to 15, around the integer 42.
+        let other = hex_of("01f3bf0ef12ac840f812e64ccc8acb5f73d88727899c3599ace8f81ec0dc8cd0f2000102030405060708090a0b0c0d0e0f4d77b46b120695eaeb66b70af77bfc6f")?
+        assert open_bytes(k, other)? == [42, 0, 0, 0, 0, 0, 0, 0]
+        for size in [0u64, 15, 16, 1000] {
+            let plain = Vec.filled(size, 7u8)
+            let (a, b) = (seal_bytes(k, plain, true)?, seal_bytes(k, plain, true)?)
+            assert a != b && open_bytes(k, a)? == plain && open_bytes(k, b)? == plain
+            assert seal_bytes(k, plain, false)? == seal_bytes(k, plain, false)?
+        }
+        for size in [0u64, 16, 31, 33] { assert (try cell_key(Vec.filled(size, 1u8))) is .Err(.Encryption(_)) }
+    }
+}
+
+test "an encrypted value that was changed" {
+    provide { ossl.Native } {
+        let k = cell_key(root())?
+        let sealed = seal_bytes(k, [1, 2, 3], false)?
+        assert sealed.len() == 65
+        for i in 0..65 {
+            let bad = sealed.clone()
+            bad[i] ^= 0x10
+            assert (try open_bytes(k, bad)) is .Err(.Encryption(_))
+            assert (try open_bytes(k, sealed[0..i])) is .Err(.Encryption(why)) && std.text.contains(why, "too short")
+        }
+        let stranger = cell_key(Vec.filled(32, 9u8))?
+        assert (try open_bytes(stranger, sealed)) is .Err(.Encryption(_))
+        let longer = sealed.clone()
+        longer.push(0)
+        assert (try open_bytes(k, longer)) is .Err(.Encryption(_))
+    }
+}
+
+priv fn key_as_sent(data: [u8]) -> tds.ColumnKey {
+    tds.ColumnKey { id: .{ database: 5, id: 1, version: 1, stamp: 77 }, wrapped: [tds.WrappedKey { data: data.to_vec(), store: "MSSQL_CERTIFICATE_STORE", path: MASTER_PATH }] }
+}
+
+test "a column key and its wrapping" {
+    provide { ossl.Native } {
+        let wrapped = hex_of(WRAPPED)?
+        let known = cell_key(root())?
+        let (key, at) = unwrap_any([other_master(), master()], key_as_sent(wrapped))?
+        assert key.mac == known.mac && at == 0
+        // Every byte counts, since all of it is signed.
+        for i in [0u64, 1, 2, 3, 4, 5, 60, 114, 115, 200, 370, 371, 500, wrapped.len() - 1] {
+            let bad = wrapped.clone()
+            bad[i] ^= 1
+            assert (try unwrap_any([master()], key_as_sent(bad))) is .Err(.Encryption(_))
+        }
+        for n in [0u64, 1, 4, 5, 6, 114, 115, 370, 371, wrapped.len() - 1] { assert (try unwrap_any([master()], key_as_sent(wrapped[0..n]))) is .Err(.Encryption(_)) }
+        let why_not = [try unwrap_any([master()], key_as_sent([1, 0, 0, 0, 0])), try unwrap_any([master()], key_as_sent([2, 0, 0, 0, 0])), try unwrap_any([master()], key_as_sent(wrapped[0..371])), try unwrap_any([master()], key_as_sent(wrapped[0..370])), try unwrap_any([master()], key_as_sent(wrapped[0..4]))]
+        let expected = ["not signed", "unknown version 2", "not signed", "cut short", "cut short"]
+        for i in 0..5 { assert why_not[i] is .Err(.Encryption(why)) && std.text.contains(why, expected[i]) }
+        // Our own are the same but for the random parts.
+        let mine = master().wrap_again(master(), wrapped)?
+        assert mine.len() == wrapped.len() && mine != wrapped && mine[0..115] == wrapped[0..115]
+        assert unwrap_any([master()], key_as_sent(mine))?.0.mac == known.mac
+        let fresh = master().new_column_key()?
+        assert unwrap_any([master()], key_as_sent(fresh))?.0.mac != known.mac && fresh != master().new_column_key()?
+        assert (try other_master().wrap_again(other_master(), wrapped)) is .Err(.Encryption(_))
+        let far = MasterKey { path: std.text.repeat("a", 32768), pem: std.Redacted.new(MASTER_PEM.clone()) }
+        assert (try far.new_column_key()) is .Err(.Usage(_))
+        far.path = std.text.repeat("a", 32767)
+        assert far.new_column_key()?.len() == 5 + 65534 + 512
+    }
+}
+
+test "which master key opens a column key" {
+    provide { ossl.Native } {
+        let key = key_as_sent(hex_of(WRAPPED)?)
+        assert (try unwrap_any([], key)) is .Err(.Encryption(why)) && std.text.contains(why, MASTER_PATH) && std.text.contains(why, "MSSQL_CERTIFICATE_STORE")
+        assert (try unwrap_any([other_master()], key)) is .Err(.Encryption(_))
+        // The path is right, but the key is another.
+        let wrong = MasterKey { path: MASTER_PATH, pem: std.Redacted.new(OTHER_PEM.clone()) }
+        assert (try unwrap_any([wrong.clone()], key)) is .Err(.Encryption(_)) && (try unwrap_any([wrong, master()], key)) is .Ok(_)
+        // The key is right, but it is said to be for something else.
+        let elsewhere = MasterKey { path: "elsewhere", pem: std.Redacted.new(MASTER_PEM.clone()) }
+        assert (try unwrap_any([elsewhere], key)) is .Err(.Encryption(why)) && std.text.contains(why, "there is no master key")
+        // Letters in any case.
+        key.wrapped[0].path = std.text.upper(MASTER_PATH)
+        key.wrapped[0].algorithm = "rsa_oaep"
+        assert (try unwrap_any([master()], key)) is .Ok(_)
+        key.wrapped[0].algorithm = "RSA_1_5"
+        assert (try unwrap_any([master()], key)) is .Err(.Encryption(why)) && std.text.contains(why, "RSA_1_5")
+        // The second wrapping will do as well.
+        key.wrapped.push(key_as_sent(hex_of(WRAPPED)?).wrapped[0].clone())
+        assert (try unwrap_any([master()], key)) is .Ok(found) && found.1 == 1
+        key.wrapped = []
+        assert (try unwrap_any([master()], key)) is .Err(.Encryption(_))
+        // Another key length than the cipher needs, though properly signed.
+        let short = wrap_key(master(), Vec.filled(16, 1u8))?
+        assert (try unwrap_any([master()], key_as_sent(short))) is .Err(.Encryption(why)) && std.text.contains(why, "16 bytes")
+    }
+}
+
+test "how a column may be encrypted" {
+    let k = cell_key(root())?
+    let good = tds.Cipher { info: .int(4) }
+    assert (try lock_of(k, good, .varbinary(65))) is .Ok(l) && !l.randomized
+    good.kind = tds.RANDOMIZED
+    assert (try lock_of(k, good, .varbinary(65))) is .Ok(l) && l.randomized
+    for bad in [
+        tds.Cipher { info: .int(4), kind: 0 }, tds.Cipher { info: .int(4), kind: 3 }, tds.Cipher { info: .int(4), normal_form: 0 }, tds.Cipher { info: .int(4), normal_form: 2 },
+        tds.Cipher { info: .int(4), algorithm: 1 }, tds.Cipher { info: .int(4), algorithm: tds.ALGORITHM_NAMED, algorithm_name: "Mine" },
+    ] { assert (try lock_of(k, bad, .varbinary(65))) is .Err(.Encryption(_)) }
+    assert (try lock_of(k, tds.Cipher { info: .int(4), algorithm: 0, algorithm_name: "Mine" }, .varbinary(65))) is .Err(.Encryption(why)) && std.text.contains(why, "Mine")
+    assert (try lock_of(k, tds.Cipher { info: .int(4), algorithm: 1 }, .varbinary(65))) is .Err(e) && e.text() == "Always Encrypted: the encryption algorithm 1 is not supported"
+}
+
+// --- With a server ---
+
+priv fn asking_to_encrypt(port: u16) -> Config { let c = settings(port, .Never); c.master_keys = [master()]; c }
+
+priv fn cipher_of(info: tds.TypeInfo, kind: u8) -> tds.Cipher { tds.Cipher { info: info.clone(), kind, key: .{ database: 5, id: 1, version: 1, stamp: 77 } } }
+
+/// The server's answer about parameters: each with its name and kind of encryption, or 0 for none.
+priv fn description(params: [(str, u8)], wrapped: [u8]) -> mssql_mock.Response {
+    let int = tds.TypeInfo.int(4)
+    let text = tds.TypeInfo.nvarchar(4000)
+    let keys = mssql_mock.ResultSet {
+        columns: columns_of([int.clone(), int.clone(), int.clone(), int.clone(), .varbinary(8), .varbinary_max(), text.clone(), text.clone(), text.clone()]),
+        rows: [[.Int(1), .Int(5), .Int(1), .Int(1), .Binary([77, 0, 0, 0, 0, 0, 0, 0]), .Binary(wrapped.to_vec()), wide("MSSQL_CERTIFICATE_STORE"), wide(MASTER_PATH), wide("RSA_OAEP")]],
+    }
+    let about = mssql_mock.ResultSet { columns: columns_of([int.clone(), text.clone(), .int(1), .int(1), int.clone(), .int(1)]) }
+    for i in 0..params.len() {
+        let (name, kind) = params[i]
+        about.rows.push([.Int(i.to_i32() + 1), wide(name), .TinyInt(2), .TinyInt(kind), .Int(if kind == 0 { 0 } else { 1 }), .TinyInt(1)])
+    }
+    mssql_mock.Response { sets: [move keys, move about] }
+}
+
+priv fn columns_of(infos: [tds.TypeInfo]) -> Vec<tds.Column> { [tds.Column { info: i.clone() } for i in infos] }
+
+/// Runs `body` with a client that has the master key, against a mock that goes along with it.
+@inline priv fn with_sealing<E>(body: |mut Client, std.sync.Mutex<mssql_mock.State>, u16| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
+    let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+    defer let_go(move state)
+    state.with { mut s => s.script.settings.column_encryption = .Some(1) }
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+        defer mock.cancel()
+        let port = mssql_mock.port_of(state)?
+        let c = connect(asking_to_encrypt(port))?
+        defer c.close()
+        body(mut c, state, port)?
+    }
+}
+
+priv fn script(state: std.sync.Mutex<mssql_mock.State>, sql: str, move r: mssql_mock.Response) fails { Error } {
+    asked(state.with { mut s => try s.script.on(sql, r) })?
+}
+
+test "a server has to agree to Always Encrypted" {
+    provide { Machine } {
+        for answer in [Option<u8>.None, .Some(0), .Some(1), .Some(2)] {
+            with_mock<Error>(.Plain) { state, port =>
+                state.with { mut s => s.script.settings.column_encryption = answer }
+                let r = refusal(asking_to_encrypt(port))
+                match answer { .Some(1) => { assert r is .None }, .Some(2) => { assert r is .Some(.Protocol(_)) }, _ => { assert r is .Some(.Encryption(_)) } }
+                assert state.with { mut s => s.connections[0].login.feature(tds.FEATURE_COLUMN_ENCRYPTION).clone() } is .Some(f) && f.data == [1]
+                // Those without keys do not ask, and do not mind.
+                assert refusal(settings(port, .Never)) is .None
+                assert state.with { mut s => s.connections[1].login.feature(tds.FEATURE_COLUMN_ENCRYPTION).clone() } is .None
+            }?
+        }
+    }
+}
+
+test "master keys are checked before anything is sent" {
+    provide { Machine } {
+        with_mock<Error>(.Plain) { state, port =>
+            let c = settings(port, .Never)
+            for bad in [MasterKey { path: "", pem: std.Redacted.new(MASTER_PEM.clone()) }, MasterKey { path: "p", pem: std.Redacted.new("") }, MasterKey { path: "p", pem: std.Redacted.new(KEY.clone()) }] {
+                c.master_keys = [master(), bad.clone()]
+                assert refusal(c) is .Some(.Usage(_))
+                c.user = ""
+                c.password = std.Redacted.new("")
+                match move (try connect_with_token<Error>(c) { _info => std.Redacted.new("token") }) {
+                    .Ok(open) => { open.close(); assert false }
+                    .Err(e) => { assert e is .Usage(why) && std.text.contains(why, "master key") }
+                }
+                c.user = "sa"
+            }
+            assert state.with { mut s => s.connections.len() } == 0
+        }?
+    }
+}
+
+test "results are decrypted" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, port =>
+            let k = cell_key(root())?
+            let wrapped = wire_hex(WRAPPED)?
+            let secret = tds.Column { name: "s", info: .varbinary(65), encryption: .Some(cipher_of(.int(4), tds.RANDOMIZED)) }
+            let r = mssql_mock.Response.rows([int_column("n"), move secret], [[.Int(1), .Binary(sealed_int(k, 10)?)], [.Int(2), .Null], [.Int(3), .Binary(sealed_int(k, -30)?)]])
+            r.sets[0].keys = [key_as_sent(wrapped)]
+            script(state, "people", r.clone())?
+            // Nothing is left of the encryption for the next result.
+            r.sets.push(mssql_mock.ResultSet { columns: [int_column("a"), tds.Column { name: "b", info: .varbinary(9) }], rows: [[.Int(1), .Binary([1])]] })
+            script(state, "both", r.clone())?
+            r.sets[0].rows[1][1] = .Binary([1, 2, 3])
+            script(state, "damaged", r.clone())?
+            r.sets[0].keys = [key_as_sent([1, 2, 3])]
+            script(state, "locked", r)?
+            let got = c.batch("people")?.sets[0].clone()
+            assert got.rows == [[.Int(1), .Int(10)], [.Int(2), .Null], [.Int(3), .Int(-30)]] && got.columns[1].info == .int(4)
+            assert c.batch("both")?.sets[1].rows == [[.Int(1), .Binary([1])]]
+            assert c.sealing.keys.len() == 1
+            for sql in ["damaged", "locked"] {
+                assert (try c.batch(sql)) is .Err(.Encryption(_)) && c.is_open()
+                assert c.batch("SELECT 1")?.sets[0].rows == [[.Int(1)]]
+            }
+            // Row by row, those before the damage still arrive.
+            c.start_batch("damaged")?
+            assert c.next()? is .Some(.Columns(_)) && c.next()? is .Some(.Row(row)) && row[1] == .Int(10)
+            assert (try c.next()) is .Err(.Encryption(_)) && c.is_open()
+            // Skipping them needs no key.
+            c.start_batch("locked")?
+            c.cancel()?
+            c.always_encrypted = false
+            let raw = c.batch("damaged")?.sets[0].clone()
+            assert raw.rows[1][1] == .Binary([1, 2, 3]) && raw.columns[1].info == .varbinary(65)
+            // A client without keys sees the same.
+            let other = connect(settings(port, .Never))?
+            defer other.close()
+            assert other.batch("damaged")?.sets[0].rows == raw.rows
+        }?
+    }
+}
+
+priv fn sealed_int(k: CellKey, n: i32) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let plain = asked(try tds.Value.normal(.Int(n), .int(4)))?
+    seal_bytes(k, plain, true)?
+}
+
+priv fn wire_hex(s: str) -> Vec<u8> fails { Error } { hex_of(s) catch { std.Malformed { .. } => fail .Closed } }
+
+test "columns with keys of their own" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let (one, two) = (key_as_sent(wire_hex(WRAPPED)?), key_as_sent(master().new_column_key()?))
+            two.id = .{ database: 5, id: 2, version: 1, stamp: 78 }
+            let (k1, k2) = (unwrap_any([master()], one)?.0, unwrap_any([master()], two)?.0)
+            let (a, b) = (cipher_of(.int(4), tds.RANDOMIZED), cipher_of(.int(4), tds.RANDOMIZED))
+            b.key = two.id
+            let r = mssql_mock.Response.rows([
+                tds.Column { name: "b", info: .varbinary(65), encryption: .Some(b.clone()) }, tds.Column { name: "a", info: .varbinary(65), encryption: .Some(a.clone()) }, tds.Column { name: "b2", info: .varbinary(65), encryption: .Some(move b) },
+            ], [])
+            // Enough that the damage comes long before the end.
+            for n in 0i32..500 { r.sets[0].rows.push([.Binary(sealed_int(k2, n)?), .Binary(sealed_int(k1, -n)?), .Null]) }
+            r.sets[0].keys = [move one, move two]
+            script(state, "both", r.clone())?
+            r.sets[0].rows[1][0] = .Binary(sealed_int(k1, 1)?)
+            script(state, "swapped", r)?
+            for _i in 0..2 {
+                let rows = c.batch("both")?.sets[0].rows.clone()
+                assert rows.len() == 500 && rows[499] == [.Int(499), .Int(-499), .Null]
+                assert (try c.batch("swapped")) is .Err(.Encryption(_)) && c.is_open()
+            }
+            assert c.sealing.keys.len() == 2
+        }?
+    }
+}
+
+test "parameters are encrypted where the server wants it" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let k = cell_key(root())?
+            script(state, "sp_describe_parameter_encryption", description([("@A", tds.DETERMINISTIC), ("@b", 0), ("@c", tds.RANDOMIZED)], wire_hex(WRAPPED)?))?
+            script(state, "INSERT", .affected(1))?
+            let params = [Param.int("a", 7).encrypted(), Param.text("b", "open"), Param.null("@C", .nvarchar(9))]
+            for _i in 0..2 { let _ = c.query("INSERT", params)? }
+            let calls = calls_of(state)
+            // Asked once, and told twice.
+            assert calls.len() == 3
+            assert [p.value.clone() for p in calls[0].params] == [wide("INSERT"), wide("@a int, @b nvarchar(4000), @C nvarchar(9)")]
+            for call in calls[1..] {
+                let (a, b, n) = (call.params[2].clone(), call.params[3].clone(), call.params[4].clone())
+                assert a.info == .varbinary(8000) && a.encryption == .Some(cipher_of(.int(4), tds.DETERMINISTIC))
+                assert a.value is .Binary(d) && open_bytes(k, d)? == [7, 0, 0, 0, 0, 0, 0, 0]
+                assert b.encryption is .None && b.value == wide("open")
+                assert n.value == .Null && n.info == .varbinary(8000) && n.encryption is .Some(how) && how.info.id == .NVarChar && how.kind == tds.RANDOMIZED
+            }
+            // Other types make another statement. Long values need the larger type.
+            let _ = c.query("INSERT", [Param.bytes("a", Vec.filled(7936, 1u8)), Param.bytes("c", Vec.filled(7935, 1u8))])?
+            let later = calls_of(state)
+            assert later.len() == 5 && later[4].params[2].info == .varbinary_max() && later[4].params[3].info == .varbinary(8000)
+        }?
+    }
+}
+
+test "a server that has something else in mind for the parameters" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let wrapped = wire_hex(WRAPPED)?
+            script(state, "UPDATE", .affected(1))?
+            // Another parameter does not count.
+            script(state, "sp_describe_parameter_encryption", description([("@b", 1)], wrapped))?
+            assert (try c.query("UPDATE 0", [Param.int("a", 7).encrypted(), Param.int("b", 7)])) is .Err(.Encryption(why)) && std.text.contains(why, "@a")
+            // Nothing to encrypt, but the caller knows better.
+            script(state, "sp_describe_parameter_encryption", description([("@a", 0)], wrapped))?
+            assert (try c.query("UPDATE 1", [Param.int("a", 7).encrypted()])) is .Err(.Encryption(why)) && std.text.contains(why, "@a")
+            assert c.query("UPDATE 2", [Param.int("a", 7)])?.affected == [1]
+            // One that is not there, then keys and answers that make no sense.
+            script(state, "sp_describe_parameter_encryption", description([("@z", 1)], wrapped))?
+            assert (try c.query("UPDATE 3", [Param.int("a", 7)])) is .Err(.Protocol(_))
+            script(state, "sp_describe_parameter_encryption", description([("@a", 1)], [1, 2, 3]))?
+            assert (try c.query("UPDATE 4", [Param.int("a", 7)])) is .Err(.Encryption(_))
+            let good = description([("@a", 1)], wrapped)
+            let cases: Vec<(u64, u64, tds.Value)> = [
+                (0, 0, .Null), (0, 0, .Int(2)), (0, 1, wide("x")), (0, 2, .BigInt(2147483648)), (0, 3, .BigInt(-2147483649)), (0, 4, .Binary([1, 2, 3])), (0, 4, .Null), (0, 5, .Null), (0, 6, .Null), (0, 7, .Int(1)), (0, 8, .Null),
+                (1, 1, .Null), (1, 2, .Null), (1, 2, .Int(256)), (1, 3, .Int(-1)), (1, 4, .Int(2)), (1, 5, wide("x")),
+            ]
+            for n in 0..cases.len() {
+                let (set, at, v) = cases[n]
+                let bad = good.clone()
+                bad.sets[set].rows[0][at] = v.clone()
+                bad.sets[set].columns[at].info = match v { .BigInt(_) => .int(8), .Int(_) => .int(4), .Text(_) => .nvarchar(9), _ => bad.sets[set].columns[at].info.clone() }
+                script(state, "sp_describe_parameter_encryption", bad)?
+                assert (try c.query("UPDATE odd $n", [Param.int("a", 7)])) is .Err(.Protocol(_))
+            }
+            // As far as each number may go, and in any type. They are read, even if nobody has such a key.
+            let limits: Vec<(u64, u64, tds.Value)> = [(0, 1, .BigInt(2147483647)), (0, 2, .BigInt(-2147483648)), (0, 0, .BigInt(1)), (0, 0, .TinyInt(1)), (0, 0, .SmallInt(1)), (1, 4, .SmallInt(1))]
+            for n in 0..limits.len() {
+                let (set, at, v) = limits[n]
+                let fine = good.clone()
+                fine.sets[set].rows[0][at] = v.clone()
+                fine.sets[set].columns[at].info = match v { .BigInt(_) => .int(8), .TinyInt(_) => .int(1), _ => .int(2) }
+                script(state, "sp_describe_parameter_encryption", fine)?
+                assert c.query("UPDATE limit $n", [Param.int("a", 7)])?.affected == [1]
+            }
+            let last = good.clone()
+            last.sets[1].rows[0][5] = .TinyInt(255)
+            script(state, "sp_describe_parameter_encryption", last)?
+            assert (try c.query("UPDATE limit", [Param.int("a", 7)])) is .Err(.Encryption(why)) && std.text.contains(why, "version 255")
+            // Every column has to be there.
+            for (set, all) in [(0u64, 9u64), (1, 6)] {
+                for n in 1..all {
+                    let cut = good.clone()
+                    cut.sets[set].columns = [cut.sets[set].columns[i].clone() for i in 0..n]
+                    cut.sets[set].rows = [[cut.sets[set].rows[0][i].clone() for i in 0..n]]
+                    script(state, "sp_describe_parameter_encryption", cut)?
+                    assert (try c.query("UPDATE cut $set $n", [Param.int("a", 7)])) is .Err(.Protocol(_))
+                }
+            }
+            let one_set = good.clone()
+            let _ = one_set.sets.pop() ?? .{}
+            script(state, "sp_describe_parameter_encryption", one_set)?
+            assert (try c.query("UPDATE 5", [Param.int("a", 7)])) is .Err(.Protocol(_))
+            script(state, "sp_describe_parameter_encryption", .error(2812, 16, "no such procedure"))?
+            assert (try c.query("UPDATE 7", [Param.int("a", 7)])) is .Err(.Server(_))
+            // None of these left with the value.
+            assert [x.procedure.clone() for x in calls_of(state) if x.procedure is .Id(_)].len() == 1 + limits.len()
+            // A value that its type cannot hold says which one it was.
+            script(state, "sp_describe_parameter_encryption", good)?
+            assert (try c.query("UPDATE 8", [Param { name: "a", info: .int(1), value: .Int(700) }])) is .Err(.Usage(why)) && std.text.starts_with(why, "@a: ")
+            assert c.query("UPDATE 8", [Param.int("a", 7)])?.affected == [1]
+        }?
+    }
+}
+
+test "a column key that several master keys wrap" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let wrapped = wire_hex(WRAPPED)?
+            let k = cell_key(root())?
+            script(state, "UPDATE", .affected(1))?
+            let r = description([("@a", 1), ("@b", 1)], wrapped)
+            // Each key comes twice, once for a master key that we do not have: the second time for key 1, the
+            // first time for key 2.
+            let fresh = master().new_column_key()?
+            let own = r.sets[0].rows[0].clone()
+            let foreign = own.clone()
+            foreign[7] = wide("elsewhere")
+            foreign[5] = .Binary([1, 2, 3])
+            let second = own.clone()
+            second[0] = .Int(2)
+            second[5] = .Binary(fresh.clone())
+            let foreign_second = foreign.clone()
+            foreign_second[0] = .Int(2)
+            r.sets[0].rows = [move own, move foreign_second, move second, move foreign]
+            r.sets[1].rows[1][4] = .Int(2)
+            script(state, "sp_describe_parameter_encryption", r)?
+            let _ = c.query("UPDATE", [Param.int("a", 1), Param.int("b", 2)])?
+            let calls = calls_of(state)
+            let sent = calls[1].params.clone()
+            assert sent[2].value is .Binary(d) && open_bytes(k, d)?[0] == 1
+            assert sent[3].value is .Binary(d) && open_bytes(unwrap_any([master()], key_as_sent(fresh))?.0, d)?[0] == 2
+        }?
+    }
+}
+
+test "without Always Encrypted nothing that must be encrypted is sent" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, port =>
+            script(state, "INSERT", .affected(1))?
+            script(state, "add", .affected(1))?
+            script(state, "add [it", .affected(1))?
+            c.always_encrypted = false
+            let plain = connect(settings(port, .Never))?
+            defer plain.close()
+            for secret in [true, false] {
+                let p = Param.int("a", 7)
+                if secret { p = p.encrypted() }
+                let results = [try c.query("INSERT", [p.clone()]), try c.call("add", [p.clone()]), try plain.query("INSERT", [p.clone()]), try plain.call("add", [p.clone()])]
+                for r in results { assert if secret { r is .Err(.Usage(_)) } else { r is .Ok(_) } }
+            }
+            // Turning it on takes keys. The odd name would not do for a statement.
+            plain.always_encrypted = true
+            assert (try plain.query("INSERT", [Param.int("a", 7).encrypted()])) is .Err(.Usage(_))
+            assert (try plain.call("add [it", [Param.int("a", 7)])) is .Ok(_)
+            c.always_encrypted = true
+            let _ = c.call("add [it", [])?
+            // Two each, one more for the odd names, and no questions.
+            assert state.with { mut s => [x.calls.len() for x in s.connections] } == [3, 3]
+        }?
+    }
+}
+
+test "what a client remembers about statements" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            script(state, "sp_describe_parameter_encryption", description([("@a", 1)], wire_hex(WRAPPED)?))?
+            script(state, "good", .affected(1))?
+            script(state, "bad", .error(206, 16, "clash"))?
+            let count = 0u64
+            for (sql, params, more) in [
+                ("good", [Param.int("a", 1)], 2u64), ("good", [Param.int("a", 2)], 1), ("good", [Param.bigint("a", 2)], 2),
+                // An error makes it forget, but only that statement.
+                ("bad", [Param.int("a", 1)], 2), ("bad", [Param.int("a", 1)], 2), ("good", [Param.int("a", 2)], 1),
+                // With outputs it asks every time, and without parameters never.
+                ("good", [Param.int("a", 1).out()], 2), ("good", [Param.int("a", 1).out()], 2),
+            ] {
+                let _ = try c.query(sql, params)
+                count += more
+                assert calls_of(state).len() == count
+            }
+            assert (try c.query("good", [])) is .Ok(_) && calls_of(state).len() == count + 1
+            // Only so many.
+            c.sealing.described = Map.new<str, Vec<Described>>()
+            assert MAX_DESCRIBED == 1000
+            for i in 0..MAX_DESCRIBED { c.sealing.described.insert("$i", []) }
+            let _ = c.query("good", [Param.int("a", 1)])?
+            assert c.sealing.described.len() == 1
+        }?
+    }
+}
+
+test "values that come back in parameters" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let k = cell_key(root())?
+            let back = tds.ReturnValue { name: "@A", status: 1, info: .varbinary(8000), value: .Binary(sealed_int(k, 42)?), encryption: .Some(cipher_of(.int(4), 1)) }
+            // The mock sends the value as part of the bytes after the columns.
+            for (known, damaged) in [(true, false), (false, false), (true, true)] {
+                let v = back.clone()
+                if damaged { v.value = .Binary([1]) }
+                let raw = std.bytes.Bytes.new()
+                wire(try tds.write_token(mut raw, .ReturnValue(move v), [], .{ encryption: true }))?
+                let r = mssql_mock.Response.rows([int_column("n")], [])
+                r.sets[0].after_columns = raw.into_vec()
+                script(state, "call me", r)?
+                script(state, "sp_describe_parameter_encryption", description([("@a", if known { 1 } else { 0 })], wire_hex(WRAPPED)?))?
+                let got = try c.query("call me", [Param.int("a", 1).out()])
+                if known && !damaged { assert got is .Ok(all) && all.output("a") == .Some(.Int(42)) }
+                else { assert got is .Err(.Encryption(_)) && c.is_open() }
+            }
+            c.always_encrypted = false
+            let raw = c.query("call me", [Param.int("a", 1).out()])?
+            assert raw.output("a") == .Some(.Binary([1]))
+            c.always_encrypted = true
+            // Each parameter has the key that it was sent with.
+            let fresh = master().new_column_key()?
+            let r = description([("@b", 1), ("@a", 1), ("@c", 1)], wire_hex(WRAPPED)?)
+            let other = r.sets[0].rows[0].clone()
+            other[0] = .Int(2)
+            other[5] = .Binary(move fresh)
+            r.sets[0].rows.push(move other)
+            r.sets[1].rows[0][4] = .Int(2)
+            r.sets[1].rows[2][4] = .Int(2)
+            script(state, "sp_describe_parameter_encryption", r)?
+            let raw_value = std.bytes.Bytes.new()
+            wire(try tds.write_token(mut raw_value, .ReturnValue(back.clone()), [], .{ encryption: true }))?
+            let answer = mssql_mock.Response.rows([int_column("n")], [])
+            answer.sets[0].after_columns = raw_value.into_vec()
+            script(state, "call me", answer)?
+            assert c.query("call me", [Param.int("a", 1).out(), Param.int("b", 1), Param.int("c", 1)])?.output("a") == .Some(.Int(42))
+        }?
+    }
+}
+
+/// An answer that sets an output.
+priv fn returning(name: str, v: tds.Value) -> mssql_mock.Response fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    wire(try tds.write_token(mut raw, .ReturnValue(tds.ReturnValue { name: name.clone(), status: 1, info: .int(4), value: v.clone() }), [], .{}))?
+    let r = mssql_mock.Response.rows([int_column("n")], [])
+    r.sets[0].after_columns = raw.into_vec()
+    r
+}
+
+test "procedures and prepared statements are asked about, too" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            script(state, "sp_describe_parameter_encryption", description([("@a", 1)], wire_hex(WRAPPED)?))?
+            script(state, "add", .affected(1))?
+            let _ = c.call("dbo.add it", [Param.int("a", 1), Param.int("@b", 2).out()])?
+            let calls = calls_of(state)
+            assert calls.len() == 2 && calls[0].params[0].value == wide("EXEC [dbo].[add it] @a = @a, @b = @b OUTPUT") && calls[0].params[1].value == wide("@a int, @b int OUTPUT")
+            assert calls[1].params[0].encryption is .Some(_) && calls[1].params[1].encryption is .None && calls[1].params[1].status == tds.PARAM_OUTPUT
+            let _ = c.call("add", [])?
+            assert calls_of(state).len() == 3
+            // The handle comes back from sp_prepare, and is argument 0 of sp_execute.
+            script(state, "SELECT @a", returning("@handle", .Int(9))?)?
+            let p = c.prepare("SELECT @a", [Param.varchar("a", "", .latin1())?.sized(5)])?
+            for text in ["x", "yz"] { let _ = c.run(p, [Param.varchar("a", text, .latin1())?.sized(5).encrypted()])? }
+            let later = calls_of(state)
+            assert later.len() == 7 && later[4].params[0].value == wide("SELECT @a") && later[4].params[1].value == wide("@a varchar(5)")
+            for (at, text) in [(5u64, "x"), (6, "yz")] {
+                assert later[at].procedure == .Id(tds.PROC_EXECUTE) && later[at].params[0].value == .Int(9)
+                assert later[at].params[1].encryption is .Some(_) && later[at].params[1].value is .Binary(d) && open_bytes(cell_key(root())?, d)? == std.bytes.of_str(text)
+            }
+            // Text of another code page stays that.
+            let odd = tds.Collation { info: 0x0411, sort_id: 0 }
+            let _ = c.call("add", [Param { name: "a", info: .varchar(5, odd) }, Param.text("b", "x")])?
+            let last = calls_of(state)
+            assert last[last.len() - 1].params[0].encryption is .Some(how) && how.info.collation == odd
+        }?
+    }
+}
+
+test "a bulk copy into encrypted columns" {
+    provide { Machine } {
+        with_sealing<Error>() { mut c, state, _port =>
+            let k = cell_key(root())?
+            let r = mssql_mock.Response.rows([
+                tds.Column { name: "s", info: .varbinary(97), flags: 9, encryption: .Some(cipher_of(.varchar(20, .latin1()), tds.DETERMINISTIC)) },
+                tds.Column { name: "n", info: .int(4), flags: 9 },
+            ], [])
+            r.sets[0].keys = [key_as_sent(wire_hex(WRAPPED)?)]
+            script(state, "SELECT TOP (0) * FROM [t]", r)?
+            // The type of the encrypted bytes, and no collation.
+            script(state, "INSERT BULK [t] ([s] varbinary(97), [n] int)", .{})?
+            assert c.bulk_copy("t", .{ encrypted: ["S"] }, [[wide("ab"), .Int(1)], [.Null, .Null]])? == 2
+            let load = state.with { mut s => s.connections[0].loads[0].clone() }
+            assert load.rows.len() == 2 && load.rows[1] == [.Null, .Null] && load.rows[0][1] == .Int(1)
+            assert load.columns[0].info == .varbinary(97) && load.columns[0].encryption is .Some(how) && how.info.id is .VarChar && load.columns[1].encryption is .None
+            assert load.rows[0][0] is .Binary(d) && open_bytes(k, d)? == [97, 98]
+            // What does not fit is named, and the copy goes on.
+            let _ = c.start_bulk("t", .{})?
+            c.bulk_row([wide("a"), .Int(1)])?
+            assert (try c.bulk_row([wide(std.text.repeat("x", 21)), .Int(1)])) is .Err(.Usage(why)) && std.text.contains(why, "\"s\"")
+            assert (try c.bulk_row([wide("a")])) is .Err(.Usage(_)) && (try c.bulk_row([wide("a"), .Int(1), .Int(1)])) is .Err(.Usage(_))
+            c.bulk_row([.Null, .Int(2)])?
+            assert c.finish_bulk()? == 2
+            assert (try c.start_bulk("t", .{ encrypted: ["n"] })) is .Err(.Encryption(_)) && (try c.start_bulk("t", .{ encrypted: ["x"] })) is .Err(.Usage(_))
+            c.always_encrypted = false
+            assert (try c.start_bulk("t", .{ encrypted: ["s"] })) is .Err(.Encryption(_))
+        }?
+    }
+}
+
+test "how long a parameter is" {
+    assert Param.text("a", "x").sized(5).info.len == 10 && Param.varchar("a", "x", .latin1())?.sized(5).info.len == 5 && Param.bytes("a", [1]).sized(5).info.len == 5
+    for (id, len) in [(tds.TypeId.NChar, 10u32), (.Char, 5), (.Binary, 5)] { assert Param { name: "a", info: tds.TypeInfo { id, len: 1 } }.sized(5).info.len == len }
+    assert Param.int("a", 1).sized(5) == Param.int("a", 1)
+}
+
+test "a pool turns Always Encrypted on again" {
+    provide { Machine } {
+        for keys in [true, false] {
+            with_mock<Error>(.Plain) { state, port =>
+                state.with { mut s => s.script.settings.column_encryption = .Some(1) }
+                let config = settings(port, .Never)
+                if keys { config.master_keys = [master()] }
+                let p = Pool.open(move config, .{ max_size: 1 })?
+                defer p.close()
+                p.with<(), Error>() { mut c => c.always_encrypted = !keys }?
+                p.with<(), Error>() { mut c => assert c.always_encrypted == keys }?
+            }?
+        }
+    }
+}

@@ -28,12 +28,16 @@ pub struct BulkOptions {
     pub fire_triggers: bool = false,
     /// Lock the whole table, which can be faster.
     pub lock_table: bool = false,
+    /// Fail if the server does not want these columns encrypted. See `Param.encrypted`.
+    pub encrypted: Vec<str> = [],
 }
 
 /// A bulk copy under way.
 priv struct Load {
     command: str = "",
     columns: Vec<tds.Column> = [],
+    /// For each column, if any is to be encrypted.
+    locks: Vec<Option<Lock>> = [],
     batch_rows: u64 = 0,
     /// What has not been sent yet.
     body: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -76,14 +80,20 @@ pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec
     let target = quoted_name(table)?
     let wanted = if options.columns.is_empty() { "*" } else { std.text.join([bracketed(n) for n in options.columns], ", ") }
     let all = one_set(c.batch("SELECT TOP (0) $wanted FROM $target")?)?.columns.clone()
+    let all_locks = std.mem.take(mut c.sealing.locks)
     let columns: Vec<tds.Column> = []
-    for col in all {
+    let locks: Vec<Option<Lock>> = []
+    for n in 0..all.len() {
+        let col = all[n]
         // A graph table makes its own ids, as INSERT without a column list expects too.
         let made = std.text.starts_with(col.name, "$$node_id_") || std.text.starts_with(col.name, "$$edge_id_")
         if made && options.columns.is_empty() { continue }
         let identity = col.flags & tds.COLUMN_IDENTITY != 0
         let writable = col.flags & COLUMN_WRITABLE != 0 && col.user_type != USER_TYPE_ROWVERSION
-        if if identity { options.keep_identity } else { writable } { columns.push(col.clone()) }
+        if if identity { options.keep_identity } else { writable } {
+            columns.push(col.clone())
+            if !all_locks.is_empty() { locks.push(all_locks[n].clone()) }
+        }
         else if !options.columns.is_empty() {
             fail .Usage(if identity { "the identity column \"${col.name}\" needs `keep_identity`" } else { "the server fills the column \"${col.name}\" by itself" })
         }
@@ -92,13 +102,17 @@ pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec
     let collations = collation_names(mut c, target, columns)?
 
     let parts: Vec<str> = []
+    for name in options.encrypted {
+        let .Some(i) = column_named(columns, name) else { fail .Usage("the column \"$name\" has to be encrypted, but gets no values") }
+        if locks.is_empty() || locks[i] is .None { fail .Encryption("the column \"$name\" has to be encrypted, but the server wants it as it is") }
+    }
     let sent: Vec<tds.Column> = []
     for i in 0..columns.len() {
         let col = columns[i]
-        let (sql, info) = bulk_type(col.info, c.collation)?
+        let (sql, info) = bulk_type(if !locks.is_empty() && locks[i] is .Some(l) { l.sealed.clone() } else { col.info.clone() }, c.collation)?
         let collate = if collations[i].is_empty() { "" } else { " COLLATE ${collations[i]}" }
         parts.push("${bracketed(col.name)} $sql$collate")
-        sent.push(tds.Column { name: col.name.clone(), info: move info, flags: (col.flags & (tds.COLUMN_NULLABLE | tds.COLUMN_IDENTITY)) | COLUMN_WRITABLE_UNKNOWN })
+        sent.push(tds.Column { name: col.name.clone(), info: move info, flags: (col.flags & (tds.COLUMN_NULLABLE | tds.COLUMN_IDENTITY)) | COLUMN_WRITABLE_UNKNOWN, encryption: col.encryption.clone() })
     }
     let hints: Vec<str> = []
     if options.keep_nulls { hints.push("KEEP_NULLS") }
@@ -106,8 +120,8 @@ pub fn Client.start_bulk(mut c: Client, table: str, options: BulkOptions) -> Vec
     if options.fire_triggers { hints.push("FIRE_TRIGGERS") }
     if options.lock_table { hints.push("TABLOCK") }
     let tail = if hints.is_empty() { "" } else { " WITH (${std.text.join(hints, ", ")})" }
-    c.load = Load { command: "INSERT BULK $target (${std.text.join(parts, ", ")})$tail", columns: move sent, batch_rows: options.batch_rows }
-    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns))?
+    c.load = Load { command: "INSERT BULK $target (${std.text.join(parts, ", ")})$tail", columns: move sent, locks: move locks, batch_rows: options.batch_rows }
+    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns, c.sealing.agreed))?
     c.phase = .Loading
     columns
 }
@@ -119,7 +133,12 @@ pub fn Client.bulk_row(mut c: Client, row: [tds.Value]) needs { std.sys.Net, std
     c.load.seen += 1
     let at = c.load.body.len()
     tds.start_bulk_row(mut c.load.body)
-    if put_values(mut c.load.body, row, c.load.columns, []) is .Some(why) {
+    let sealed: Result<Vec<tds.Value>, Error> = if c.load.locks.is_empty() { .Ok([]) } else { try seal_row(row, c.load.columns, c.load.locks) }
+    let wrong: Option<str> = match sealed {
+        .Ok(other) => put_values(mut c.load.body, if other.is_empty() { row } else { other.view_of() }, c.load.columns, []),
+        .Err(e) => .Some(e.text()),
+    }
+    if wrong is .Some(why) {
         c.load.body.truncate(at)
         fail .Usage("row ${c.load.seen}: $why")
     }
@@ -182,7 +201,7 @@ priv fn send_load(mut c: Client, end: bool) needs { std.sys.Net, std.sys.Dns, st
     c.copied += stored
     c.load.sending = false
     c.load.rows = 0
-    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns))?
+    asked(try tds.write_bulk_columns(mut c.load.body, c.load.columns, c.sealing.agreed))?
 }
 
 /// Appends a value for each column, converted to its type. The value for column `i` is number
@@ -283,7 +302,7 @@ priv fn collation_names(mut c: Client, target: str, columns: [tds.Column]) -> Ve
     let asks: Vec<str> = []
     for col in columns {
         out.push("")
-        if !(col.info.id is .VarChar | .Char | .Text) { continue }
+        if !has_collation(col) { continue }
         let name = bracketed(col.name)
         narrow.push(name.clone())
         asks.push("CAST(SQL_VARIANT_PROPERTY(ISNULL(CAST($name AS varchar(1)), ''), 'Collation') AS nvarchar(128))")
@@ -296,7 +315,7 @@ priv fn collation_names(mut c: Client, target: str, columns: [tds.Column]) -> Ve
     if answer.rows.len() != 1 || answer.rows[0].len() != asks.len() { fail .Protocol("the server did not name the collations") }
     let next: u64 = 0
     for i in 0..columns.len() {
-        if !(columns[i].info.id is .VarChar | .Char | .Text) { continue }
+        if !has_collation(columns[i]) { continue }
         let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { "" }
         // The name goes into a statement.
         for b in std.bytes.of_str(name) {
@@ -308,6 +327,9 @@ priv fn collation_names(mut c: Client, target: str, columns: [tds.Column]) -> Ve
     }
     out
 }
+
+/// Encrypted columns are bytes to the server.
+priv fn has_collation(c: tds.Column) -> bool { c.info.id is .VarChar | .Char | .Text && c.encryption is .None }
 
 priv fn one_set(r: Results) -> RowSet fails { Error } {
     if r.sets.len() != 1 { fail .Protocol("the server described the table with ${r.sets.len()} result sets") }

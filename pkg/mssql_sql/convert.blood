@@ -138,7 +138,7 @@ priv fn explain(e: mssql.Error) -> Failure {
         .Usage(_) => .Usage,
         .Dns(_) | .NoInstance(_) | .Io(_) | .Tls(_) | .Closed | .Lost(_) | .Cancelled => .Connection,
         .Timeout | .Exhausted => .Timeout,
-        .Protocol(_) | .Busy => .Internal,
+        .Protocol(_) | .Encryption(_) | .Busy => .Internal,
         .Server(all) => {
             let kind: sql.Error = .Internal
             // Several errors may come at once, and some only say that the others happened.

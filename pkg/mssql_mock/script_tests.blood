@@ -23,27 +23,27 @@ test "a query that a client probes with" {
 }
 
 test "answers without rows" {
-    assert read_back(response_tokens(Response {})?)? == [done(0, 0)]
-    assert read_back(response_tokens(Response { trailing: [note("a"), note("b")], rows_affected: .Some(7) })?)? == [
+    assert read_back(response_tokens(Response {}, false)?)? == [done(0, 0)]
+    assert read_back(response_tokens(Response { trailing: [note("a"), note("b")], rows_affected: .Some(7) }, false)?)? == [
         .Info(note("a")), .Info(note("b")), .Done(tds.Done { status: tds.DONE_COUNT, command: 0xC5, rows: 7 }),
     ]
     let moved = Response { database: .Some("shop"), language: .Some("Deutsch"), state: .Some(tds.SessionState { sequence: 3, recoverable: true, states: [(9, [1, 2])] }) }
-    assert read_back(response_tokens(moved)?)? == [
+    assert read_back(response_tokens(moved, false)?)? == [
         .EnvChange(.Database { new: "shop", old: "" }), .EnvChange(.Language { new: "Deutsch", old: "" }),
         .SessionState(tds.SessionState { sequence: 3, recoverable: true, states: [(9, [1, 2])] }), done(0, 0),
     ]
     for (change, told) in [(TransactionChange.Began, tds.EnvChange.BeginTransaction(1)), (.RolledBack, .RollbackTransaction(1))] {
-        assert read_back(response_tokens(Response { transaction: .Some(change) })?)? == [.EnvChange(told.clone()), done(0, 0)]
+        assert read_back(response_tokens(Response { transaction: .Some(change) }, false)?)? == [.EnvChange(told.clone()), done(0, 0)]
     }
     // The batch goes on, though it has nothing more to give than a count.
     let half = Response.affected(2)
     half.leading_error = .Some(error_message(1, 16, "first"))
-    assert read_back(response_tokens(half)?)? == [
+    assert read_back(response_tokens(half, false)?)? == [
         .Error(error_message(1, 16, "first")), done(tds.DONE_MORE | tds.DONE_ERROR, 0), .Done(tds.Done { status: tds.DONE_COUNT, command: 0xC5, rows: 2 }),
     ]
     let failed = tds.ServerMessage { number: 208, severity: 16, state: 1, message: "no such table", line: 1 }
     assert error_message(208, 16, "no such table") == failed
-    assert read_back(response_tokens(Response.error(208, 16, "no such table"))?)? == [.Error(move failed), done(tds.DONE_ERROR, 0)]
+    assert read_back(response_tokens(Response.error(208, 16, "no such table"), false)?)? == [.Error(move failed), done(tds.DONE_ERROR, 0)]
     // The numbers that SQL Server gives SELECT, UPDATE and BULK INSERT.
     assert done(tds.DONE_MORE, 4) == .Done(tds.Done { status: tds.DONE_MORE, command: 0xC1, rows: 4 }) && COMMAND_BULK == 0xF0
 }
@@ -53,7 +53,7 @@ test "several results, with all that may come between" {
     // A token that a client is to skip or refuse, here an ORDER.
     let first = ResultSet { columns: int.clone(), rows: [[.Int(1)], [.Int(2)]], messages: [note("a")], after_columns: [0xA9, 2, 0, 1, 0] }
     let r = Response { sets: [move first, ResultSet { columns: int.clone(), rows: [[.Int(3)]] }], trailing: [note("b")] }
-    assert read_back(response_tokens(r)?)? == [
+    assert read_back(response_tokens(r, false)?)? == [
         .Columns(int.clone()), .Order([1]), .Info(note("a")), .Row([.Int(1)]), .Row([.Int(2)]), done(tds.DONE_MORE, 2),
         .Columns(int.clone()), .Row([.Int(3)]), .Info(note("b")), done(0, 1),
     ]

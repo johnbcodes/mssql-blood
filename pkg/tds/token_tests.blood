@@ -63,7 +63,7 @@ test "every token survives any split" (seed: u64, mut t: std.Tape) {
     let wire = written(want)?
     let step = t.uint_span(1, 200)
     let r = TokenReader.new()
-    r.classification = 2
+    r.agreed.classification = 2
     let got: Vec<Token> = []
     let at = 0u64
     while at < wire.len() {
@@ -127,10 +127,10 @@ test "how a server answers about data classification" {
 test "version 1 data classification has no ranks" {
     let d = DataClassification { labels: [ClassificationName { name: "n", id: "i" }], columns: [[Sensitivity { label: .Some(0) }]] }
     let w = TokenWriter.new()
-    w.classification = 1
+    w.agreed.classification = 1
     w.push(.DataClassification(d.clone()))?
     let r = TokenReader.new()
-    r.classification = 1
+    r.agreed.classification = 1
     r.push(w.view_of())
     assert r.next()? == .Some(.DataClassification(d))
     r.finish()?
@@ -227,10 +227,12 @@ test "sparse rows of eight, of seventeen and of no columns" {
     assert failure([0xD2, 0]) is .Some(.Protocol(_))
 }
 
-test "encrypted columns and values are refused" {
-    let column = Column { info: .int(4), flags: COLUMN_ENCRYPTED }
-    assert failure(written([.Columns([column])])?) is .Some(.Unsupported(_))
-    assert failure(written([.ReturnValue(ReturnValue { flags: COLUMN_ENCRYPTED, info: .int(4), value: .Null })])?) is .Some(.Unsupported(_))
+test "an encrypted return value needs a client that asked" {
+    // Nothing says how it is encrypted, so it does not go out as such.
+    let plain: Token = .ReturnValue(ReturnValue { flags: COLUMN_ENCRYPTED, info: .int(4), value: .Null })
+    assert failure(written([plain])?) is .None
+    let sealed: Token = .ReturnValue(ReturnValue { flags: COLUMN_ENCRYPTED, info: .varbinary(9), value: .Null, encryption: .Some(Cipher { info: .int(4) }) })
+    assert failure(written([sealed])?) is .Some(.Protocol(_))
 }
 
 test "a feature's answer has at most 1024 bytes" {
@@ -271,7 +273,7 @@ test "classifications must point into their lists" {
         let d = DataClassification { labels: [label.clone()], columns: [[Sensitivity { label: .Some(index) }]] }
         assert (d.of_column(0)[0].label is .Some(_)) == fits
         let r = TokenReader.new()
-        r.classification = 2
+        r.agreed.classification = 2
         r.push(written([.DataClassification(d)])?)
         assert if fits { (try r.next()) is .Ok(_) } else { (try r.next()) is .Err(.Protocol(_)) }
     }
@@ -289,7 +291,7 @@ test "the bytes of changes with only one value" {
 
 test "a server can send any bytes" {
     let w = TokenWriter.new()
-    assert w.classification == 2
+    assert w.agreed.classification == 2
     w.push_raw([1, 2, 3])
     assert w.into_vec() == [1, 2, 3]
 }

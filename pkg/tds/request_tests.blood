@@ -100,9 +100,10 @@ test "either mark can come between calls" {
     assert read_rpc(body)?.calls == calls
 }
 
-test "an encrypted parameter is refused" {
-    let body = rpc_body([RpcCall { procedure: .Id(10), params: [Parameter { status: PARAM_ENCRYPTED, info: .int(4), value: .Int(1) }] }])?
-    assert (try read_rpc(body)) is .Err(.Unsupported(_))
+test "a parameter cannot claim to be encrypted without saying how" {
+    let body = rpc_body([RpcCall { procedure: .Id(10), params: [Parameter { status: PARAM_ENCRYPTED | PARAM_OUTPUT, info: .int(4), value: .Int(1) }] }])?
+    let p = read_rpc(body)?.calls[0].params[0].clone()
+    assert p.status == PARAM_OUTPUT && p.encryption is .None && p.value == .Int(1)
 }
 
 test "isolation levels map both ways" {

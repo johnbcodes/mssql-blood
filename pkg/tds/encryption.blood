@@ -1,0 +1,269 @@
+/// Always Encrypted: how columns and parameters say that they are encrypted, and the bytes that a
+/// value has before it is. The encryption itself is up to the client, since the server has no keys.
+namespace tds
+
+/// The only version of Always Encrypted that this package speaks. Later ones add secure enclaves.
+pub const ENCRYPTION_VERSION: u8 = 1
+
+/// `AEAD_AES_256_CBC_HMAC_SHA256`, the only algorithm that SQL Server has.
+pub const ALGORITHM_AEAD_AES_256: u8 = 2
+/// An algorithm that goes by a name instead.
+pub const ALGORITHM_NAMED: u8 = 0
+
+/// The same value always looks the same, so the server can compare it.
+pub const DETERMINISTIC: u8 = 1
+pub const RANDOMIZED: u8 = 2
+
+/// How values turn into bytes before they are encrypted.
+pub const NORMAL_FORM: u8 = 1
+
+/// Names a column encryption key and its state on one server.
+@derive(Copy, Eq, Show)
+pub struct KeyId { pub database: i32 = 0, pub id: i32 = 0, pub version: i32 = 0, pub stamp: u64 = 0 }
+
+/// A column encryption key that a master key has encrypted.
+@derive(Eq, Show)
+pub struct WrappedKey {
+    pub data: Vec<u8>,
+    /// Where the master key is, such as `MSSQL_CERTIFICATE_STORE`, and which of the keys there it is.
+    pub store: str,
+    pub path: str,
+    pub algorithm: str = "RSA_OAEP",
+}
+
+/// A column encryption key, wrapped once for each master key. While the master key is being replaced
+/// there are two.
+@derive(Eq, Show)
+pub struct ColumnKey { pub id: KeyId, pub wrapped: Vec<WrappedKey> = [] }
+
+/// How a column or parameter is encrypted. Its own `info` is the type of the encrypted bytes.
+@derive(Eq, Show)
+pub struct Cipher {
+    /// The type of the values themselves.
+    pub info: TypeInfo,
+    pub user_type: u32 = 0,
+    pub algorithm: u8 = ALGORITHM_AEAD_AES_256,
+    /// Set only for `ALGORITHM_NAMED`.
+    pub algorithm_name: str = "",
+    /// `DETERMINISTIC` or `RANDOMIZED`.
+    pub kind: u8 = DETERMINISTIC,
+    pub normal_form: u8 = NORMAL_FORM,
+    /// Return values do not say which key they have.
+    pub key: KeyId = .{},
+}
+
+/// The version of Always Encrypted that a server's answer turns on, or 0 if it stays off.
+pub fn Feature.encryption(f: Feature) -> u8 fails { Error } {
+    if f.data.is_empty() { fail .Protocol("the answer about Always Encrypted is empty") }
+    if f.data[0] > ENCRYPTION_VERSION { fail .Protocol("the server chose version ${f.data[0]} of Always Encrypted") }
+    f.data[0]
+}
+
+priv fn put_key_id(mut out: std.bytes.Bytes, k: KeyId) {
+    out.push_u32_le(k.database.to_u32())
+    out.push_u32_le(k.id.to_u32())
+    out.push_u32_le(k.version.to_u32())
+    out.push_u64_le(k.stamp)
+}
+
+priv fn get_key_id(mut r: std.bytes.Reader) -> KeyId fails { Error } {
+    KeyId { database: get_u32(mut r)?.to_i32(), id: get_u32(mut r)?.to_i32(), version: get_u32(mut r)?.to_i32(), stamp: get_u64(mut r)? }
+}
+
+/// Appends the keys that come before the columns that use them.
+priv fn put_keys(mut out: std.bytes.Bytes, keys: [ColumnKey]) fails { Error } {
+    if keys.len() > 0xFFFF { fail .TooLong("${keys.len()} column encryption keys") }
+    out.push_u16_le(keys.len().to_u16())
+    for k in keys {
+        put_key_id(mut out, k.id)
+        if k.wrapped.len() > 0xFF { fail .TooLong("a column encryption key wrapped ${k.wrapped.len()} times") }
+        out.push_byte(k.wrapped.len().to_u8())
+        for w in k.wrapped {
+            if w.data.len() > 0xFFFF { fail .TooLong("a wrapped key of ${w.data.len()} bytes") }
+            out.push_u16_le(w.data.len().to_u16())
+            out.push_bytes(w.data)
+            put_b_varchar(mut out, w.store, "a key store's name")?
+            put_us_varchar(mut out, w.path, "a master key's path")?
+            put_b_varchar(mut out, w.algorithm, "a key's algorithm")?
+        }
+    }
+}
+
+priv fn get_keys(mut r: std.bytes.Reader) -> Vec<ColumnKey> fails { Error } {
+    let out: Vec<ColumnKey> = []
+    for _i in 0..get_u16(mut r)?.to_u64() {
+        let key = ColumnKey { id: get_key_id(mut r)? }
+        for _w in 0..get_u8(mut r)?.to_u64() {
+            let n = get_u16(mut r)?.to_u64()
+            key.wrapped.push(WrappedKey {
+                data: get_bytes(mut r, n)?.to_vec(), store: get_b_varchar(mut r)?, path: get_us_varchar(mut r)?, algorithm: get_b_varchar(mut r)?,
+            })
+        }
+        out.push(move key)
+    }
+    out
+}
+
+/// Where the key with this id is among `keys`.
+priv fn key_at(keys: [ColumnKey], id: KeyId) -> u16 fails { Error } {
+    for i in 0..keys.len() { if keys[i].id == id { return i.to_u16() } }
+    fail .Protocol("a column's encryption key is not among the keys")
+}
+
+/// The keys that columns name, once each, without what they are wrapped in. A client describes a
+/// bulk load like this, because the server knows the rest.
+priv fn keys_named(cs: [Column]) -> Vec<ColumnKey> {
+    let out: Vec<ColumnKey> = []
+    for c in cs {
+        if c.encryption is .Some(e) {
+            let known = false
+            for k in out { if k.id == e.key { known = true } }
+            if !known { out.push(ColumnKey { id: e.key }) }
+        }
+    }
+    out
+}
+
+priv fn put_algorithm(mut out: std.bytes.Bytes, e: Cipher) fails { Error } {
+    out.push_byte(e.algorithm)
+    if e.algorithm == ALGORITHM_NAMED { put_b_varchar(mut out, e.algorithm_name, "an encryption algorithm")? }
+    out.push_byte(e.kind)
+}
+
+priv fn get_algorithm(mut r: std.bytes.Reader, mut e: Cipher) fails { Error } {
+    e.algorithm = get_u8(mut r)?
+    if e.algorithm == ALGORITHM_NAMED { e.algorithm_name = get_b_varchar(mut r)? }
+    e.kind = get_u8(mut r)?
+}
+
+/// Appends what a column or return value says about its encryption.
+priv fn put_encryption(mut out: std.bytes.Bytes, e: Cipher) fails { Error } {
+    out.push_u32_le(e.user_type)
+    e.info.write(mut out)?
+    put_algorithm(mut out, e)?
+    out.push_byte(e.normal_form)
+}
+
+priv fn get_encryption(mut r: std.bytes.Reader) -> Cipher fails { Error } {
+    let user_type = get_u32(mut r)?
+    let e = Cipher { info: TypeInfo.read(mut r)?, user_type }
+    get_algorithm(mut r, mut e)?
+    e.normal_form = get_u8(mut r)?
+    e
+}
+
+/// The same for a parameter, which has the parts in another order.
+priv fn put_parameter_encryption(mut out: std.bytes.Bytes, e: Cipher) fails { Error } {
+    e.info.write(mut out)?
+    put_algorithm(mut out, e)?
+    put_key_id(mut out, e.key)
+    out.push_byte(e.normal_form)
+}
+
+priv fn get_parameter_encryption(mut r: std.bytes.Reader) -> Cipher fails { Error } {
+    let e = Cipher { info: TypeInfo.read(mut r)? }
+    get_algorithm(mut r, mut e)?
+    e.key = get_key_id(mut r)?
+    e.normal_form = get_u8(mut r)?
+    e
+}
+
+/// Fails for types whose columns SQL Server does not encrypt.
+priv fn check_encryptable(t: TypeInfo) fails { Error } {
+    if t.id is .Null | .Text | .NText | .Image | .Xml | .Json | .Udt | .Vector | .Variant | .Table { fail .Unsupported("an encrypted ${t.id}") }
+}
+
+/// The bytes to encrypt for a value of type `t`. They are the same as Microsoft's clients make, so that
+/// these can read them, and so that the same value looks the same in deterministic columns: all
+/// integers take 8 bytes, a decimal 17, and times have 7 fraction digits. Text and bytes stay as they
+/// are, also in columns of a fixed length. NULL is not encrypted.
+///
+/// The server cannot check what it gets, so this fails for a value the type cannot hold.
+pub fn Value.normal(v: Value, t: TypeInfo) -> Vec<u8> fails { Error } {
+    check_encryptable(t)?
+    if v is .Null { fail .Protocol("NULL is not encrypted") }
+    let out = std.bytes.Bytes.new()
+    write_data(mut out, v, t)?
+    let n = out.len()
+    if !(shape_of(t) is .Fixed(_)) && n > t.len.to_u64() { fail .TooLong("a value of $n bytes in a ${t.len}-byte ${t.id}") }
+    // The width is all that tells these two apart later.
+    if t.id is .FloatN | .DateTimeN && n != t.len.to_u64() { fail bad_len(t, n) }
+    match v {
+        .Bit(x) => widened(if x { 1 } else { 0 }),
+        .TinyInt(x) => widened(x.to_i64()),
+        .SmallInt(x) => widened(x.to_i64()),
+        .Int(x) => widened(x.to_i64()),
+        .SmallMoney(x) => plain_bytes(.Money(x.to_i64()), .fixed(.Money))?,
+        .Time(_) | .DateTime2 { .. } | .DateTimeOffset { .. } => plain_bytes(v, .time(t.id, 7))?,
+        .Decimal(d) => {
+            let wide = std.bytes.Bytes.new()
+            wide.push_byte(flag(!d.negative))
+            wide.push_u64_le(d.lo)
+            wide.push_u64_le(d.hi)
+            wide.into_vec()
+        }
+        _ => out.into_vec(),
+    }
+}
+
+priv fn plain_bytes(v: Value, t: TypeInfo) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_data(mut out, v, t)?
+    out.into_vec()
+}
+
+priv fn widened(n: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(n.to_u64())
+    out.into_vec()
+}
+
+/// The value of type `t` that `normal` made these bytes of. In a column of a fixed length it is as long
+/// as the column, like those that are not encrypted.
+pub fn Value.from_normal(d: [u8], t: TypeInfo) -> Value fails { Error } {
+    check_encryptable(t)?
+    let n = d.len()
+    match t.id {
+        .Bit | .BitN => { if n != 8 { fail bad_len(t, n) }; .Bit(std.bytes.load_u64_le(d, 0) != 0) }
+        .Int1 => narrowed(d, t, 1)?,
+        .Int2 => narrowed(d, t, 2)?,
+        .Int4 => narrowed(d, t, 4)?,
+        .Int8 => narrowed(d, t, 8)?,
+        .IntN => narrowed(d, t, t.len)?,
+        .SmallMoney | .Money | .MoneyN => {
+            if n != 8 { fail bad_len(t, n) }
+            let value = read_data(d, t)?
+            if t.id == .Money || t.len == 8 { return move value }
+            let .Money(m) = value else { fail bad_len(t, n) }
+            if m < -2147483648 || m > 2147483647 { fail .Protocol("an encrypted ${t.id} holds a value that is too large") }
+            .SmallMoney(m.to_i32())
+        }
+        .Float4 | .SmallDateTime => { if n != 4 { fail bad_len(t, n) }; read_data(d, t)? }
+        .Float8 | .DateTime => { if n != 8 { fail bad_len(t, n) }; read_data(d, t)? }
+        .TimeN | .DateTime2N | .DateTimeOffsetN => read_data(d, .time(t.id, 7))?,
+        .Char => read_data(filled(d, t, [0x20])?, t)?,
+        .NChar => read_data(filled(d, t, [0x20, 0])?, t)?,
+        .Binary => read_data(filled(d, t, [0])?, t)?,
+        .FloatN | .DateTimeN => { if n != t.len.to_u64() { fail bad_len(t, n) }; read_data(d, t)? }
+        _ => read_data(d, t)?,
+    }
+}
+
+/// The longest `char`, `nchar` and `binary`.
+priv const MAX_FIXED_LEN: u32 = 8000
+
+/// `d` with as many times `unit` after it as the type has room for.
+priv fn filled(d: [u8], t: TypeInfo, unit: [u8]) -> Vec<u8> fails { Error } {
+    if t.len > MAX_FIXED_LEN { fail .Protocol("an encrypted ${t.id} of ${t.len} bytes") }
+    let out = d.to_vec()
+    while out.len() + unit.len() <= t.len.to_u64() { out.push_bytes(unit) }
+    out
+}
+
+priv fn narrowed(d: [u8], t: TypeInfo, width: u32) -> Value fails { Error } {
+    if d.len() != 8 { fail bad_len(t, d.len()) }
+    let n = std.bytes.load_u64_le(d, 0).to_i64()
+    let (low, high): (i64, i64) = match width { 1 => (0, 255), 2 => (-32768, 32767), 4 => (-2147483648, 2147483647), _ => (n, n) }
+    if n < low || n > high { fail .Protocol("an encrypted ${t.id} holds a value that is too large") }
+    match width { 1 => .TinyInt(n.to_u8()), 2 => .SmallInt(n.to_i16()), 4 => .Int(n.to_i32()), _ => .BigInt(n) }
+}

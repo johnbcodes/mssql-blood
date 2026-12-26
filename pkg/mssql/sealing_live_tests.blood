@@ -1,0 +1,200 @@
+/// Always Encrypted against a real SQL Server. See live_tests.blood for the settings.
+namespace mssql
+
+/// Two keys, `k1` and `k2`, for the tables of a test.
+priv fn make_keys(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let _ = c.batch("CREATE COLUMN MASTER KEY m1 WITH (KEY_STORE_PROVIDER_NAME = 'MSSQL_CERTIFICATE_STORE', KEY_PATH = '$MASTER_PATH')")?
+    for k in ["k1", "k2"] {
+        let wrapped = master().new_column_key()?
+        let _ = c.batch("CREATE COLUMN ENCRYPTION KEY $k WITH VALUES (COLUMN_MASTER_KEY = m1, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = ${hex(wrapped)})")?
+    }
+}
+
+@inline priv fn with_keys<E>(name: str, body: |mut Client| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error, E } {
+    let .Some(config) = real(.On) else { return }
+    config.master_keys = [master()]
+    let c = connect(config)?
+    defer c.close()
+    let _ = c.batch("DROP DATABASE IF EXISTS $name; CREATE DATABASE $name")?
+    let _ = c.batch("USE $name")?
+    defer { let _ = try c.batch("USE master; DROP DATABASE $name") }
+    make_keys(mut c)?
+    body(mut c)?
+}
+
+priv fn protected(key: str, kind: str) -> str { "ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = $key, ENCRYPTION_TYPE = $kind, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')" }
+
+/// Types, and a value of each as SQL.
+priv fn every_type() -> Vec<(str, str)> { [
+    ("bit", "1"), ("tinyint", "255"), ("smallint", "-32768"), ("int", "-2147483648"), ("bigint", "-9223372036854775808"),
+    ("real", "-1.5"), ("float", "1e300"), ("decimal(5, 2)", "-123.45"), ("decimal(38, 10)", "1234567890123456789012345678.0123456789"), ("numeric(18, 0)", "-999999999999999999"),
+    ("smallmoney", "-214748.3648"), ("money", "922337203685477.5807"), ("date", "'9999-12-31'"), ("time(0)", "'23:59:59'"), ("time(7)", "'23:59:59.9999999'"),
+    ("datetime2(3)", "'2024-02-29 12:34:56.789'"), ("datetime2(7)", "'9999-12-31 23:59:59.9999999'"), ("datetimeoffset(5)", "'2024-02-29 12:34:56.78901 -08:30'"),
+    ("smalldatetime", "'2079-06-06 23:59'"), ("datetime", "'9999-12-31 23:59:59.997'"), ("uniqueidentifier", "'6F9619FF-8B86-D011-B42D-00C04FC964FF'"),
+    ("nvarchar(20)", "N'żółć 🦀'"), ("nvarchar(max)", "REPLICATE(CAST(N'ż' AS nvarchar(max)), 9000)"), ("nchar(6)", "N'ab'"), ("varchar(20)", "'plain'"), ("varchar(max)", "REPLICATE(CAST('x' AS varchar(max)), 9000)"),
+    ("char(6)", "'ab'"), ("varbinary(20)", "0x00FF"), ("varbinary(max)", "CAST(REPLICATE(CAST('y' AS varchar(max)), 20000) AS varbinary(max))"), ("binary(4)", "0x0102"),
+] }
+
+/// Text columns can be deterministic only if they compare by code point.
+priv fn sealed_as(t: str, key: str, kind: str) -> str { "$t ${if std.text.contains(t, "char") { "COLLATE Latin1_General_BIN2 " } else { "" }}${protected(key, kind)}" }
+
+@tag("live") test "live: encrypted columns of every type" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_types") { mut c =>
+            // Everything that went wrong, since one type often says something about the others.
+            let wrong: Vec<str> = []
+            for (t, literal) in every_type() {
+                let done: Result<(), Error> = try {
+                    let _ = c.batch("DROP TABLE IF EXISTS plain, sealed; CREATE TABLE plain (v $t ${if std.text.contains(t, "char") { "COLLATE Latin1_General_BIN2" } else { "" }} NULL); INSERT plain VALUES ($literal); CREATE TABLE sealed (d ${sealed_as(t, "k1", "DETERMINISTIC")} NULL, r ${sealed_as(t, "k2", "RANDOMIZED")} NULL, n int)")?
+                    let source = c.batch("SELECT v FROM plain")?.sets[0].clone()
+                    let v = source.rows[0][0].clone()
+                    let info = source.columns[0].info.clone()
+                    let _ = c.query("INSERT sealed VALUES (@p, @q, 1)", [Param { name: "p", info: info.clone(), value: v.clone() }.encrypted(), Param { name: "q", info: info.clone(), value: v.clone() }.encrypted()])?
+                    let _ = c.query("INSERT sealed VALUES (@p, @q, 2)", [Param.null("p", info), Param.null("q", info)])?
+                    if c.bulk_copy("sealed", .{ encrypted: ["d", "R"] }, [[v.clone(), v.clone(), .Int(3)], [.Null, .Null, .Int(4)]])? != 2 { wrong.push("$t: not copied") }
+                    let back = c.batch("SELECT d, r FROM sealed ORDER BY n")?.sets[0].clone()
+                    if back.rows != [[v.clone(), v.clone()], [.Null, .Null], [v.clone(), v.clone()], [.Null, .Null]] { wrong.push("$t: other values came back") }
+                    if back.columns[0].info != info || back.columns[1].info != info { wrong.push("$t: ${back.columns[0].info} is not $info") }
+                    // The same value looks the same, however it got there. The server is the one to compare it.
+                    let found = c.query("SELECT COUNT(*) FROM sealed WHERE d = @p", [Param { name: "p", info: move info, value: move v }])?
+                    if one(found) != .Int(2) { wrong.push("$t: found ${one(found)}") }
+                }
+                if done is .Err(e) { wrong.push("$t: ${e.text()}") }
+            }
+            assert wrong == []
+        }?
+    }
+}
+
+priv fn ssn(s: str, collation: tds.Collation) -> Param {
+    Param { name: "SSN", info: tds.TypeInfo { id: .Char, len: 11, collation }, value: .Text(.CodePage { bytes: std.bytes.of_str(s).clone(), collation }) }
+}
+
+@tag("live") test "live: encrypted parameters go every way" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_calls") { mut c =>
+            for sql in [
+                "CREATE TABLE people (id int, ssn ${sealed_as("char(11)", "k1", "DETERMINISTIC")}, pay ${sealed_as("money", "k2", "RANDOMIZED")}, name nvarchar(20))",
+                "CREATE PROCEDURE [add one] @id int, @ssn char(11), @pay money, @name nvarchar(20) AS INSERT people VALUES (@id, @ssn, @pay, @name)",
+                "CREATE PROCEDURE look_up @ssn char(11), @pay money OUTPUT, @name nvarchar(20) OUTPUT AS SELECT @pay = pay, @name = name FROM people WHERE ssn = @ssn; RETURN 7",
+            ] { let _ = c.batch(sql)? }
+            let money = tds.TypeInfo { id: .MoneyN, len: 8 }
+            let _ = c.call("dbo.[add one]", [Param.int("id", 1), ssn("111-11-1111", c.collation), Param { name: "pay", info: money.clone(), value: .Money(12345) }, Param.text("name", "Ann")])?
+            let insert = c.prepare("INSERT people VALUES (@id, @ssn, @pay, @name)", [Param.int("id", 0), ssn("", c.collation), Param.null("pay", money), Param.text("name", "").sized(20)])?
+            for (id, s) in [(2i32, "222-22-2222"), (3, "333-33-3333")] {
+                let _ = c.run(insert, [Param.int("id", id), ssn(s, c.collation), Param { name: "pay", info: money.clone(), value: if id == 2 { .Money(-1) } else { .Null } }, Param.text("name", "p$id").sized(20)])?
+            }
+            for (s, pay, name) in [("111-11-1111", tds.Value.Money(12345), "Ann"), ("222-22-2222", .Money(-1), "p2"), ("333-33-3333", .Null, "p3")] {
+                for by_name in [true, false] {
+                    let params = [ssn(s, c.collation).encrypted(), Param.null("pay", money).out().encrypted(), Param.text("name", "").sized(20).out()]
+                    let r = if by_name { c.call("look_up", params)? } else { c.query("SELECT @pay = pay, @name = name FROM people WHERE ssn = @ssn", params)? }
+                    assert r.output("pay") == .Some(pay.clone()) && r.output("name") == .Some(wide(name))
+                }
+            }
+            // Rows one at a time, and a statement that fails after it was looked up.
+            c.start_query("SELECT ssn, pay FROM people WHERE id >= @id ORDER BY id", [Param.int("id", 2)])?
+            assert c.next()? is .Some(.Columns(cs)) && cs[1].info == money
+            assert c.next()? is .Some(.Row(r)) && r[1] == .Money(-1)
+            c.cancel()?
+            assert (try c.query("SELECT 1 / @id", [Param.int("id", 0)])) is .Err(.Server(_)) && one(c.query("SELECT 1 / @id", [Param.int("id", 1)])?) == .Int(1)
+        }?
+    }
+}
+
+@tag("live") test "live: encrypted columns take values of their own size" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_sizes") { mut c =>
+            let _ = c.batch("CREATE TABLE t (n ${sealed_as("nvarchar(20)", "k1", "DETERMINISTIC")}, i ${sealed_as("bigint", "k1", "DETERMINISTIC")}, c ${sealed_as("char(5)", "k1", "DETERMINISTIC")}, w ${sealed_as("nchar(5)", "k1", "DETERMINISTIC")}, b ${sealed_as("binary(4)", "k1", "DETERMINISTIC")})")?
+            assert (try c.query("INSERT t (n) VALUES (@p)", [Param.text("p", "hello")])) is .Err(e) && e.number() == .Some(206)
+            for size in [20u32, 10] { let _ = c.query("INSERT t (n) VALUES (@p)", [Param.text("p", "hello").sized(size)])? }
+            assert (try c.query("INSERT t (n) VALUES (@p)", [Param.text("p", "hello").sized(4)])) is .Err(.Usage(_))
+            assert one(c.query("SELECT COUNT(*) FROM t WHERE n = @p", [Param.text("p", "hello").sized(20)])?) == .Int(2)
+            for p in [Param.varchar("c", "xy", c.collation)?.sized(5), Param.text("w", "xy").sized(5), Param.bytes("b", [7]).sized(4)] {
+                let _ = c.query("INSERT t (${p.name}) VALUES (@${p.name})", [p.clone().encrypted()])?
+                assert one(c.query("SELECT COUNT(*) FROM t WHERE ${p.name} = @${p.name}", [p.clone()])?) == .Int(1)
+            }
+            // Smaller integers look like larger ones.
+            let _ = c.query("INSERT t (i) VALUES (@p)", [Param.int("p", -5)])?
+            assert one(c.query("SELECT i FROM t WHERE i = @p", [Param.bigint("p", -5)])?) == .BigInt(-5)
+            // Short values fill the column only on the way back.
+            assert c.bulk_copy("t", .{ columns: ["c", "w", "b"] }, [[wide("ab"), wide("ab"), .Binary([1, 2])]])? == 1
+            let row = c.batch("SELECT c, w, b FROM t WHERE b IS NOT NULL AND c IS NOT NULL")?.sets[0].rows[0].clone()
+            assert text_of(row[0]) == "ab   " && text_of(row[1]) == "ab   " && row[2] == .Binary([1, 2, 0, 0])
+            assert (try c.bulk_copy("t", .{ columns: ["c"] }, [[wide("abcdef")]])) is .Err(.Usage(_))
+        }?
+    }
+}
+
+@tag("live") test "live: what keys can and cannot open" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_keys") { mut c =>
+            let _ = c.batch("CREATE TABLE t (v ${sealed_as("int", "k1", "RANDOMIZED")}, n int)")?
+            for n in [1i32, 2] { let _ = c.query("INSERT t VALUES (@v, @n)", [Param.int("v", n * 10), Param.int("n", n)])? }
+            let .Some(config) = real(.On) else { return }
+            config.database = "blood_sealed_keys"
+            // Without the key: everything else still works.
+            config.master_keys = [other_master()]
+            let blind = connect(config)?
+            defer blind.close()
+            assert (try blind.batch("SELECT v FROM t")) is .Err(.Encryption(_)) && blind.is_open()
+            assert (try blind.query("INSERT t VALUES (@v, 3)", [Param.int("v", 1)])) is .Err(.Encryption(_)) && blind.is_open()
+            assert one(blind.batch("SELECT COUNT(*) FROM t")?) == .Int(2)
+            // A second master key for the same column key, as while the first one is being replaced.
+            let raw = c.batch("SELECT encrypted_value FROM sys.column_encryption_key_values v JOIN sys.column_encryption_keys k ON k.column_encryption_key_id = v.column_encryption_key_id WHERE k.name = 'k1'")?
+            let .Binary(wrapped) = one(raw) else { fail Error.Closed }
+            let again = other_master().wrap_again(master(), wrapped)?
+            let _ = c.batch("CREATE COLUMN MASTER KEY m2 WITH (KEY_STORE_PROVIDER_NAME = 'MSSQL_CERTIFICATE_STORE', KEY_PATH = N'${other_master().path}')")?
+            let _ = c.batch("ALTER COLUMN ENCRYPTION KEY k1 ADD VALUE (COLUMN_MASTER_KEY = m2, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = ${hex(again)})")?
+            assert [r[0].clone() for r in blind.batch("SELECT v FROM t ORDER BY n")?.sets[0].rows] == [.Int(10), .Int(20)]
+            let _ = blind.query("UPDATE t SET v = @v WHERE n = 1", [Param.int("v", 11)])?
+            assert one(c.batch("SELECT v FROM t WHERE n = 1")?) == .Int(11)
+        }?
+    }
+}
+
+@tag("live") test "live: encrypted bytes as they are" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_bytes") { mut c =>
+            let _ = c.batch("CREATE TABLE t (v ${sealed_as("int", "k1", "RANDOMIZED")}, n int); CREATE TABLE u (v ${sealed_as("int", "k1", "RANDOMIZED")}, n int)")?
+            let _ = c.query("INSERT t VALUES (@v, 1)", [Param.int("v", 42).encrypted()])?
+            c.always_encrypted = false
+            let .Binary(sealed) = one(c.batch("SELECT v FROM t")?) else { fail Error.Closed }
+            assert sealed.len() == 65 && sealed[0] == 1
+            assert (try c.query("INSERT t VALUES (@v, 2)", [Param.int("v", 42).encrypted()])) is .Err(.Usage(_))
+            assert (try c.query("INSERT t VALUES (@v, 2)", [Param.int("v", 42)])) is .Err(.Server(_))
+            // They move to another column with the same key only for someone who may do that.
+            let moved = try c.bulk_copy("u", .{}, [[.Binary(sealed.clone()), .Int(1)]])
+            assert moved is .Err(.Server(_)) || moved is .Ok(1)
+            // Someone who may write to the table can break values, but not without us noticing.
+            c.always_encrypted = true
+            let _ = c.batch("CREATE USER mover WITHOUT LOGIN WITH ALLOW_ENCRYPTED_VALUE_MODIFICATIONS = ON; GRANT INSERT, SELECT ON u TO mover; GRANT VIEW ANY COLUMN ENCRYPTION KEY DEFINITION, VIEW ANY COLUMN MASTER KEY DEFINITION TO mover")?
+            sealed[40] ^= 1
+            c.always_encrypted = false
+            let _ = c.batch("DELETE u; EXECUTE AS USER = 'mover'")?
+            let broken = try c.bulk_copy("u", .{}, [[.Binary(sealed.clone()), .Int(1)]])
+            let _ = c.batch("REVERT")?
+            c.always_encrypted = true
+            assert broken is .Ok(1)
+            assert (try c.batch("SELECT v FROM u")) is .Err(.Encryption(_)) && c.is_open()
+            assert one(c.batch("SELECT v FROM t")?) == .Int(42)
+        }?
+    }
+}
+
+@tag("live") test "live: a column that is encrypted later" {
+    provide { Real } {
+        with_keys<Error>("blood_sealed_later") { mut c =>
+            let insert = "INSERT t (v) VALUES (@v)"
+            let _ = c.batch("CREATE TABLE t (v int)")?
+            let _ = c.query(insert, [Param.int("v", 1)])?
+            assert (try c.query(insert, [Param.int("v", 1).encrypted()])) is .Err(.Encryption(_))
+            assert (try c.bulk_copy("t", .{ encrypted: ["v"] }, [[.Int(1)]])) is .Err(.Encryption(_))
+            let _ = c.batch("DROP TABLE t; CREATE TABLE t (v ${sealed_as("int", "k1", "RANDOMIZED")})")?
+            // The client still remembers how it was, until the server objects.
+            assert (try c.query(insert, [Param.int("v", 2)])) is .Err(.Server(_))
+            let _ = c.query(insert, [Param.int("v", 2).encrypted()])?
+            assert one(c.batch("SELECT v FROM t")?) == .Int(2)
+        }?
+    }
+}

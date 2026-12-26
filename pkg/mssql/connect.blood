@@ -30,6 +30,7 @@ pub fn connect(config: Config) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
     check_credentials(config, false)?
+    check_master_keys(config.master_keys)?
     enter(config, .None, deadline_in(config.connect_timeout))?
 }
 
@@ -89,6 +90,7 @@ priv fn set_out(config: Config) -> Progress
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     check_config(config)?
     check_credentials(config, true)?
+    check_master_keys(config.master_keys)?
     let deadline = deadline_in(config.connect_timeout)
     seek(config, first_target(config, deadline)?, deadline, 0)?
 }
@@ -238,6 +240,7 @@ priv fn greet(config: Config, to: Target, with_token: bool, deadline: Option<u64
         wire: move w, tokens: .new(), timeout: config.timeout, encrypted: whole,
         server_version: answer.version, packet_size: tds.DEFAULT_PACKET_SIZE,
         takes_tokens: answer.fed_auth_required ?? false,
+        sealing: Sealing { master_keys: config.master_keys.clone() }, always_encrypted: !config.master_keys.is_empty(),
     }
 }
 
@@ -260,6 +263,7 @@ priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, past: Opt
         tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING },
     ]
     if config.classification { features.push(tds.Feature { id: tds.FEATURE_DATA_CLASSIFICATION, data: [tds.CLASSIFICATION_VERSION] }) }
+    if !config.master_keys.is_empty() { features.push(tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [tds.ENCRYPTION_VERSION] }) }
     if config.access_token is .Some(t) { features.push(asked(try tds.Feature.access_token(t, c.takes_tokens))?) }
     if later { features.push(tds.Feature.token_later(tds.WORKFLOW_INTERACTIVE, c.takes_tokens)) }
     // A token that `later` brings is gone by the time that another login needs it.
@@ -307,6 +311,7 @@ priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Opti
                 .FeatureExtAck(all) => for f in all {
                     if f.id == tds.FEATURE_FED_AUTH { c.token_used = true }
                     if f.id == tds.FEATURE_DATA_CLASSIFICATION { c.classification = wire(try f.classification())? }
+                    if f.id == tds.FEATURE_COLUMN_ENCRYPTION { c.sealing.agreed = wire(try f.encryption())? != 0 }
                     if f.id == tds.FEATURE_SESSION_RECOVERY && c.recovery.config is .Some(_) {
                         c.recovery.agreed = true
                         c.recovery.first = wire(try f.states())?
@@ -325,6 +330,8 @@ priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Opti
     if !accepted { fail .Protocol("the server did not answer the login") }
     // Otherwise it let us in as someone else.
     if with_token && !c.token_used { fail .Protocol("the server ignored the access token") }
+    // Going on would send in the clear what the caller wants encrypted.
+    if !c.sealing.master_keys.is_empty() && !c.sealing.agreed { fail .Encryption("the server does not support it") }
     c.home = Home { database: c.database.clone(), language: c.language.clone(), collation: c.collation }
     c.session = std.sync.next_unique_id()
     c.phase = .Idle

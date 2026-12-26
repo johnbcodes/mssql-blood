@@ -5,12 +5,13 @@ namespace tds
 pub struct TokenWriter {
     priv out: std.bytes.Bytes,
     priv columns: Vec<Column>,
-    /// The data classification version to write, 1 or 2.
-    pub classification: u8,
+    /// The version of data classification to write is 1 or 2. Without encryption, encrypted columns
+    /// go out as the bytes they are, as a server sends them to a client that did not ask for more.
+    pub agreed: Agreed,
 }
 
 pub fn TokenWriter.new() -> TokenWriter {
-    TokenWriter { out: std.bytes.Bytes.new(), columns: [], classification: 2 }
+    TokenWriter { out: std.bytes.Bytes.new(), columns: [], agreed: .{ classification: 2 } }
 }
 
 pub fn TokenWriter.view_of(w: TokenWriter) -> [u8] { w.out.view_of() }
@@ -24,7 +25,8 @@ pub fn TokenWriter.into_vec(move w: TokenWriter) -> Vec<u8> {
 /// Appends a token. After a failure the output may hold part of it, so discard the writer.
 pub fn TokenWriter.push(mut w: TokenWriter, token: Token) fails { Error } {
     if token is .Columns(cs) { w.columns = cs.clone() }
-    write_token(mut w.out, token, w.columns, w.classification)?
+    if token is .EncryptedColumns { columns, .. } { w.columns = columns.clone() }
+    write_token(mut w.out, token, w.columns, w.agreed)?
 }
 
 /// Appends bytes as they are, so a test server can send tokens no writer would.
@@ -52,9 +54,10 @@ priv fn check_row(row: [Value], columns: [Column]) fails { Error } {
 }
 
 /// Appends one token. `columns` describes any row.
-pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], classification: u8) fails { Error } {
+pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], agreed: Agreed) fails { Error } {
     match token {
-        .Columns(cs) => write_columns(mut out, cs)?,
+        .Columns(cs) => write_columns(mut out, cs, [], agreed.encryption)?,
+        .EncryptedColumns { keys, columns: cs } => write_columns(mut out, cs, keys, agreed.encryption)?,
         .NoColumns => { out.push_byte(TOK_COL_METADATA); out.push_u16_le(0xFFFF) }
         .Row(row) => {
             check_row(row, columns)?
@@ -97,8 +100,9 @@ pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], cl
             put_b_varchar(mut out, v.name, "a return value's name")?
             out.push_byte(v.status)
             out.push_u32_le(v.user_type)
-            out.push_u16_le(v.flags)
+            out.push_u16_le(if v.encryption is .Some(_) { v.flags | COLUMN_ENCRYPTED } else { v.flags & ~COLUMN_ENCRYPTED })
             v.info.write(mut out)?
+            if v.encryption is .Some(e) { put_encryption(mut out, e)? }
             v.value.write(mut out, v.info)?
         }
         .SessionState(s) => {
@@ -114,7 +118,7 @@ pub fn write_token(mut out: std.bytes.Bytes, token: Token, columns: [Column], cl
         .Sspi(b) => write_short_bytes(mut out, TOK_SSPI, b)?,
         .TabName(b) => write_short_bytes(mut out, TOK_TAB_NAME, b)?,
         .ColInfo(b) => write_short_bytes(mut out, TOK_COL_INFO, b)?,
-        .DataClassification(d) => write_classification(mut out, d, classification)?,
+        .DataClassification(d) => write_classification(mut out, d, agreed.classification)?,
     }
 }
 
@@ -131,21 +135,34 @@ priv fn write_short_bytes(mut out: std.bytes.Bytes, kind: u8, b: [u8]) fails { E
     seal_u16(mut out, at, "token $kind")?
 }
 
-priv fn write_columns(mut out: std.bytes.Bytes, cs: [Column]) fails { Error } {
+priv fn write_columns(mut out: std.bytes.Bytes, cs: [Column], keys: [ColumnKey], encryption: bool) fails { Error } {
     if cs.len() >= 0xFFFF { fail .TooLong("${cs.len()} columns; the limit is 65534") }
     out.push_byte(TOK_COL_METADATA)
     out.push_u16_le(cs.len().to_u16())
+    if encryption { put_keys(mut out, keys)? }
     for c in cs {
         out.push_u32_le(c.user_type)
-        out.push_u16_le(c.flags)
+        out.push_u16_le(encrypted_flags(c, encryption))
         c.info.write(mut out)?
         if c.info.id is .Text | .NText | .Image {
             if c.table.len() > 0xFF { fail .TooLong("a table name of ${c.table.len()} parts") }
             out.push_byte(c.table.len().to_u8())
             for part in c.table { put_us_varchar(mut out, part, "a table name")? }
         }
+        if encryption { put_column_encryption(mut out, c, keys)? }
         put_b_varchar(mut out, c.name, "a column name")?
     }
+}
+
+/// The flags as they go out. The one about encryption depends on whether more about it follows.
+priv fn encrypted_flags(c: Column, encryption: bool) -> u16 {
+    if encryption && c.encryption is .Some(_) { c.flags | COLUMN_ENCRYPTED } else { c.flags & ~COLUMN_ENCRYPTED }
+}
+
+priv fn put_column_encryption(mut out: std.bytes.Bytes, c: Column, keys: [ColumnKey]) fails { Error } {
+    let .Some(e) = c.encryption else { return }
+    out.push_u16_le(key_at(keys, e.key)?)
+    put_encryption(mut out, e)?
 }
 
 priv fn write_message_token(mut out: std.bytes.Bytes, kind: u8, m: ServerMessage) fails { Error } {

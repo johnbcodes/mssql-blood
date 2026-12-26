@@ -5,16 +5,20 @@
 namespace tds
 
 /// Appends the columns, which come before any row. Their nullable flags must match the table's.
-pub fn write_bulk_columns(mut out: std.bytes.Bytes, cs: [Column]) fails { Error } {
+/// `encryption` says whether the login turned Always Encrypted on.
+pub fn write_bulk_columns(mut out: std.bytes.Bytes, cs: [Column], encryption: bool) fails { Error } {
     if cs.is_empty() || cs.len() >= 0xFFFF { fail .TooLong("${cs.len()} columns; a bulk load has 1 to 65534") }
     out.push_byte(TOK_COL_METADATA)
     out.push_u16_le(cs.len().to_u16())
+    let keys = keys_named(cs)
+    if encryption { put_keys(mut out, keys)? }
     for c in cs {
         out.push_u32_le(c.user_type)
-        out.push_u16_le(c.flags)
+        out.push_u16_le(encrypted_flags(c, encryption))
         c.info.write(mut out)?
         // SQL Server does not mind an empty table name.
         if c.info.id is .Text | .NText | .Image { out.push_u16_le(0) }
+        if encryption { put_column_encryption(mut out, c, keys)? }
         put_b_varchar(mut out, c.name, "a column name")?
     }
 }
@@ -39,17 +43,19 @@ pub fn end_bulk_load(mut out: std.bytes.Bytes) {
 @derive(Eq, Show)
 pub struct BulkLoad { pub columns: Vec<Column>, pub rows: Vec<Vec<Value>> = [] }
 
-/// Reads a whole message, for a server.
-pub fn read_bulk_load(body: [u8]) -> BulkLoad fails { Error } {
-    try { read_load(body)? } catch { e => fail sealed(e, "a bulk load") }
+/// Reads a whole message, for a server. `encryption` is as for `write_bulk_columns`.
+pub fn read_bulk_load(body: [u8], encryption: bool) -> BulkLoad fails { Error } {
+    try { read_load(body, encryption)? } catch { e => fail sealed(e, "a bulk load") }
 }
 
-priv fn read_load(body: [u8]) -> BulkLoad fails { Error } {
+priv fn read_load(body: [u8], encryption: bool) -> BulkLoad fails { Error } {
     let r = std.bytes.Reader.new(body)
     if get_u8(mut r)? != TOK_COL_METADATA { fail .Protocol("a bulk load does not start with its columns") }
     let columns: Vec<Column> = []
     let rows: Vec<Vec<Value>> = []
-    for _i in 0..get_u16(mut r)?.to_u64() {
+    let count = get_u16(mut r)?.to_u64()
+    let keys = if encryption { get_keys(mut r)? } else { [] }
+    for _i in 0..count {
         let user_type = get_u32(mut r)?
         let flags = get_u16(mut r)?
         let info = TypeInfo.read(mut r)?
@@ -58,7 +64,8 @@ priv fn read_load(body: [u8]) -> BulkLoad fails { Error } {
             let name = get_us_varchar(mut r)?
             if !name.is_empty() { table.push(move name) }
         }
-        columns.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table })
+        let e: Option<Cipher> = if flags & COLUMN_ENCRYPTED != 0 { .Some(get_column_encryption(mut r, keys)?) } else { .None }
+        columns.push(Column { name: get_b_varchar(mut r)?, info: move info, flags, user_type, table: move table, encryption: move e })
     }
     while true {
         match get_u8(mut r)? {

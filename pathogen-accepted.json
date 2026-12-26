@@ -2,14 +2,6 @@
   "accepted": [
     {
       "file": "pkg/mssql/bulk.blood",
-      "mutator": "EqualityOperator",
-      "before": "else if c.load.body.len() >= LOAD_CHUNK { flush_load(mut c, false)? }",
-      "after": "else if c.load.body.len() > LOAD_CHUNK { flush_load(mut c, false)? }",
-      "reason": "changes only how much or how long at a time",
-      "key": "11b20af4333f6b6c7b1a97330cf29ef5"
-    },
-    {
-      "file": "pkg/mssql/bulk.blood",
       "mutator": "IntegerLiteral",
       "before": "priv const LOAD_CHUNK: u64 = 256 * 1024",
       "after": "priv const LOAD_CHUNK: u64 = 256 * 1025",
@@ -26,19 +18,35 @@
     },
     {
       "file": "pkg/mssql/bulk.blood",
-      "mutator": "StringLiteral",
-      "before": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"\" }",
-      "after": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"pathogen was here\" }",
-      "reason": "another check comes to the same: neither text is a collation's name, a first column also matches in any case, and with nothing sent there is nothing to skip",
-      "key": "f84e59a6d6994e8c5d32347c40492cf5"
-    },
-    {
-      "file": "pkg/mssql/bulk.blood",
       "mutator": "IntegerLiteral",
       "before": "return .Some(decimal(tds.Decimal { negative: n < 0, lo: size, precision: 19, scale: 0 }, t)?)",
       "after": "return .Some(decimal(tds.Decimal { negative: n < 0, lo: size, precision: 20, scale: 0 }, t)?)",
       "reason": "nobody looks at this number: the precision of a value to convert, and the sequence of a session's first states",
       "key": "cbb15b2fb8acd2808af881ee5fd76293"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "ConditionalExpression",
+      "before": "let sealed: Result<Vec<tds.Value>, Error> = if c.load.locks.is_empty() { .Ok([]) } else { try seal_row(row, c.load.columns, c.load.locks) }",
+      "after": "let sealed: Result<Vec<tds.Value>, Error> = if false { .Ok([]) } else { try seal_row(row, c.load.columns, c.load.locks) }",
+      "reason": "only saves time: without locks, encrypting a row leaves it as it is",
+      "key": "c71e69d898c4c977c358b705b45d7b00"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "StringLiteral",
+      "before": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"\" }",
+      "after": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"pathogen was here\" }",
+      "reason": "another check comes to the same: neither text is a collation's name, a first column also matches in any case, and with nothing sent there is nothing to skip",
+      "key": "049dba01c379508be902d5ee80774afa"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "EqualityOperator",
+      "before": "else if c.load.body.len() >= LOAD_CHUNK { flush_load(mut c, false)? }",
+      "after": "else if c.load.body.len() > LOAD_CHUNK { flush_load(mut c, false)? }",
+      "reason": "changes only how much or how long at a time",
+      "key": "1eb01cb7eb2d566bd1e6c6e041b4101f"
     },
     {
       "file": "pkg/mssql/client.blood",
@@ -233,12 +241,44 @@
       "key": "c62b951484e6529009e1c2584c2e92b2"
     },
     {
+      "file": "pkg/mssql/sealing.blood",
+      "mutator": "EqualityOperator",
+      "before": "let long = sealed is .Binary(b) && b.len() > NARROW_BYTES",
+      "after": "let long = sealed is .Binary(b) && b.len() >= NARROW_BYTES",
+      "reason": "encrypted values are never that long: their length is 1 more than a multiple of 16",
+      "key": "29e9946d0f39815067557f60a63864b8"
+    },
+    {
+      "file": "pkg/mssql/sealing.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if lock is .None { fail .Protocol(\"the key of the column \\\"${columns[i].name}\\\" is missing\") }",
+      "after": "if false { fail .Protocol(\"the key of the column \\\"${columns[i].name}\\\" is missing\") }",
+      "reason": "never reached: the reader of tokens refuses a column whose key is not there",
+      "key": "62ab0499f16b5b861c7eae1496fd2f82"
+    },
+    {
+      "file": "pkg/mssql/sealing.blood",
+      "mutator": "StringLiteral",
+      "before": "c.sealing.using = \"\"",
+      "after": "c.sealing.using = \"pathogen was here\"",
+      "reason": "no statement is remembered under that name, so there is nothing to forget",
+      "key": "635929ea7a1c70db4367e826508d1130"
+    },
+    {
       "file": "pkg/mssql_mock/script.blood",
       "mutator": "EqualityOperator",
       "before": "let longer = key.len > best.len || (key.len == best.len && key > best)",
       "after": "let longer = key.len > best.len || (key.len == best.len && key >= best)",
       "reason": "the two compared are never equal, or then it does not matter which is taken",
       "key": "23e265325453e553284a69fd9038db62"
+    },
+    {
+      "file": "pkg/mssql_mock/script.blood",
+      "mutator": "ConditionalExpression",
+      "before": "w.push(if set.keys.is_empty() { .Columns(set.columns.clone()) } else { .EncryptedColumns { keys: set.keys.clone(), columns: set.columns.clone() } })?",
+      "after": "w.push(if false { .Columns(set.columns.clone()) } else { .EncryptedColumns { keys: set.keys.clone(), columns: set.columns.clone() } })?",
+      "reason": "a table without keys is written the same either way",
+      "key": "491f85eb895a507f7a41bd9f2e84ed0f"
     },
     {
       "file": "pkg/mssql_mock/server.blood",
@@ -379,10 +419,26 @@
     {
       "file": "pkg/mssql_mock/session.blood",
       "mutator": "IntegerLiteral",
+      "before": "if name.len() > 0 { b.push_bytes(name[..name.len() - 1]) }",
+      "after": "if name.len() > 1 { b.push_bytes(name[..name.len() - 1]) }",
+      "reason": "a name of one byte is only its NUL, so nothing is left to copy",
+      "key": "8f55eb93243cc6b24a57c28fa4bcd074"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "BooleanLiteral",
+      "before": "awaits_token: false, owes_reset: false, encryption: false,",
+      "after": "awaits_token: false, owes_reset: false, encryption: true,",
+      "reason": "a value to start with that is set before anybody looks at it",
+      "key": "a48120da5e9229c65d30a1dea8d7c6ac"
+    },
+    {
+      "file": "pkg/mssql_mock/session.blood",
+      "mutator": "IntegerLiteral",
       "before": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,",
       "after": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 1, next_packet: 1, running: false,",
       "reason": "a value to start with that is set before anybody looks at it",
-      "key": "3915ceccead058c2c4d132c9582d5cb4"
+      "key": "5e17505c37d3fe975166145078f9c02e"
     },
     {
       "file": "pkg/mssql_mock/session.blood",
@@ -390,15 +446,7 @@
       "before": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: false,",
       "after": "messages: .new(MAX_MESSAGE), held: .None, stages: [], due: 0, next_packet: 1, running: true,",
       "reason": "a value to start with that is set before anybody looks at it",
-      "key": "e100bad092ddd5005fed2d915724c5b7"
-    },
-    {
-      "file": "pkg/mssql_mock/session.blood",
-      "mutator": "IntegerLiteral",
-      "before": "if name.len() > 0 { b.push_bytes(name[..name.len() - 1]) }",
-      "after": "if name.len() > 1 { b.push_bytes(name[..name.len() - 1]) }",
-      "reason": "a name of one byte is only its NUL, so nothing is left to copy",
-      "key": "8f55eb93243cc6b24a57c28fa4bcd074"
+      "key": "a397bb847946e2573f47eb9f1c98740c"
     },
     {
       "file": "pkg/mssql_sql/convert.blood",
@@ -617,6 +665,126 @@
       "key": "d547ac2c1e4f5bdf2082144b5588ea91"
     },
     {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "pub fn aes_encrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } { aes(1, key, iv, data)? }",
+      "after": "pub fn aes_encrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Error } { aes(2, key, iv, data)? }",
+      "reason": "C asks only whether it is 0",
+      "key": "15627504eda8c77df52c12816f989302"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "1f44dc0730498bbd9c59ed9c3bdd58c5"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let out = [0u8; 2048]",
+      "after": "let out = [1u8; 2048]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "4142a8163629c787e415c72a4d124cb4"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "4c4fa9eaad7cb97df16ac19da936295b"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if Native.random(mut out.slice_mut(0, n)) < 0 { fail Error { message: \"there are no random numbers\" } }",
+      "after": "if Native.random(mut out.slice_mut(0, n)) < 1 { fail Error { message: \"there are no random numbers\" } }",
+      "reason": "C gives 1, or a negative number if it fails, which a test cannot bring about",
+      "key": "55922de604e845401a9a9b48c2704dcd"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "EqualityOperator",
+      "before": "if n <= 0 { fail Error { message: message_in(err) } }",
+      "after": "if n < 0 { fail Error { message: message_in(err) } }",
+      "reason": "the size of a key is far above 1, and failing gives a negative number",
+      "key": "7551354ae1d51a7bee128541c3380330"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "EqualityOperator",
+      "before": "if Native.random(mut out.slice_mut(0, n)) < 0 { fail Error { message: \"there are no random numbers\" } }",
+      "after": "if Native.random(mut out.slice_mut(0, n)) <= 0 { fail Error { message: \"there are no random numbers\" } }",
+      "reason": "C gives 1, or a negative number if it fails, which a test cannot bring about",
+      "key": "89e8d84c6121488ec0d05ad607a6a20e"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "8dda6e4bd73e9dc840e55b418fdaafa3"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let n = Native.rsa_crypt(1, pem, data, mut out, mut err)",
+      "after": "let n = Native.rsa_crypt(2, pem, data, mut out, mut err)",
+      "reason": "C asks only whether it is 0",
+      "key": "a7a5aeabb4fe17297c643feff594b8e5"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "c4b4a89effe48b14303f632234d7ab90"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "c6c7194ea251873deaf4d8a607702143"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let out = [0u8; 2048]",
+      "after": "let out = [1u8; 2048]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "c98151e6492c558a0961423f9fe99fb4"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "StringLiteral",
+      "before": "if Native.random(mut out.slice_mut(0, n)) < 0 { fail Error { message: \"there are no random numbers\" } }",
+      "after": "if Native.random(mut out.slice_mut(0, n)) < 0 { fail Error { message: \"\" } }",
+      "reason": "C gives 1, or a negative number if it fails, which a test cannot bring about",
+      "key": "ca0573d4a0093b6527b4355a08cb7488"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let out = [0u8; 2048]",
+      "after": "let out = [1u8; 2048]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "efecb0e54760d3351dbff232a93f3eb5"
+    },
+    {
+      "file": "pkg/ossl/crypto.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if n <= 0 { fail Error { message: message_in(err) } }",
+      "after": "if n <= 1 { fail Error { message: message_in(err) } }",
+      "reason": "the size of a key is far above 1, and failing gives a negative number",
+      "key": "f3f36a103f2ff53445675b439b45f945"
+    },
+    {
       "file": "pkg/tds/browser.blood",
       "mutator": "IntegerLiteral",
       "before": "out.push_u16_le(0)",
@@ -630,15 +798,15 @@
       "before": "put_b_varchar(mut out, c.name, \"a column name\")?",
       "after": "put_b_varchar(mut out, c.name, \"\")?",
       "reason": "changes only what an error says",
-      "key": "4674d5e932b1ad40949739caa12c80fc"
+      "key": "1734def9c8b24bfd66a3bb5db1519a52"
     },
     {
       "file": "pkg/tds/bulk.blood",
       "mutator": "StringLiteral",
-      "before": "try { read_load(body)? } catch { e => fail sealed(e, \"a bulk load\") }",
-      "after": "try { read_load(body)? } catch { e => fail sealed(e, \"\") }",
+      "before": "try { read_load(body, encryption)? } catch { e => fail sealed(e, \"a bulk load\") }",
+      "after": "try { read_load(body, encryption)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "868250ade15c86e5da5744907bbc1190"
+      "key": "ee58edc0b0cb1848558b8bc47f4497de"
     },
     {
       "file": "pkg/tds/code_page.blood",
@@ -1142,7 +1310,7 @@
       "before": "put_us_varchar(mut out, s, \"a procedure name\")?",
       "after": "put_us_varchar(mut out, s, \"\")?",
       "reason": "changes only what an error says",
-      "key": "8efe265737105dd89c9f832156cc3441"
+      "key": "2e75a689197ec5afb0593a3fb3c5b9b4"
     },
     {
       "file": "pkg/tds/rpc.blood",
@@ -1150,7 +1318,7 @@
       "before": "put_b_varchar(mut out, p.name, \"a parameter name\")?",
       "after": "put_b_varchar(mut out, p.name, \"\")?",
       "reason": "changes only what an error says",
-      "key": "a3618d515557ec8bb67caa30494db4fe"
+      "key": "444b042fa37c18d0d105925cd1c817b6"
     },
     {
       "file": "pkg/tds/rpc.blood",
@@ -1206,7 +1374,7 @@
       "before": "try { read_session_state(body)? } catch { e => fail sealed(e, \"SESSIONSTATE\") }",
       "after": "try { read_session_state(body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "5d69ab46668125f6ae800a4424919fdd"
+      "key": "3f3417350096563d551e6772285619c5"
     },
     {
       "file": "pkg/tds/token.blood",
@@ -1222,7 +1390,7 @@
       "before": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"FEDAUTHINFO\") }",
       "after": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "a4cfa565220e54a1951877c0bbffa6fb"
+      "key": "761c3ed28f2e82dfd132454f0fcf3a67"
     },
     {
       "file": "pkg/tds/token.blood",
@@ -1230,7 +1398,7 @@
       "before": "if t.buf.len() < t.need { return .None }",
       "after": "if false { return .None }",
       "reason": "only saves time: a token read too early is still incomplete",
-      "key": "c4243bd5920a43fe04e095687e795855"
+      "key": "e553f44e86009361357f68f07dbfcec3"
     },
     {
       "file": "pkg/tds/token.blood",
@@ -1238,7 +1406,7 @@
       "before": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"token $kind\") }",
       "after": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "f6953f751271253f0c7161204cf47d0f"
+      "key": "6411e2975f7728e07940e3859ed54ba7"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1246,7 +1414,7 @@
       "before": "out.push_u32_le(0)",
       "after": "out.push_u32_le(1)",
       "reason": "a placeholder: the real length replaces it",
-      "key": "0d50a4b53abdb05104aa8d7173c8b20e"
+      "key": "0bfdd6d8661eb27723bee2f2bdc17147"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1262,7 +1430,7 @@
       "before": "seal_u16(mut out, at, \"LOGINACK\")?",
       "after": "seal_u16(mut out, at, \"\")?",
       "reason": "changes only what an error says",
-      "key": "20bbacb3fd4738751fdf4637bb95d6d8"
+      "key": "583558dc2f8d02d36ff170247b5dcd87"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1278,7 +1446,7 @@
       "before": "seal_u32(mut out, at, \"SESSIONSTATE\")?",
       "after": "seal_u32(mut out, at, \"\")?",
       "reason": "changes only what an error says",
-      "key": "2afe1832d33aa9f58c97b1999c93323b"
+      "key": "c896de14765d2751cea22b9bdfbb9f03"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1310,15 +1478,15 @@
       "before": "for part in c.table { put_us_varchar(mut out, part, \"a table name\")? }",
       "after": "for part in c.table { put_us_varchar(mut out, part, \"\")? }",
       "reason": "changes only what an error says",
-      "key": "3d4f3ad4a1f39b7e7ba970321f156cdb"
+      "key": "e8bfd24e9c62415b267314b3b9dc72c3"
     },
     {
       "file": "pkg/tds/token_write.blood",
       "mutator": "StringLiteral",
-      "before": "seal_u16(mut out, at, \"ENVCHANGE\")?",
+      "before": "seal_u16(mut out, at, \"ORDER\")?",
       "after": "seal_u16(mut out, at, \"\")?",
       "reason": "changes only what an error says",
-      "key": "47ffe9dcb6913c718535c08387beaba7"
+      "key": "83c737f98ef0298fcac8bb94c998868f"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1374,7 +1542,7 @@
       "before": "put_b_varchar(mut out, v.name, \"a return value's name\")?",
       "after": "put_b_varchar(mut out, v.name, \"\")?",
       "reason": "changes only what an error says",
-      "key": "952d28c6ac0eb3b3c6c959ec96a110c8"
+      "key": "117c45472f0db5e8a6f672e7d72b056f"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1382,7 +1550,7 @@
       "before": "put_b_varchar(mut out, c.name, \"a column name\")?",
       "after": "put_b_varchar(mut out, c.name, \"\")?",
       "reason": "changes only what an error says",
-      "key": "977f8bb95753575113bd8c2c325b9d8c"
+      "key": "7b784053453d4ea37b09b8f3655c2177"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1419,10 +1587,10 @@
     {
       "file": "pkg/tds/token_write.blood",
       "mutator": "StringLiteral",
-      "before": "seal_u16(mut out, at, \"ORDER\")?",
+      "before": "seal_u16(mut out, at, \"ENVCHANGE\")?",
       "after": "seal_u16(mut out, at, \"\")?",
       "reason": "changes only what an error says",
-      "key": "ba7e50956ad925a72406a1f22e5b6fd4"
+      "key": "8fbe07deb47a646c4eb8c59d9ce7d5cb"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1438,7 +1606,7 @@
       "before": "put_b_varchar(mut out, a.program, \"the server program name\")?",
       "after": "put_b_varchar(mut out, a.program, \"\")?",
       "reason": "changes only what an error says",
-      "key": "c02005bd61c44f2c93b49f0738c64e0f"
+      "key": "7c80e3d428d9020f8a092d6755113424"
     },
     {
       "file": "pkg/tds/token_write.blood",
@@ -1663,6 +1831,30 @@
       "after": "if n >= 0x7FFF_FFFF { fail .TooLong(\"$what is $n bytes; the limit is 2147483647\") }",
       "reason": "a test would need 2 GB of memory",
       "key": "4f9cba31af09a9d889515f6aaf72324f"
+    },
+    {
+      "file": "pkg/tds/encryption.blood",
+      "mutator": "IntegerLiteral",
+      "before": ".TimeN | .DateTime2N | .DateTimeOffsetN => read_data(d, .time(t.id, 7))?,",
+      "after": ".TimeN | .DateTime2N | .DateTimeOffsetN => read_data(d, .time(t.id, 8))?,",
+      "reason": "no scale is above 7, and 7 and up are written the same",
+      "key": "57656d6d8a237dec69cf632b80a9fa7b"
+    },
+    {
+      "file": "pkg/tds/encryption.blood",
+      "mutator": "IntegerLiteral",
+      "before": ".Time(_) | .DateTime2 { .. } | .DateTimeOffset { .. } => plain_bytes(v, .time(t.id, 7))?,",
+      "after": ".Time(_) | .DateTime2 { .. } | .DateTimeOffset { .. } => plain_bytes(v, .time(t.id, 8))?,",
+      "reason": "no scale is above 7, and 7 and up are written the same",
+      "key": "5d3cfa131376a4b7877c26f23e5821c6"
+    },
+    {
+      "file": "pkg/tds/encryption.blood",
+      "mutator": "IntegerLiteral",
+      "before": ".Int8 => narrowed(d, t, 8)?,",
+      "after": ".Int8 => narrowed(d, t, 9)?,",
+      "reason": "any length but 1, 2 and 4 means a bigint",
+      "key": "7aa3b454ea1db74e1feb9234363ec198"
     }
   ]
 }

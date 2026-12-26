@@ -13,6 +13,9 @@ pub enum Error {
     Io(std.sys.IoError),
     /// TLS failed, for instance because the certificate is not trusted.
     Tls(ossl.Error),
+    /// Always Encrypted cannot do its part: a key is missing or wrong, an encrypted value was changed,
+    /// or the server does not go along. If this comes with an answer, the rest of that is skipped.
+    Encryption(str),
     /// The two sides cannot agree on how to talk, or the server broke the protocol.
     Protocol(str),
     /// The server refused or failed the request, in the order it said so. A request may do part of
@@ -46,6 +49,7 @@ pub fn Error.text(e: Error) -> str {
         .NoInstance(why) => why.clone(),
         .Io(io) => "network error: ${io.kind.message()}",
         .Tls(t) => "TLS error: ${t.message}",
+        .Encryption(why) => "Always Encrypted: $why",
         .Protocol(why) => "protocol error: $why",
         .Server(all) => if all.is_empty() { "the server reported a failure without saying why" } else { "${all[0].message} (error ${all[0].number})" },
         .Timeout => "timed out",

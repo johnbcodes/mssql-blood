@@ -444,3 +444,67 @@ test "TLS, whatever fails" {
         }
     }
 }
+
+/// A server that wants the argument of every `work_n` encrypted.
+priv fn sealed_workshop() -> mssql_mock.Script fails { tds.Error, std.Malformed } {
+    let s = workshop()?
+    s.settings.column_encryption = .Some(1)
+    s.on("sp_describe_parameter_encryption", description([("@a", tds.RANDOMIZED)], hex_of(WRAPPED)?))?
+    s
+}
+
+/// The number that no server may see.
+priv const SECRET: i32 = 1_234_567
+
+/// Whether a server got the secret as it is, or a piece of work without it.
+priv fn leak(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str> {
+    std.sync.Shared.with_mutex<World, Option<str>>(shore) { mut w =>
+        let out: Option<str> = .None
+        for l in w.lines {
+            for call in l.session.record.calls {
+                for p in call.params { if p.value == .Int(SECRET) { out = .Some("the secret was sent as it is") } }
+                if call.procedure is .Name(n) && std.text.starts_with(n, "work_") && !(call.params.len() == 1 && call.params[0].encryption is .Some(_) && call.params[0].value is .Binary(_)) {
+                    out = .Some("$n came without the encrypted secret")
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A session with a secret, which is lost once.
+priv fn keep_sealed(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    let all: Vec<(i32, Said)> = []
+    let r: Result<(), Error> = try {
+        let config = attacked_settings()
+        config.master_keys = [master()]
+        let c = connect(config)?
+        defer c.close()
+        let secret = Param.int("a", SECRET).encrypted()
+        for n in [1i32, 2] { all.push((n, said(try c.call("work_$n", [secret.clone()])))) }
+        let _ = try c.call("bye", [])
+        // The client remembers what to encrypt for the first, but not for the third.
+        for n in [3i32, 4] { all.push((n, said(try c.call("work_$n", [secret.clone()])))) }
+    }
+    crip.Plot.truce()
+    if harmless() {
+        if r is .Err(e) { return .Some("failed for no reason: ${e.text()}") }
+        for (n, s) in all { if s != .Done { return .Some("piece $n failed for no reason") } }
+    }
+    first([leak(shore), compare(shore, all), untidy(shore)])
+}
+
+test "Always Encrypted, whatever fails" {
+    let there = sealed_workshop()?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([move there])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("encryption", .{}) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { keep_sealed(shore) }
+            }.assert_survived()
+        }
+    }
+}

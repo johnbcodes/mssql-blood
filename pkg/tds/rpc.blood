@@ -43,7 +43,14 @@ pub fn Procedure.name(p: Procedure) -> Option<str> {
 
 /// One argument. An empty name passes it by position.
 @derive(Eq, Show)
-pub struct Parameter { pub name: str = "", pub status: u8 = 0, pub info: TypeInfo, pub value: Value }
+pub struct Parameter {
+    pub name: str = "",
+    pub status: u8 = 0,
+    pub info: TypeInfo,
+    pub value: Value,
+    /// How the value is encrypted, if it is. `info` and `value` are then those of the encrypted bytes.
+    pub encryption: Option<Cipher> = .None,
+}
 
 @derive(Eq, Show)
 pub struct RpcCall { pub procedure: Procedure, pub options: u16 = 0, pub params: Vec<Parameter> = [] }
@@ -76,10 +83,11 @@ pub fn write_rpc(mut out: std.bytes.Bytes, calls: [RpcCall], headers: RequestHea
             // Longer lengths would read as the marks between calls.
             if std.utf16.utf8_to_utf16(p.name).len() > 128 { fail .TooLong("a parameter name is over 128 characters") }
             put_b_varchar(mut out, p.name, "a parameter name")?
-            out.push_byte(p.status)
+            out.push_byte(if p.encryption is .Some(_) { p.status | PARAM_ENCRYPTED } else { p.status & ~PARAM_ENCRYPTED })
             if p.info.id is .Table { write_table(mut out, p.info.names, p.value)?; continue }
             p.info.write(mut out)?
             p.value.write(mut out, p.info)?
+            if p.encryption is .Some(e) { put_parameter_encryption(mut out, e)? }
         }
     }
 }
@@ -115,8 +123,8 @@ priv fn read_calls(body: [u8]) -> RpcRequest fails { Error } {
 
 priv fn read_parameter(mut r: std.bytes.Reader) -> Parameter fails { Error } {
     let name = get_b_varchar(mut r)?
-    let status = get_u8(mut r)?
-    if status & PARAM_ENCRYPTED != 0 { fail .Unsupported("an encrypted parameter") }
+    let sent = get_u8(mut r)?
+    let status = sent & ~PARAM_ENCRYPTED
     if r.peek_u8() is .Some(TYPE_TABLE) {
         let _ = get_u8(mut r)?
         let (names, value) = read_table(mut r)?
@@ -125,5 +133,6 @@ priv fn read_parameter(mut r: std.bytes.Reader) -> Parameter fails { Error } {
     let info = TypeInfo.read(mut r)?
     if info.id is .Text | .NText | .Image | .Variant { fail .Unsupported("a ${info.id} parameter") }
     let value = Value.read(mut r, info)?
-    Parameter { name: move name, status, info: move info, value: move value }
+    let e: Option<Cipher> = if sent & PARAM_ENCRYPTED != 0 { .Some(get_parameter_encryption(mut r)?) } else { .None }
+    Parameter { name: move name, status, info: move info, value: move value, encryption: move e }
 }

@@ -1,0 +1,89 @@
+/// The encryption of single values: `AEAD_AES_256_CBC_HMAC_SHA256`.
+namespace mssql
+
+priv const CELL_VERSION: u8 = 1
+priv const TAG_LEN: u64 = 32
+/// The version, tag and initialization vector come before the encrypted bytes, which are at least a block.
+priv const CELL_HEADER_LEN: u64 = 1 + TAG_LEN + ossl.AES_BLOCK_LEN
+
+/// The three keys that a column encryption key stands for.
+@derive(Copy)
+priv struct CellKey { cipher: [u8; 32], mac: [u8; 32], iv: [u8; 32] }
+
+priv fn cell_key(root: [u8]) -> CellKey fails { Error } {
+    if root.len() != ossl.AES_KEY_LEN { fail .Encryption("a column encryption key has ${root.len()} bytes instead of ${ossl.AES_KEY_LEN}") }
+    CellKey { cipher: derived(root, "encryption"), mac: derived(root, "MAC"), iv: derived(root, "IV") }
+}
+
+priv fn derived(root: [u8], purpose: str) -> [u8; 32] {
+    let salt = tds.Text.from_str("Microsoft SQL Server cell $purpose key with encryption algorithm:AEAD_AES_256_CBC_HMAC_SHA256 and key length:256")
+    std.crypto.hmac_sha256(root, salt.bytes())
+}
+
+/// The tag covers the version, too, and ends with the version's length.
+priv fn CellKey.tag(k: CellKey, body: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(k.mac)
+    m.update([CELL_VERSION])
+    m.update(body)
+    m.update([1u8])
+    m.finish()
+}
+
+priv fn seal_bytes(k: CellKey, plain: [u8], randomized: bool) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let iv = if randomized { crypto(try ossl.random(ossl.AES_BLOCK_LEN))? }
+        else { std.crypto.hmac_sha256(k.iv, plain)[0..ossl.AES_BLOCK_LEN].to_vec() }
+    let body = iv.clone()
+    let hidden = crypto(try ossl.aes_encrypt(k.cipher, iv, plain))?
+    body.push_bytes(hidden)
+    let tag = k.tag(body)
+    let out: Vec<u8> = [CELL_VERSION]
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out
+}
+
+priv fn open_bytes(k: CellKey, sealed: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    if sealed.len() < CELL_HEADER_LEN + ossl.AES_BLOCK_LEN { fail .Encryption("an encrypted value of ${sealed.len()} bytes is too short") }
+    if sealed[0] != CELL_VERSION { fail .Encryption("an encrypted value has the unknown version ${sealed[0]}") }
+    let body = sealed[1 + TAG_LEN..]
+    let tag = k.tag(body)
+    if !std.crypto.ct_eq(tag, sealed[1..1 + TAG_LEN]) { fail .Encryption("an encrypted value was changed, or has another key") }
+    crypto(try ossl.aes_decrypt(k.cipher, body[0..ossl.AES_BLOCK_LEN], body[ossl.AES_BLOCK_LEN..]))?
+}
+
+/// All it takes to encrypt and decrypt one column or parameter.
+priv struct Lock {
+    key: CellKey,
+    randomized: bool,
+    /// The type of the values, and that of the encrypted bytes.
+    info: tds.TypeInfo,
+    sealed: tds.TypeInfo,
+}
+
+priv fn lock_of(key: CellKey, how: tds.Cipher, sealed: tds.TypeInfo) -> Lock fails { Error } {
+    if how.algorithm != tds.ALGORITHM_AEAD_AES_256 {
+        let name = if how.algorithm == tds.ALGORITHM_NAMED { how.algorithm_name.clone() } else { "${how.algorithm}" }
+        fail .Encryption("the encryption algorithm $name is not supported")
+    }
+    if how.normal_form != tds.NORMAL_FORM { fail .Encryption("version ${how.normal_form} of the rules for encrypted values is not supported") }
+    if how.kind != tds.DETERMINISTIC && how.kind != tds.RANDOMIZED { fail .Encryption("encryption type ${how.kind} is not supported") }
+    Lock { key, randomized: how.kind == tds.RANDOMIZED, info: how.info.clone(), sealed: sealed.clone() }
+}
+
+/// Fails with `Usage` if the type cannot hold the value.
+priv fn sealed_value(l: Lock, v: tds.Value) -> tds.Value needs { ossl.Native } fails { Error } {
+    if v is .Null { return .Null }
+    let plain = asked(try v.normal(l.info))?
+    .Binary(seal_bytes(l.key, plain, l.randomized)?)
+}
+
+priv fn opened_value(l: Lock, v: tds.Value) -> tds.Value needs { ossl.Native } fails { Error } {
+    match v {
+        .Null => .Null,
+        .Binary(b) => {
+            let plain = open_bytes(l.key, b)?
+            wire(try tds.Value.from_normal(plain, l.info))?
+        }
+        _ => fail .Protocol("an encrypted value is not binary"),
+    }
+}

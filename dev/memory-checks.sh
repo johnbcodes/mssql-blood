@@ -24,16 +24,17 @@ check "Undefined behaviour in C (UBSan)" --ubsan & ubsan=$!
 wait "$asan" || failed=1
 wait "$ubsan" || failed=1
 
-constant() { sed -n "s/^priv const $1: str = \"\(.*\)\"\$/\1/p" pkg/ossl/ossl_tests.blood; }
+constant() { cat pkg/ossl/*_tests.blood | sed -n "s/^priv const $1: str = \"\(.*\)\"\$/\1/p"; }
 { constant LEAF; constant MIDDLE; } | sed 's/\\n/\n/g' >"$work/chain.pem"
 constant LEAF_KEY | sed 's/\\n/\n/g' >"$work/key.pem"
 constant ROOT | sed 's/\\n/\n/g' >"$work/root.pem"
+constant RSA | sed 's/\\n/\n/g' >"$work/rsa.pem"
 constant PFX | base64 -d >"$work/leaf.pfx"
 "${CC:-cc}" -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined dev/ossl-memory.c -o "$work/ossl-memory" -lssl -lcrypto
 
 jobs=${JOBS:-$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))} pids=()
 for ((i = 0; i < jobs; i++)); do
-    { "$work/ossl-memory" "$work" pem "$jobs" "$i" && "$work/ossl-memory" "$work" pfx "$jobs" "$i"; } >"$work/count-$i" &
+    { "$work/ossl-memory" "$work" pem "$jobs" "$i" && "$work/ossl-memory" "$work" pfx "$jobs" "$i" && "$work/ossl-memory" "$work" rsa "$jobs" "$i"; } >"$work/count-$i" &
     pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || failed=1; done
