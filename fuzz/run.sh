@@ -5,6 +5,7 @@
 #   fuzz/run.sh TARGET [SECONDS]        fuzzes one target, for 60 seconds unless told otherwise
 #   fuzz/run.sh all [SECONDS]           fuzzes every target, several at a time
 #   fuzz/run.sh TARGET FILE...          runs inputs again, such as one from fuzz/artifacts
+#   fuzz/run.sh shrink                  drops inputs from every corpus that reach nothing new
 #
 # What follows `--` goes to libFuzzer, for example `-- -max_len=1000` or `-- -help=1`.
 # Set JOBS to choose how many targets `all` runs at once.
@@ -18,6 +19,7 @@ cores=$(getconf _NPROCESSORS_ONLN)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 build=$here/build
 program=$build/fuzz
+export FUZZ_PROGRAM=$program
 
 die() { echo "error: $*" >&2; exit 2; }
 
@@ -88,6 +90,22 @@ what=${words[0]:-} rest=("${words[@]:1}")
 compile
 targets=$(FUZZ_TARGET=list "$program")
 if [ "$what" = list ]; then echo "$targets"; exit; fi
+if [ "$what" = shrink ]; then
+    for t in $targets; do
+        corpus=$here/corpus/fuzz_$t small=$build/small/fuzz_$t
+        [ -d "$corpus" ] || continue
+        rm -rf "$small"
+        mkdir -p "$small"
+        FUZZ_TARGET=$t "$program" -merge=1 -timeout=10 -rss_limit_mb=1024 -artifact_prefix="$here/artifacts/fuzz_$t/" \
+            "$small" "$corpus" >"$build/$t.shrink.log" 2>&1 || die "could not shrink $corpus; see $build/$t.shrink.log"
+        before=$(find "$corpus" -type f | wc -l | tr -d ' ') after=$(find "$small" -type f | wc -l | tr -d ' ')
+        [ "$after" -gt 0 ] || [ "$before" = 0 ] || die "nothing would be left of $corpus; see $build/$t.shrink.log"
+        echo "$t: $before inputs, now $after"
+        rm -rf "$corpus"
+        mv "$small" "$corpus"
+    done
+    exit
+fi
 [ "$what" = all ] || grep -qxF -- "$what" <<<"$targets" || die "\"$what\" is not a target. There are: $(echo $targets)"
 
 if [ "$what" != all ] && [ ${#rest[@]} -gt 0 ] && ! [[ ${rest[0]} =~ ^[0-9]+$ ]]; then
