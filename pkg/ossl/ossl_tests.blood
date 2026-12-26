@@ -4,6 +4,17 @@ namespace ossl
 priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
 priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgabYisgaF3s8IDDXo\nPBMyvt0j1sjHl9DQ3VyiRGUg0huhRANCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFG\nWE77I3V8Kxl46qKjQPGpb1mff/c3TfptmeLxLY/qkmoN21FerYy5vARi\n-----END PRIVATE KEY-----\n"
 
+// A chain, valid until 2126: ROOT signed MIDDLE, which signed LEAF for "localhost". LOCKED_KEY is the
+// leaf's key behind the password "x". The PKCS#12 files have the password "sesame", and PFX_NO_KEY has no key.
+priv const ROOT: str = "-----BEGIN CERTIFICATE-----\nMIIBNDCB26ADAgECAhR5jna11k4gmN6V2LrAqtNEU6sfdTAKBggqhkjOPQQDAjAP\nMQ0wCwYDVQQDDARyb290MCAXDTI2MTIyNjAxMjAxNloYDzIxMjYxMjAyMDEyMDE2\nWjAPMQ0wCwYDVQQDDARyb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPCEI\nJlc9DrdEnhrME+ngavfERAkyQ4th4JIZfDCfyizK7PdmrEmc7gXNciGnhiJE2ciU\np6p1k9bolYuSxY8EO6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNI\nADBFAiBumvIBsmXBXQmhMkVpK5TyU50JJQ02gR10hBHqtF1iUAIhAKqSljiHFKyT\n7yDYKjT4GV29hYJlayS1Dafo6IGY2ZnJ\n-----END CERTIFICATE-----\n"
+priv const MIDDLE: str = "-----BEGIN CERTIFICATE-----\nMIIBNjCB3aADAgECAhQ9JjUdgUuXM2+C8Cf7FZX8DYploTAKBggqhkjOPQQDAjAP\nMQ0wCwYDVQQDDARyb290MCAXDTI2MTIyNjAxMjAxNloYDzIxMjYxMjAyMDEyMDE2\nWjARMQ8wDQYDVQQDDAZtaWRkbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS6\nMkJTdZy6jgpfPO0wGVUPdy1RjzNQS218wp5ofMD0HTSIhTfW7rFUmOHURHnnZV9D\n3zTIFm/QUvQ8mV2M9wdOoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC\nA0gAMEUCIQCyRGDRtv1KzMOgRc0ucO2Kg2q34jPqzTbReo+3wwdgFwIgDV7X1k1w\nDhiX5gDORNwwnFFajyCt0m/tJFxUZgrT3ls=\n-----END CERTIFICATE-----\n"
+priv const LEAF: str = "-----BEGIN CERTIFICATE-----\nMIIBSDCB8KADAgECAhQ30KiZlqKEDxI1YF3Dlw9LscdDnzAKBggqhkjOPQQDAjAR\nMQ8wDQYDVQQDDAZtaWRkbGUwIBcNMjYxMjI2MDEyMDE2WhgPMjEyNjEyMDIwMTIw\nMTZaMA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR+\nbbL5szHQBNRtaqUNKJTT+9CUXZNTl6zpHLXoMP2FoioHc/oTgPIr85NTxOMpnHuQ\nKwgqbOBsOigZJYavE8bBoyYwJDAMBgNVHRMBAf8EAjAAMBQGA1UdEQQNMAuCCWxv\nY2FsaG9zdDAKBggqhkjOPQQDAgNHADBEAiBKyC7I9Di9vg4Gr0gKtIW2p/+Oc4kS\nvBWmtdqSXsIbIwIgXjJBGYRGXzjQ+4mQXiKUwfnpUyRb3n3ts0TwNI6hZYQ=\n-----END CERTIFICATE-----\n"
+priv const LEAF_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg0VS5LOoWyASLwrGG\nEUIhlF3eCluMw0/luIAOMijUOY+hRANCAAR+bbL5szHQBNRtaqUNKJTT+9CUXZNT\nl6zpHLXoMP2FoioHc/oTgPIr85NTxOMpnHuQKwgqbOBsOigZJYavE8bB\n-----END PRIVATE KEY-----\n"
+priv const LOCKED_KEY: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIHzMF4GCSqGSIb3DQEFDTBRMDAGCSqGSIb3DQEFDDAjBBCaxaE6/fz+Ym6Huezu\nvQc/AgEBMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBDnnRPI/F0cABsiyO2+\nNIZRBIGQiUgslun7sJz0swggiIqNwaL18SKJM83qeLudCeToTwRPitqxWK9qHfYE\nmLjSIPYHvMCFYRKi+PHAAQr96GdJVPljZYU7aKvHpN7rutRqaPp4GEB3FVq9Z6wa\nhU+UJt68sG0BxcA7t7UxHbf+x+1teuDr5+vf3hmtO/7WtQ3yO5MAG4MwcMocHLdB\nhlAaZeF/\n-----END ENCRYPTED PRIVATE KEY-----\n"
+priv const PFX: str = "MIIFVAIBAzCCBQIGCSqGSIb3DQEHAaCCBPMEggTvMIIE6zCCA5oGCSqGSIb3DQEHBqCCA4swggOHAgEAMIIDgAYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAlzJDU7Qu0ldlS1cSp67+GAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQbBelficKzUSbl3mbyaBk5ICCAxCN44wh2cIk5lXfX1qyZW3mq53tpDH1DxktOckqbPvQt9FHsvqlK9V8DYwRJbMzEs36E18x7RrQW+oYezse+HHz30JVV4e7ovvk1eMEIR3dLB4vRdS+4bm9xeNndC1I2+s4GY/8/mXBrRGs1EDTah6L9h2wUrv1vGfL9IRLnmI/w3ApYPKhjMuD79xZn8n1MsHMLtVIsvTbnInicuVi6Smor3YLWxQBdBMn9Wz/Pp+GUOIRtBs7feYoZST3g1IlwZrU1SFpB8CTFNPZ13sTTTrlhSl+JxPie5L4bIU2Ajvyq0BRqON5f9naOmLMx/H+OkK98GfwHFcAPgFj5dwtKGJO3Rsp9Bb6bIb/9mpzYUugQXcciurYn7OIXhBfQRHrXXYN1Kj3xWu2PSYdi5PZTKq4vs0CHCdooQj6/4Jeo0K2S+JRZhOnE05T4hGr8r19ykQ45ZYS7h62JAin1gq0xbY/tDDVb58PymaqLtJtHrKKmwmtUOEDqTl81O1+dqJ20kYb3NsuPjrWiWazOj+lz2mf2o2KcduwHSHylEXQ265FTqrA7C0Wpt2g1fAV3k0x35dsDDJBZAzcphO5CXgIqmB0YQY0RhOtPG9rq16H7cJyjZnpEsCA0V2idszjCzaeRSSPmjLjI00Hu1Irhu3I2cw6UzAtr+qvcQ5H0cxHC9gP+DdQY3nP0wYXxWrA4MnflQmrI2ow0CqJzFmAQPDmeczJ69mDWkV7ZdthxMYIKaDmZNCtm3mqhEUjGKgNUq2ThnidSU7NOD/0GO9tpIKrs/A1ts0IkeV1jLDCmenBuRg+Sb5moH4JUmPOdnKp0ldglVV5J1DCDLRd9Bf3eiSY56lsIXa8EsDNyQqhb0KX6gVXqgK1CInXI6Hee83b37ZIpON+jZF0oghA84UEcfRBhNtmbcDL27nJibZi7JtrZpRCvoPXMHOuKdQN44/mmRjTP6NjjWwecB1s/e144RpkUXlPydAGg5Ai4ODQS50sst4WFF+dLDQFyE/7RkJ4Sr8c06aRX3MYZkSpuLIMlw1QcReRMIIBSQYJKoZIhvcNAQcBoIIBOgSCATYwggEyMIIBLgYLKoZIhvcNAQwKAQKggfcwgfQwXwYJKoZIhvcNAQUNMFIwMQYJKoZIhvcNAQUMMCQEEPhTqvwRGOfvtuQGJ8maKGsCAggAMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBDwFMqgH9dPpBZOQSM49UaBBIGQw6lR/zhd8NLVyl7HOi4H8b572Ddphmm0JEyLL7A4wpFeCTeGBzY2qOId6JCsOV+j/d2NcSKfqWciTitICp0njTcgngWg0WF6eHIzQcGdQOo3ek7uVAC8rxjPWW4ZVgjjXHghaXjQ36HaARvkdDzcgzbg5AvfAmRJtT7MPfsTkeRKXDvuuHdJy6vxKkcwelBTMSUwIwYJKoZIhvcNAQkVMRYEFLpOg+24dhpw/sOiRlRt31pMxOeoMEkwMTANBglghkgBZQMEAgEFAAQghyWfptn1fOOd0LJPTp+dm1jJlavrH+3jAhJU1435RbUEELFEPHHeBnPKXt384Leffo8CAggA"
+priv const PFX_NO_KEY: str = "MIICdwIBAzCCAiUGCSqGSIb3DQEHAaCCAhYEggISMIICDjCCAgoGCSqGSIb3DQEHBqCCAfswggH3AgEAMIIB8AYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDsWPQyZhkWzXFcmoNOEFJNAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQpWEJq84KB1GWkll8sLmS3YCCAYDqM1n6V/zUoDhT9/TGd5t0lvPrEtHnpm4XkPWjzO+xA4tC2yk/HqTBxKH+bkYoZRoDXNcxz2rnz9iVpuhINVeb4unGQAf7J7BInMs6RLpqIX3PQWfYoIcA+bUVwgxMraBa+PDJi9EFz2NjWOjeu/y6lxO9kdqybNhoLgklWpxWNlGJyN/Hf0Rgl7hHN6FIDJGpjxWNPteZiu0j0rThKeoFeYxHC+LwW1bJIfMq3pKYxcP12JRuBfT+/kefD0+ieEiE+EqLN4j0l2EBNCATu/BTWYYTovXRr0rSa2ScMXXhB/1sDRRdgpkK+ZpDVWUx16Hce9FNwbze9SdXGDZ+BXcmEchOdk5q3zRw5o3kCvUbZun0EA19iR0GnaUGWU5qZvpwE9ap1F/LK/qphKF9eYVYcnaMrPAqjeDPy/Xoy1r8wYkpcp1MH8vmSi//8GJRwrEbWhEyRr00230fREo1P+TzOVTanM801dqyqZxvIwauaS5U7XITb3kneZcaBGdm7XEwSTAxMA0GCWCGSAFlAwQCAQUABCD4KoPH60qKxOqJmp7Yri2ev9aWmD8F2qtnJGtakBk4tQQQco3pwOUQMgTP2G34N768cgICCAA="
+priv const BROKEN: str = "-----BEGIN CERTIFICATE-----\nMIIB!\n-----END CERTIFICATE-----\n"
+
 priv fn identity() -> Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
 
 /// Passes records both ways until both sides are ready.
@@ -135,5 +146,258 @@ test "unusable settings are refused" {
         }
         let empty_name = try { let c = Config.client(.Anyone, Limits { alpn: [""] })?; c.close(); false } catch { Error { .. } => true }
         assert empty_name
+    }
+}
+
+/// Why these settings are refused, or "" if they are not.
+priv fn why_server(id: Identity, limits: Limits) -> str needs { Native } {
+    try { let c = Config.server(id, limits)?; c.close(); "" } catch { Error { message } => message.clone() }
+}
+
+priv fn why_client(trust: Trust, limits: Limits) -> str needs { Native } {
+    try { let c = Config.client(trust, limits)?; c.close(); "" } catch { Error { message } => message.clone() }
+}
+
+priv fn pem(cert: str, key: str) -> Identity { .Pem { cert: std.bytes.of_str(cert), key: std.bytes.of_str(key) } }
+
+priv fn pfx(text: str, password: str) -> Identity fails { std.Malformed } { .Pfx { data: std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?, password: std.Redacted.new(password.clone()) } }
+
+test "why a certificate or key cannot be used" {
+    provide { Native } {
+        let plain = Limits {}
+        assert why_server(pem(LEAF, LEAF_KEY), plain) == "" && why_server(pem("$LEAF$MIDDLE\nand some words", LEAF_KEY), plain) == ""
+        assert why_server(pem(LEAF, KEY), plain) == "key values mismatch" && why_server(pem("", LEAF_KEY), plain) == "no start line"
+        assert why_server(pem(LEAF, LOCKED_KEY), plain) != "" && why_server(pem(LEAF, ""), plain) != ""
+        // A damaged certificate counts, wherever it is.
+        let damaged = why_server(pem(BROKEN, LEAF_KEY), plain)
+        assert damaged != "" && why_server(pem("$LEAF$BROKEN", LEAF_KEY), plain) == damaged && why_client(.Pem(std.bytes.of_str("$ROOT$BROKEN")), plain) == damaged
+        assert why_client(.Pem(std.bytes.of_str("$ROOT$MIDDLE")), plain) == "" && why_client(.Pem([]), plain) != ""
+        assert why_server(pfx(PFX, "sesame")?, plain) == "" && why_server(pfx(PFX, "open")?, plain) == "mac verify failure" && why_server(pfx(PFX, "")?, plain) == "mac verify failure"
+        assert why_server(pfx(PFX_NO_KEY, "sesame")?, plain) != "" && why_server(pfx("", "")?, plain) == "the PFX file is empty"
+        assert why_server(pfx(PFX, "ses\u{0}ame")?, plain) == "the password holds a NUL"
+    }
+}
+
+test "names of protocols" {
+    provide { Native } {
+        let long = std.text.repeat("a", 255)
+        let name = "an ALPN name needs 1 to 255 bytes"
+        assert why_client(.Anyone, Limits { alpn: [long.clone()] }) == "" && why_client(.Anyone, Limits { alpn: [""] }) == name && why_client(.Anyone, Limits { alpn: ["${long}a"] }) == name
+        let half = std.text.repeat("b", 127)
+        assert why_client(.Anyone, Limits { alpn: [half.clone(), half.clone()] }) == ""
+        assert why_client(.Anyone, Limits { alpn: [half.clone(), "${half}b"] }) == "the ALPN names are over 256 bytes together"
+        // The server chooses, by its own order.
+        assert talk(.Anyone, "", Limits { alpn: ["a", "b", "c"] }, Limits { alpn: ["x", "b", "a"] })?.1 == .Some("b")
+        assert talk(.Anyone, "", Limits { alpn: [long.clone()] }, Limits { alpn: [long.clone()] })?.1 == .Some(long)
+    }
+}
+
+test "text on its way to C and back" {
+    assert c_text("ab", "it")? == [97, 98, 0] && c_text("", "it")? == [0]
+    for s in ["\u{0}", "a\u{0}", "\u{0}a"] { assert (try c_text(s, "it")) is .Err(e) && e.message == "it holds a NUL" }
+    assert message_in([65, 66, 0, 67]) == "AB" && message_in([65, 66]) == "AB" && message_in([0, 65, 0]) == ""
+}
+
+/// Two ends that trust each other, or why not.
+priv fn meet(id: Identity, trust: Trust, host: str) -> str needs { Native } {
+    try {
+        let cc = Config.client(trust, Limits {})?
+        defer cc.close()
+        let sc = Config.server(id, Limits {})?
+        defer sc.close()
+        let c = cc.open(host)?
+        defer c.close()
+        let s = sc.open("")?
+        defer s.close()
+        shake(c, s)?
+        "met"
+    } catch { Error { message } => message.clone() }
+}
+
+test "certificates that others vouch for" {
+    provide { Native } {
+        let root = std.bytes.of_str(ROOT)
+        assert meet(pem("$LEAF$MIDDLE", LEAF_KEY), .Pem(root.clone()), "localhost") == "met" && meet(pfx(PFX, "sesame")?, .Pem(root.clone()), "localhost") == "met"
+        assert meet(pem(LEAF, LEAF_KEY), .Pem(root.clone()), "localhost") == "unable to get local issuer certificate"
+        // The client may have the middle one itself.
+        assert meet(pem(LEAF, LEAF_KEY), .Pem(std.bytes.of_str("$MIDDLE$ROOT")), "localhost") == "met"
+        assert meet(pem("$LEAF$MIDDLE", LEAF_KEY), .Pem(root), "127.0.0.1") == "IP address mismatch"
+        assert meet(identity(), .Anyone, "a\u{0}b") == "the server name holds a NUL" && meet(identity(), .Anyone, std.text.repeat("a", 300)) == "could not start TLS"
+    }
+}
+
+/// Runs `body` with a client and a server that have shaken hands. Their settings are gone by then.
+@inline priv fn paired<E>(limits: Limits, body: |Tls, Tls| -> () fails E) needs { Native } fails { Error, E } {
+    let cc = Config.client(.Anyone, limits)?
+    let c = { defer cc.close(); cc.open("")? }
+    defer c.close()
+    let sc = Config.server(identity(), Limits {})?
+    let s = { defer sc.close(); sc.open("")? }
+    defer s.close()
+    shake(c, s)?
+    body(c, s)?
+}
+
+test "what goes wrong is not blamed on the certificate" {
+    provide { Native } {
+        for old in [false, true] {
+            paired<Error>(Limits { tls12_only: old }) { c, s =>
+                // A record that nobody sealed.
+                let junk: Vec<u8> = [23, 3, 3, 0, 32]
+                for _i in 0..32 { junk.push(0) }
+                c.feed(junk)?
+                let r = try { let _ = c.read(mut std.bytes.Bytes.new())?; "" } catch { Error { message } => message.clone() }
+                assert r != "" && !std.text.contains(r, "certificate")
+                // The peer is told, and the end stays the end.
+                assert (try pass(c, s)) is .Err(_) && (try c.write([1])) is .Err(_)
+            }?
+        }
+    }
+}
+
+test "a connection that is not ready, or not any more" {
+    provide { Native } {
+        let cc = Config.client(.Anyone, Limits {})?
+        defer cc.close()
+        let c = cc.open("")?
+        defer c.close()
+        assert (try c.write([1])) is .Err(e) && e.message == "the connection is not ready for data"
+        assert c.alpn() is .None && !c.handshake()?
+        // The peer says goodbye before it has said anything else.
+        c.feed([21, 3, 3, 0, 2, 1, 0])?
+        assert (try c.handshake()) is .Err(e) && e.message == "the peer closed the connection during the handshake"
+        paired<Error>(Limits {}) { a, b =>
+            a.write([])?
+            assert pass(a, b)? == []
+            a.shutdown()
+            assert (try a.write([1])) is .Err(e) && e.message == "protocol is shutdown"
+            // Only one direction has ended.
+            b.write([2])?
+            assert pass(b, a)? == [2]
+        }?
+    }
+}
+
+test "either side can ask for new keys" {
+    provide { Native } {
+        paired<Error>(Limits {}) { c, s =>
+            c.rekey()?
+            c.write([1])?
+            assert pass(c, s)? == [1]
+            s.write([2])?
+            assert pass(s, c)? == [2]
+        }?
+        paired<Error>(Limits { tls12_only: true }) { c, s =>
+            c.rekey()?
+            assert pass(c, s)? == []
+            assert (try pass(s, c)) is .Err(e) && e.message == "no renegotiation"
+        }?
+        let cc = Config.client(.Anyone, Limits {})?
+        defer cc.close()
+        let early = cc.open("")?
+        defer early.close()
+        assert (try early.rekey()) is .Err(e) && e.message != ""
+    }
+}
+
+test "data of every size, in pieces of every size" {
+    provide { Native } {
+        paired<Error>(Limits {}) { c, s =>
+            // Together with TLS's own bytes, some of these fill what `drain` takes at a time, and one more.
+            for size in 16350..16390 {
+                let data: Vec<u8> = [(i % 251).to_u8() for i in 0..size]
+                s.write(data)?
+                assert pass(s, c)? == data
+            }
+            let long: Vec<u8> = [(i % 253).to_u8() for i in 0..40000]
+            c.write(long)?
+            let wire = std.bytes.Bytes.new()
+            c.drain(mut wire)
+            let got = std.bytes.Bytes.new()
+            let at: u64 = 0
+            let step: u64 = 1
+            while at < wire.len() {
+                let end = std.num.min(at + step, wire.len())
+                s.feed(wire.view_of()[at..end])?
+                assert s.read(mut got)?
+                at = end
+                step = step * 2 % 1021
+            }
+            assert got.view_of() == long
+        }?
+    }
+}
+
+/// The next of some numbers that look like chance, but are always the same.
+priv fn chance(mut seed: u64, below: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed % below
+}
+
+/// The same bytes with a few changed, or cut short.
+priv fn damaged(bytes: [u8], mut seed: u64, within: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    if chance(mut seed, 4) == 0 { return out[0..chance(mut seed, out.len())].to_vec() }
+    for _i in 0..1 + chance(mut seed, 3) { let at = chance(mut seed, std.num.min(within, out.len())); out[at] = chance(mut seed, 256).to_u8() }
+    out
+}
+
+// These say little by themselves. With `blood test --asan` they show that no input makes the C code
+// read or write what is not its own.
+test "damaged files upset nobody" {
+    provide { Native } {
+        let seed: u64 = 20261225
+        let chain = std.bytes.of_str("$LEAF$MIDDLE")
+        let key = std.bytes.of_str(LEAF_KEY)
+        let store = std.enc.base64_decode_vec(std.bytes.of_str(PFX), .Standard)?
+        let refused: u64 = 0
+        for _i in 0..150 {
+            if why_server(.Pem { cert: damaged(chain, mut seed, 100000), key: key.clone() }, Limits {}) != "" { refused += 1 }
+            if why_server(.Pem { cert: chain.clone(), key: damaged(key, mut seed, 100000) }, Limits {}) != "" { refused += 1 }
+            if why_client(.Pem(damaged(chain, mut seed, 100000)), Limits {}) != "" { refused += 1 }
+            // Not further in, where a number says how long to try a password.
+            let file = damaged(store, mut seed, 60)
+            if !file.is_empty() && why_server(.Pfx { data: move file, password: std.Redacted.new("sesame") }, Limits {}) != "" { refused += 1 }
+        }
+        assert refused > 300
+    }
+}
+
+test "damaged records upset nobody" {
+    provide { Native } {
+        let seed: u64 = 14330
+        let failed: u64 = 0
+        let cc = Config.client(.Pem(std.bytes.of_str(ROOT)), Limits { alpn: ["a", "bc"] })?
+        defer cc.close()
+        let sc = Config.server(pem("$LEAF$MIDDLE", LEAF_KEY), Limits { alpn: ["bc"] })?
+        defer sc.close()
+        for round in 0..200 {
+            let c = cc.open("localhost")?
+            defer c.close()
+            let s = sc.open("")?
+            defer s.close()
+            let went = try {
+                for step in 0..8 {
+                    let from_client = step % 2 == 0
+                    if from_client { if c.handshake()? { c.write([1, 2, 3])? } } else { if s.handshake()? { s.write([4, 5, 6])? } }
+                    let wire = std.bytes.Bytes.new()
+                    if from_client { c.drain(mut wire) } else { s.drain(mut wire) }
+                    if wire.len() == 0 { continue }
+                    let records = if step == round % 5 { damaged(wire.view_of(), mut seed, 100000) } else { wire.into_vec() }
+                    if from_client { s.feed(records)? } else { c.feed(records)? }
+                }
+                let _ = s.read(mut std.bytes.Bytes.new())?
+                let _ = c.read(mut std.bytes.Bytes.new())?
+                true
+            } catch { Error { .. } => false }
+            if !went { failed += 1 }
+            // Both can still be asked anything.
+            let _ = (c.version(), s.version(), c.alpn(), s.alpn())
+            c.shutdown()
+            s.shutdown()
+        }
+        assert failed > 50
     }
 }

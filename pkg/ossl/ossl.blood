@@ -190,7 +190,7 @@ pub fn Tls.write(t: Tls, data: [u8]) needs { Native } fails { Error } {
 /// Asks the peer for new keys, once the handshake is done. With TLS 1.3 the talk goes on. With TLS 1.2
 /// this is a renegotiation, which peers made with this package refuse.
 pub fn Tls.rekey(t: Tls) needs { Native } fails { Error } {
-    if Native.rekey(t.raw) <= 0 { fail failure(t) }
+    if Native.rekey(t.raw) == FAILED { fail failure(t) }
 }
 
 /// Queues the notice that no more data follows, so the peer can tell this from a cut line.

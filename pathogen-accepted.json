@@ -369,6 +369,94 @@
       "key": "e100bad092ddd5005fed2d915724c5b7"
     },
     {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const CHUNK: u64 = 16384",
+      "after": "priv const CHUNK: u64 = 16385",
+      "reason": "changes only how much at a time",
+      "key": "4b0b61b10455fd7ffb81f90085cab59a"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "041bcd671459db2cf85546b487783c40"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let err = [0u8; 256]",
+      "after": "let err = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "6cb855641882b520194b25c4d657b959"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let buf = [0u8; 255]",
+      "after": "let buf = [1u8; 255]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "ca0db91dee0ba8983d4682fc50c0f342"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let buf = [0u8; 256]",
+      "after": "let buf = [1u8; 256]",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "e4978417399fa751b9044c9ea2b4ce56"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let old: i32 = if limits.tls12_only { 1 } else { 0 }",
+      "after": "let old: i32 = if limits.tls12_only { 2 } else { 0 }",
+      "reason": "C asks only whether it is 0; with PEM there is no password for it to look at",
+      "key": "50aa761c9be33fb772e50b27572b7a50"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let old: i32 = if limits.tls12_only { 1 } else { 0 }",
+      "after": "let old: i32 = if limits.tls12_only { 2 } else { 0 }",
+      "reason": "C asks only whether it is 0; with PEM there is no password for it to look at",
+      "key": "607a3fa333454820660a69bae1873cf5"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": ".Pem { cert, key } => Native.server(cert, key, [], [0], old, alpn, mut err),",
+      "after": ".Pem { cert, key } => Native.server(cert, key, [], [1], old, alpn, mut err),",
+      "reason": "C asks only whether it is 0; with PEM there is no password for it to look at",
+      "key": "8513b44019fa9cc9747caaabbb8f7d4a"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "ArrayLiteral",
+      "before": ".Pem { cert, key } => Native.server(cert, key, [], [0], old, alpn, mut err),",
+      "after": ".Pem { cert, key } => Native.server(cert, key, [], [], old, alpn, mut err),",
+      "reason": "C asks only whether it is 0; with PEM there is no password for it to look at",
+      "key": "8712528315a923ad4d773f2baae3ec9d"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "StringLiteral",
+      "before": "n => \"version $n\",",
+      "after": "n => \"\",",
+      "reason": "not tested, since it takes records of over 2 GB at once, or a TLS version that both sides refuse",
+      "key": "d01ed4d4a43e3cbd8b4a2b62fe1fc141"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "StringLiteral",
+      "before": "if Native.feed(t.raw, records) == FAILED { fail Error { message: \"out of memory\" } }",
+      "after": "if Native.feed(t.raw, records) == FAILED { fail Error { message: \"\" } }",
+      "reason": "not tested, since it takes records of over 2 GB at once, or a TLS version that both sides refuse",
+      "key": "d547ac2c1e4f5bdf2082144b5588ea91"
+    },
+    {
       "file": "pkg/tds/bulk.blood",
       "mutator": "StringLiteral",
       "before": "put_b_varchar(mut out, c.name, \"a column name\")?",

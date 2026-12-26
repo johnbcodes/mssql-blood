@@ -53,6 +53,14 @@ static int choose_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_l
     return SSL_TLSEXT_ERR_OK;
 }
 
+/* Whether a file of certificates ended, rather than going on with a damaged one. */
+static int at_end(void) {
+    unsigned long e = ERR_peek_last_error();
+    if (ERR_GET_LIB(e) != ERR_LIB_PEM || ERR_GET_REASON(e) != PEM_R_NO_START_LINE) return 0;
+    ERR_clear_error(); /* reaching the end queues an error */
+    return 1;
+}
+
 static int use_pem(SSL_CTX *ctx, const unsigned char *cert, size_t cert_len, const unsigned char *key, size_t key_len) {
     BIO *b = BIO_new_mem_buf(cert, (int)cert_len);
     X509 *x = b ? PEM_read_bio_X509(b, NULL, no_password, NULL) : NULL;
@@ -63,8 +71,7 @@ static int use_pem(SSL_CTX *ctx, const unsigned char *cert, size_t cert_len, con
         X509_free(x);
     }
     BIO_free(b);
-    if (!ok) return 0;
-    ERR_clear_error(); /* reaching the end of the file queues an error */
+    if (!ok || !at_end()) return 0;
     b = BIO_new_mem_buf(key, (int)key_len);
     EVP_PKEY *pk = b ? PEM_read_bio_PrivateKey(b, NULL, no_password, NULL) : NULL;
     BIO_free(b);
@@ -99,8 +106,7 @@ static int trust_pem(SSL_CTX *ctx, const unsigned char *pem, size_t len) {
         n++;
     }
     BIO_free(b);
-    if (ok && n) ERR_clear_error();
-    return ok && n > 0;
+    return ok && n > 0 && at_end();
 }
 
 void bossl_config_free(void *p) {
@@ -151,7 +157,7 @@ void *bossl_client(int verify, const unsigned char *ca, size_t ca_len, int tls12
                    const unsigned char *alpn, size_t alpn_len, char *err, size_t err_len) {
     ERR_clear_error();
     Config *c = new_config(0, tls12_only, alpn, alpn_len);
-    int ok = c != NULL;
+    int ok = c != NULL && verify >= 0 && verify <= 2;
     if (ok && verify == 1) ok = fits(ca_len) && trust_pem(c->ctx, ca, ca_len);
     if (ok && verify == 2) ok = SSL_CTX_set_default_verify_paths(c->ctx) == 1;
     if (ok && alpn_len) ok = SSL_CTX_set_alpn_protos(c->ctx, alpn, (unsigned)alpn_len) == 0;
@@ -190,7 +196,7 @@ void *bossl_open(void *config, const char *host) {
     c->out = out;
     memcpy(c->alpn, cfg->alpn, sizeof c->alpn);
     c->alpn_len = cfg->alpn_len;
-    SSL_set_app_data(c->ssl, c);
+    if (SSL_set_app_data(c->ssl, c) != 1) { bossl_free(c); return NULL; }
     if (cfg->server) {
         SSL_set_accept_state(c->ssl);
         return c;
@@ -232,8 +238,9 @@ static int outcome(Conn *c, int r) {
     case SSL_ERROR_WANT_WRITE: return WAIT;
     case SSL_ERROR_ZERO_RETURN: return CLOSED;
     }
-    long v = SSL_get_verify_result(c->ssl);
-    if (v != X509_V_OK && !SSL_is_server(c->ssl)) {
+    /* OpenSSL looks at the certificate even if any will do, so its verdict may not be the cause. */
+    long v = SSL_get_verify_mode(c->ssl) == SSL_VERIFY_NONE ? X509_V_OK : SSL_get_verify_result(c->ssl);
+    if (v != X509_V_OK) {
         ERR_clear_error();
         take_error(c->error, sizeof c->error, X509_verify_cert_error_string(v));
     } else {

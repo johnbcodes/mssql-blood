@@ -1,0 +1,9 @@
+{
+    "mutate": ["pkg/ossl"],
+    "tests": ["pkg/ossl"],
+    "blood": "dev/blood-asan.sh",
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "output": "pathogen-report/ossl",
+    "incremental": true,
+    "reporters": ["text", "json"]
+}

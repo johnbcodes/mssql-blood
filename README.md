@@ -120,17 +120,28 @@ This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a pa
 
 ### Mutation testing
 
-[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. So far it covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql` and `pkg/mssql_mock`, each with a settings file of its own.
+[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock` and `pkg/ossl`, each with a settings file of its own.
 
 ```sh
 pathogen                                          # tests every change to tds; allow half an hour or more
 pathogen --config pathogen-mssql.json             # the same for mssql
 pathogen --config pathogen-mssql_mock.json        # and for the mock server, in a few minutes
+pathogen --config pathogen-ossl.json              # and for TLS, where leaks count too
 pathogen pkg/tds/rpc.blood:60-80                  # only some lines
 pathogen pkg/tds/rpc.blood:67 --accept "REASON"   # the change does no harm, so stop counting it
 ```
 
 What was accepted, and why, is in `pathogen-accepted.json`. Many tests of `mssql`, and a few of `mssql_mock`, use real sockets and the real clock. On an overloaded machine they can fail by themselves, which looks as if they had noticed a change, so leave some processors free with `-j`. The live tests and the fault injection below take no part.
+
+### Memory checks
+
+`pkg/ossl/ossl_shim.c` is C, which Blood's own checks and Pathogen do not cover.
+
+```sh
+dev/memory-checks.sh      # a minute or two
+```
+
+This runs the tests with AddressSanitizer, which also finds leaks, and with UBSan. Then it lets memory run out at every single allocation, OpenSSL's included. It needs a C compiler with both sanitizers.
 
 ### Fault injection
 
@@ -167,8 +178,8 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] Fuzz testing with libFuzzer
 - [ ] A fuzz target for DER keys, once there is Always Encrypted
 - [x] Fault-injection testing with [crip](https://github.com/drj613/crip)
-- [x] Mutation testing of `tds`, `mssql` and `mssql_mock` with [pathogen](https://github.com/drj613/pathogen)
-- [ ] Mutation testing of `ossl`
+- [x] Mutation testing with [pathogen](https://github.com/drj613/pathogen)
+- [x] Memory checks of the C code with AddressSanitizer and UBSan
 
 ## License
 
