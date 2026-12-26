@@ -6,15 +6,20 @@
 
 int32_t fuzz_input(uint32_t target, const uint8_t *data, size_t len);
 
-/* Missing from an ordinary build; run.sh links it in. */
+/* Missing from an ordinary build; run.sh links it in. Apple's linker insists on finding even weak
+   symbols, so there run.sh says when it will. */
+#if defined(__APPLE__) && !defined(WITH_LIBFUZZER)
+static int (*const LLVMFuzzerRunDriver)(int *, char ***, int (*)(const uint8_t *, size_t)) = NULL;
+#else
 __attribute__((weak)) int LLVMFuzzerRunDriver(int *argc, char ***argv, int (*one)(const uint8_t *, size_t));
+#endif
 
 static uint32_t chosen;
 
 static int one(const uint8_t *data, size_t len) { return fuzz_input(chosen, data, len); }
 
 /* Blood ends a failed check with _exit, which libFuzzer does not notice, so it would lose the input
-   that caused it. run.sh links with --wrap=_exit to get here instead. */
+   that caused it. run.sh links with --wrap=_exit, or on macOS renames the calls, to get here instead. */
 __attribute__((noreturn)) void __wrap__exit(int code) {
     (void)code;
     abort();

@@ -1,4 +1,4 @@
-/// `ossl`: TLS over buffers, on the system's OpenSSL 3. Packages using it need `allow_ffi`.
+/// `ossl`: TLS over buffers, on the system's OpenSSL 3, or Homebrew's 3 or 4. Packages using it need `allow_ffi`.
 Package {
     name: "ossl"
     version: "0.1.0"
@@ -10,6 +10,7 @@ Package {
     ffi: Ffi {
         symbols: ["bossl_*"]
         linux: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2"], libs: ["ssl", "crypto"] }
+        macos: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2", "-I/opt/homebrew/include"], ld_flags: ["-L/opt/homebrew/lib"], libs: ["ssl", "crypto"] }
         windows: Link { c_sources: ["ossl_shim.c"], c_flags: ["-O2"], libs: ["libssl", "libcrypto", "advapi32", "crypt32", "user32", "ws2_32"] }
     }
 }

@@ -12,6 +12,8 @@ set -euo pipefail
 
 ENTRY=fuzz.main
 LIBS=(-lssl -lcrypto)
+os=$(uname -s)
+cores=$(getconf _NPROCESSORS_ONLN)
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 build=$here/build
@@ -29,24 +31,35 @@ compile() {
     # The compiler and flags that Blood itself would use.
     cc=${CC:-$(sed -n 's/^cc-path: //p' "$ir/MANIFEST.txt")}
     "$cc" --version | grep -q clang || die "$cc is not clang"
-    lib=$("$cc" -print-file-name="libclang_rt.fuzzer_no_main-$(uname -m).a")
-    [ -e "$lib" ] || lib=$("$cc" --rtlib=compiler-rt -print-file-name=libclang_rt.fuzzer_no_main.a)
+    if [ "$os" = Darwin ]; then
+        lib=$("$cc" -print-runtime-dir)/libclang_rt.fuzzer_no_main_osx.a
+        [ -e "$lib" ] || die "$cc has no libFuzzer; Apple's never does. Run: brew install llvm, and set CC=\$(brew --prefix llvm)/bin/clang"
+    else
+        lib=$("$cc" -print-file-name="libclang_rt.fuzzer_no_main-$(uname -m).a")
+        [ -e "$lib" ] || lib=$("$cc" --rtlib=compiler-rt -print-file-name=libclang_rt.fuzzer_no_main.a)
+    fi
     if [ ! -e "$lib" ]; then
         major=$("$cc" -dumpversion | cut -d. -f1)
         die "$cc has no libFuzzer. On Debian and Ubuntu, install libclang-rt-$major-dev, or set CC to another clang."
     fi
     flags=$(sed -n 's/^cflags: //p' "$ir/MANIFEST.txt" | sed 's/-Werror=[^ ]*//g')
     native=$(sed -n 's/^native-cflags: //p' "$ir/MANIFEST.txt" | head -1)
+    # A failed check in Blood calls _exit. See driver.c.
+    local link=(-Wl,--wrap=_exit "${LIBS[@]}" -lstdc++ -lpthread -ldl -lm)
+    if [ "$os" = Darwin ]; then
+        link=(-L/opt/homebrew/lib "${LIBS[@]}" -lc++)
+        native="$native -I/opt/homebrew/include -DWITH_LIBFUZZER"
+        find "$ir" -name '*.ll' -exec sed -i '' 's/@_exit(/@__wrap__exit(/g' {} +
+    fi
     export cc flags native obj
 
     # Everything but Blood's runtime says which code an input reached.
-    find "$ir" -name '*.ll' -print0 | xargs -0 -P "$(nproc)" -I{} bash -c '
+    find "$ir" -name '*.ll' -print0 | xargs -0 -P "$cores" -I{} bash -c '
         track=-fsanitize=fuzzer-no-link
         case "$1" in *-rt.ll) track= ;; esac
         exec "$cc" $flags $track -c "$1" -o "$obj/$(basename "$1").o"' _ {}
     find "$ir" -name '*.c' -print0 | xargs -0 -I{} bash -c 'exec "$cc" $native -c "$1" -o "$obj/$(basename "$1").o"' _ {}
-    # A failed check in Blood calls _exit. See driver.c.
-    "$cc" "$obj"/*.o "$lib" -Wl,--wrap=_exit "${LIBS[@]}" -lstdc++ -lpthread -ldl -lm -o "$program"
+    "$cc" "$obj"/*.o "$lib" "${link[@]}" -o "$program"
 }
 
 # Fills a target's corpus with Microsoft's seeds and our own. What a run finds is added to it.
@@ -89,14 +102,14 @@ if [ "$what" != all ]; then
     exit
 fi
 
-jobs=${JOBS:-$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))}
-echo "Fuzzing $(wc -l <<<"$targets") targets for $seconds seconds each, up to $jobs at a time."
-failed=0 running=0
+jobs=${JOBS:-$(( cores / 2 > 0 ? cores / 2 : 1 ))}
+echo "Fuzzing $(wc -l <<<"$targets" | tr -d ' ') targets for $seconds seconds each, up to $jobs at a time."
+failed=0
 for t in $targets; do
     prepare "$t"
-    if [ "$running" -ge "$jobs" ]; then wait -n || true; running=$((running - 1)); fi
+    # Not `wait -n`, which the bash of macOS does not have.
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.2; done
     { if fuzz "$t" "$seconds" ${extra[@]+"${extra[@]}"} >"$build/$t.log" 2>&1; then echo ok; else echo FAILED; fi >"$build/$t.end"; } &
-    running=$((running + 1))
 done
 wait
 for t in $targets; do

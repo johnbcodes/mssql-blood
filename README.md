@@ -19,7 +19,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification, Always Encrypted |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
-| `pkg/ossl` | TLS and cryptography through OpenSSL 3: the system's on Linux, linked in on Windows |
+| `pkg/ossl` | TLS and cryptography through OpenSSL: the system's version 3 on Linux, Homebrew's 3 or 4 on macOS, version 3 linked in on Windows |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
 | `fuzz` | Fuzz targets for libFuzzer |
 
@@ -162,7 +162,7 @@ The client does not get tokens from Entra by itself.
 
 ## Develop
 
-So far this has been built and tested only with Blood 0.0.23, on Linux x86-64 and Windows 11 x86-64. On Linux it needs Clang and the OpenSSL 3 headers. For Windows, see [below](#windows).
+So far this has been built and tested only with Blood 0.0.23, on Linux x86-64, Windows 11 x86-64 and macOS 27 on Apple silicon. On Linux it needs Clang and the OpenSSL 3 headers. For the others, see [macOS](#macos) and [Windows](#windows).
 
 ```sh
 blood check
@@ -171,6 +171,23 @@ dev/sql-server.sh start    # SQL Server 2025 in Docker; this accepts Microsoft's
 dev/sql-server.sh test     # the live tests
 dev/sql-server.sh stop
 ```
+
+### macOS
+
+This needs Apple's command line tools and OpenSSL from [Homebrew](https://brew.sh):
+
+```sh
+xcode-select --install
+brew install openssl
+```
+
+After that, the commands above work as they are.
+
+- Blood lets a package use only the folders `/opt/homebrew/include` and `/opt/homebrew/lib`, so the OpenSSL that Homebrew links there is the one you get, now version 4. Programs need it when they run, too.
+- `ossl.Trust.System`, the default, means Homebrew's `ca-certificates`. It copies the trusted certificates from the system's keychains when it is installed or updated. If you add one to the System keychain later, run `brew postinstall ca-certificates`.
+- The linker may warn that OpenSSL "was built for newer version" of macOS. That does no harm on the machine that built it.
+- Microsoft has no SQL Server image for ARM, so `dev/sql-server.sh` asks Docker to emulate x86-64. The live tests pass that way.
+- Fuzzing needs another Clang than Apple's, and the memory checks do not look for leaks. See below.
 
 ### Windows
 
@@ -206,7 +223,7 @@ fuzz/run.sh tds_client FILE     # runs an input again
 
 The targets follow those of mssql-rs and start from its seeds, which are the unchanged `fuzz/corpus-*.tar.gz`, and from messages of our own. A server in memory takes the place of the network. An input that ends the program is saved in `fuzz/artifacts`; once fixed, it belongs in `fuzz/fuzz_tests.blood`.
 
-This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a package of its own, such as `libclang-rt-21-dev` for Clang 21.
+This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a package of its own, such as `libclang-rt-21-dev` for Clang 21. Apple's Clang does not have it: on macOS, run `brew install llvm` and set `CC=$(brew --prefix llvm)/bin/clang`.
 
 ### Mutation testing
 
@@ -232,7 +249,7 @@ What was accepted, and why, is in `pathogen-accepted.json`. Many tests of `mssql
 dev/memory-checks.sh      # a minute or two
 ```
 
-This runs the tests with AddressSanitizer, which also finds leaks, and with UBSan. Then it lets memory run out at every single allocation, OpenSSL's included. It needs a C compiler with both sanitizers.
+This runs the tests with AddressSanitizer, which on Linux also finds leaks, and with UBSan. Then it lets memory run out at every single allocation, OpenSSL's included. It needs a C compiler with both sanitizers.
 
 ### Fault injection
 
@@ -260,7 +277,7 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] An adapter for Blood's `sql` package
 - [x] Named instances (Browser tested only against the mock server)
 - [x] Windows
-- [ ] macOS
+- [x] macOS
 
 **Integration**
 

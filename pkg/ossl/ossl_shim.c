@@ -222,7 +222,8 @@ void *bossl_open(void *config, const char *host) {
             ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), host) == 1;
         } else {
             ERR_clear_error();
-            ok = SSL_set1_host(c->ssl, host) == 1 && SSL_set_tlsext_host_name(c->ssl, host) == 1;
+            /* What SSL_set1_host does, which OpenSSL 4 deprecates. */
+            ok = X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), host, 0) == 1 && SSL_set_tlsext_host_name(c->ssl, host) == 1;
         }
         ASN1_OCTET_STRING_free(ip);
         if (!ok) { bossl_free(c); return NULL; }

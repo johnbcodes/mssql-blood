@@ -16,5 +16,6 @@ Package {
     ffi: Ffi {
         symbols: ["fuzz_*"]
         linux: Link { c_sources: ["driver.c"], c_flags: ["-O2"] }
+        macos: Link { c_sources: ["driver.c"], c_flags: ["-O2"] }
     }
 }

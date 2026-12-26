@@ -27,7 +27,8 @@ start() {
         printf '[network]\ntlscert = /etc/mssql-test-cert.pem\ntlskey = /etc/mssql-test-key.pem\n' >"$state/mssql.conf"
         chmod 644 "$state/mssql.conf"
         (umask 077 && printf 'ACCEPT_EULA=Y\nMSSQL_PID=Developer\nMSSQL_SA_PASSWORD=Aa1_%s\n' "$(openssl rand -hex 16)" >"$state/env")
-        docker create --name "$name" --memory 3g -p "127.0.0.1:${MSSQL_TEST_PORT:-14390}:1433" --env-file "$state/env" "$image" >/dev/null
+        # There is no image for ARM, so a Mac has to emulate this one.
+        docker create --name "$name" --platform linux/amd64 --memory 3g -p "127.0.0.1:${MSSQL_TEST_PORT:-14390}:1433" --env-file "$state/env" "$image" >/dev/null
         for f in cert.pem key.pem; do docker cp -q "$state/$f" "$name:/etc/mssql-test-$f"; done
         docker cp -q "$state/mssql.conf" "$name:/var/opt/mssql/mssql.conf"
         docker start "$name" >/dev/null
