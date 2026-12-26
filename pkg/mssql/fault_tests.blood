@@ -331,7 +331,8 @@ priv fn share(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<
     first([move wrong, compare(shore, all)])
 }
 
-test "a pool, whatever fails" {
+// Tens of thousands of runs, which GitHub's machines do not finish in the usual 30 seconds.
+@timeout(ms: 180_000) test "a pool, whatever fails" {
     let there = workshop()?
     provide { crip.Plot.Live, ossl.Native } {
         let shore = world([move there])
