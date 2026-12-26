@@ -203,19 +203,24 @@ priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net
         // Refused before anything was sent, or known to be over.
         .Usage(_) | .Busy | .Server(_) => {}
         // A request cut off in the middle cannot be called back.
-        .Timeout if c.phase is .Answering && c.wire.tx.len() == 0 => {
-            if (try c.interrupt()) is .Err(_) { c.phase = .Broken }
+        .Timeout if c.wire.tx.len() == 0 => {
+            if (try c.interrupt(.None)) is .Err(_) { c.phase = .Broken }
         }
         _ => c.phase = .Broken,
     }
     move e
 }
 
-/// Asks the server to stop, and skips the rest of its answer.
-priv fn Client.interrupt(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+/// Asks the server to stop, and skips the rest of its answer. A bulk load that was sent only in part
+/// is taken back instead, and `half` is the id of the packet that would be next.
+priv fn Client.interrupt(mut c: Client, half: Option<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let deadline: Option<u64> = .Some(std.sys.Clock.now().saturating_add(ATTENTION_NS))
-    wire_send(mut c.wire, .Attention, [], c.packet_size, deadline)?
-    let confirmed = false
+    match half {
+        .Some(id) => wire_withdraw(mut c.wire, .BulkLoad, id, deadline)?,
+        .None => wire_send(mut c.wire, .Attention, [], c.packet_size, deadline)?,
+    }
+    // Whatever the server says to a message that it ignores is about that message.
+    let confirmed = half is .Some(_)
     while true {
         // The confirmation may share a message with the answer or get its own.
         while wire(try c.tokens.next())? is .Some(t) {
@@ -319,14 +324,15 @@ priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std
 /// Gives up on the rest of an answer, or on a bulk copy, so the connection can be used again. A
 /// bulk copy loses the rows since its last full batch. With nothing under way it does nothing.
 pub fn Client.cancel(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let half: Option<u8> = .None
     if c.phase is .Loading {
-        let sending = c.load.sending
+        c.phase = .Idle
+        if c.load.sending { half = .Some(c.load.packet); c.phase = .Answering }
         c.load = .{}
-        c.phase = if sending { .Answering } else { .Idle }
     }
     if c.phase != .Answering { return }
     // With everything here already, there is nothing left to stop.
-    let done: Result<(), Error> = if c.last_packet { try c.skip() } else { try c.interrupt() }
+    let done: Result<(), Error> = if c.last_packet { try c.skip() } else { try c.interrupt(half) }
     if move done is .Err(e) { c.phase = .Broken; fail move e }
 }
 
@@ -427,7 +433,6 @@ pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Pol
     expect_idle(c)?
     let deadline = deadline_in(c.timeout)
     revive(mut c)?
-    c.spent = 0
     reset_by(mut c, deadline)?
 }
 

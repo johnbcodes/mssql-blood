@@ -1,0 +1,477 @@
+/// Requests and answers byte for byte, against servers in memory that say just what they are told to.
+namespace mssql
+
+priv fn failure(number: u32) -> tds.Token { .Error(mssql_mock.error_message(number, 16, "why")) }
+
+/// The kinds of the messages that the client sent after its login.
+priv fn kinds(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<tds.PacketType> { [m.kind for m in heard(shore, 0)] }
+
+test "every piece of an answer" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let note = mssql_mock.error_message(0, 0, "printed")
+            let out = tds.ReturnValue { name: "@out", info: .int(4), value: .Int(9) }
+            let all = [
+                tds.Token.Info(note.clone()), .Columns([int_column("n")]), .Row([.Int(5)]),
+                .Done(tds.Done { kind: .InProc, status: tds.DONE_MORE | tds.DONE_COUNT, rows: 1 }),
+                .Done(tds.Done { kind: .InProc, status: tds.DONE_MORE | tds.DONE_COUNT, rows: 3 }),
+                .Columns([int_column("m")]), .Done(tds.Done { kind: .InProc, status: tds.DONE_MORE | tds.DONE_COUNT }),
+                .ReturnStatus(-4), .ReturnValue(out.clone()), .Done(tds.Done { kind: .Proc }),
+            ]
+            told<Error>(shore, [reply(all)?, reply(all)?]) { mut c =>
+                let r = c.call("p", [])?
+                assert r == Results {
+                    sets: [RowSet { columns: [int_column("n")], rows: [[.Int(5)]] }, RowSet { columns: [int_column("m")] }],
+                    affected: [3], outputs: [out.clone()], status: .Some(-4), messages: [note.clone()],
+                }
+                assert r.output("OUT") == .Some(.Int(9)) && r.output("@out") == .Some(.Int(9)) && r.output("n") is .None
+                assert r.sets[0].column("N") == .Some(0) && r.sets[0].column("m") is .None
+                c.start_call("p", [])?
+                let items: Vec<Item> = []
+                while c.next()? is .Some(x) { items.push(x) }
+                // The end of the procedure is not a statement's.
+                assert items == [
+                    .Message(note.clone()), .Columns([int_column("n")]), .Row([.Int(5)]), .Done { rows: .Some(1), failed: false }, .Done { rows: .Some(3), failed: false },
+                    .Columns([int_column("m")]), .Done { rows: .Some(0), failed: false }, .Status(-4), .Output(out.clone()),
+                ]
+            }?
+        }
+    }
+}
+
+test "ends of a procedure that say something" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let counts = tds.Token.Done(tds.Done { kind: .Proc, status: tds.DONE_COUNT, rows: 2 })
+            told<Error>(shore, [reply([counts])?, reply([.Done(tds.Done { kind: .Proc, status: tds.DONE_ERROR })])?, reply([done(0, 0)])?]) { mut c =>
+                c.start_call("p", [])?
+                assert c.next()? == .Some(.Done { rows: .Some(2), failed: false }) && c.next()? is .None
+                c.start_call("p", [])?
+                assert c.next()? == .Some(.Done { rows: .None, failed: true }) && (try c.next()) is .Err(.Server(all)) && all.is_empty()
+                // The end of a statement counts even if it has nothing to say.
+                c.start_batch("x")?
+                assert c.next()? == .Some(.Done { rows: .None, failed: false }) && c.next()? is .None
+            }?
+        }
+    }
+}
+
+test "either sign of a failure is enough" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let answers = [reply([failure(208), done(0, 0)])?, reply([done(tds.DONE_ERROR, 0)])?, reply([done(tds.DONE_SERVER_ERROR, 0)])?, reply([done(tds.DONE_COUNT, 7)])?]
+            told<Error>(shore, answers) { mut c =>
+                assert (try c.batch("x")) is .Err(e) && e.number() == .Some(208)
+                for _i in 0..2 { assert (try c.batch("x")) is .Err(.Server(all)) && all.is_empty() }
+                assert c.batch("x")?.affected == [7]
+            }?
+        }
+    }
+}
+
+test "a server that stops in the middle" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // The reason it gave says more than the silence after it.
+            for (said, number) in [(tokens([failure(596)])?, Option.Some(596u32)), (tokens([done(tds.DONE_MORE, 0)])?, .None)] {
+                let w = parrot([hello()?, welcome([])?, framed(said, false)])?
+                w.hangs_up = true
+                within<Error>(shore, move w) {
+                    let c = connect(plain_settings())?
+                    defer c.close()
+                    let r = try c.batch("x")
+                    assert r is .Err(e) && e.number() == number && (number is .Some(_) || e is .Closed)
+                    assert !c.is_open() && (try c.batch("x")) is .Err(.Closed)
+                    // There is nothing to cancel any more.
+                    c.cancel()?
+                }
+            }
+            // One that stays on the line may still say more, until time runs out.
+            told<Error>(shore, [framed(tokens([failure(596)])?, false)]) { mut c =>
+                assert (try c.batch("x")) is .Err(.Timeout) && !c.is_open()
+                assert kinds(shore) == [.SqlBatch, .Attention]
+            }?
+        }
+    }
+}
+
+test "answers that end inside a token" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let half = framed([0xAA, 0x20], true)
+            told<Error>(shore, [half.clone()]) { mut c => assert (try c.batch("x")) is .Err(.Protocol(_)) && !c.is_open() }?
+            let begun = tokens([.EnvChange(.ConnectionReset)])?
+            begun.append_copy([0xAA, 0x20])
+            let reset = framed(begun, true)
+            told<Error>(shore, [move reset]) { mut c => assert (try c.reset()) is .Err(.Protocol(_)) && !c.is_open() }?
+            // Given up when all of it is here, or when none is.
+            let columns = tokens([.Columns([int_column("n")])])?
+            columns.append_copy([0xAA, 0x20])
+            told<Error>(shore, [framed(columns, true)]) { mut c =>
+                c.start_batch("x")?
+                assert c.next()? is .Some(.Columns(_))
+                assert (try c.cancel()) is .Err(.Protocol(_)) && !c.is_open() && kinds(shore) == [.SqlBatch]
+            }?
+            let sorry = tokens([done(tds.DONE_ATTENTION, 0)])?
+            sorry.append_copy([0xAA, 0x20])
+            told<Error>(shore, [[], framed(sorry, true)]) { mut c =>
+                c.start_batch("x")?
+                assert (try c.cancel()) is .Err(.Protocol(_)) && !c.is_open()
+            }?
+            // In a login, with all else in order.
+            let login = tokens([.LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }), done(0, 0)])?
+            login.append_copy([0xAA, 0x20])
+            within<Error>(shore, parrot([hello()?, framed(login, true)])?) { assert refusal(plain_settings()) is .Some(.Protocol(_)) }
+        }
+    }
+}
+
+test "only a server's messages are answers" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let wrong = reply([done(0, 0)])?
+            wrong[0] = tds.PacketType.SqlBatch.to_u8()
+            told<Error>(shore, [move wrong]) { mut c => assert (try c.batch("x")) is .Err(.Protocol(_)) && !c.is_open() }?
+        }
+    }
+}
+
+test "an answer in several packets" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let start = framed(tokens([done(tds.DONE_MORE | tds.DONE_COUNT, 1)])?, false)
+            start.append_copy(reply([done(tds.DONE_COUNT, 2)])?)
+            told<Error>(shore, [move start, reply([done(tds.DONE_COUNT, 3)])?]) { mut c => assert c.batch("x")?.affected == [1, 2] && c.batch("x")?.affected == [3] }?
+        }
+    }
+}
+
+test "a request that is called back" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let sorry = done(tds.DONE_ATTENTION, 0)
+            let late = reply([done(tds.DONE_COUNT, 5)])?
+            let after = late.clone()
+            after.append_copy(reply([sorry.clone()])?)
+            let early = framed(tokens([sorry.clone()])?, false)
+            early.append_copy(reply([.Info(mssql_mock.error_message(0, 0, "printed")), done(0, 0)])?)
+            let answers: [Vec<u8>] = [
+                // The answer and the confirmation cross, share a message, or the answer never comes.
+                move after, reply([done(tds.DONE_MORE | tds.DONE_COUNT, 5), sorry.clone()])?, reply([sorry.clone()])?, move early,
+            ]
+            for confirmation in answers {
+                for by_hand in [true, false] {
+                    told<Error>(shore, [[], confirmation.clone(), reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                        c.timeout = std.time.seconds(1)
+                        if by_hand { c.start_batch("x")?; c.cancel()? } else { assert (try c.batch("x")) is .Err(.Timeout) }
+                        assert c.is_open() && c.next()? is .None && c.batch("y")?.affected == [7]
+                        assert kinds(shore) == [.SqlBatch, .Attention, .SqlBatch]
+                    }?
+                }
+            }
+            // Without a confirmation nobody knows what the next answer is about.
+            told<Error>(shore, [[], late]) { mut c =>
+                c.start_batch("x")?
+                let began = std.sys.Clock.now()
+                assert (try c.cancel()) is .Err(.Timeout) && !c.is_open() && std.sys.Clock.now() - began == 5_000_000_000
+            }?
+        }
+    }
+}
+
+test "an answer that is here needs no calling back" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, [reply([.Columns([int_column("n")]), .Row([.Int(1)]), done(0, 0)])?, reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                c.start_batch("x")?
+                assert c.next()? is .Some(.Columns(_))
+                c.cancel()?
+                c.cancel()?
+                assert c.batch("y")?.affected == [7] && kinds(shore) == [.SqlBatch, .SqlBatch]
+            }?
+        }
+    }
+}
+
+test "the server's settings" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let japanese = tds.Collation { info: 0x0411 }
+            told<Error>(shore, [reply([.EnvChange(.Collation { new: .Some(japanese), old: .None }), .EnvChange(.Language { new: "x", old: "" }), done(0, 0)])?, reply([done(0, 0)])?]) { mut c =>
+                let _ = c.batch("x")?
+                assert c.collation == japanese && c.language == "x"
+                let _ = c.query("SELECT @a, @n", [Param.text("a", "é"), Param.int("n", 1).out()])?
+                let call = calls_heard(shore, 0)?[0].clone()
+                let text = tds.TypeInfo.nvarchar_max()
+                text.collation = japanese
+                let short = tds.TypeInfo.nvarchar(4000)
+                short.collation = japanese
+                assert call == tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE_SQL), params: [
+                    tds.Parameter { info: text.clone(), value: .Text(.from_str("SELECT @a, @n")) },
+                    tds.Parameter { info: text.clone(), value: .Text(.from_str("@a nvarchar(4000), @n int OUTPUT")) },
+                    tds.Parameter { name: "@a", info: move short, value: .Text(.from_str("é")) },
+                    tds.Parameter { name: "@n", status: tds.PARAM_OUTPUT, info: .int(4), value: .Int(1) },
+                ] }
+            }?
+        }
+    }
+}
+
+/// The procedure calls on a line.
+priv fn calls_heard(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<tds.RpcCall> fails { Error } {
+    let out: Vec<tds.RpcCall> = []
+    for m in heard(shore, line) { if m.kind is .RpcRequest { let r = wire(try tds.read_rpc(m.body))?; out.append_move(r.calls.clone()) } }
+    out
+}
+
+test "packets of the size the server chose" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let long = std.text.repeat("x", 3000)
+            for size in [512u32, 600, 32767] {
+                let w = parrot([hello()?, welcome([.EnvChange(.PacketSize { new: size, old: 4096 })])?, reply([done(0, 0)])?])?
+                w.packet_size = size.to_u64()
+                within<Error>(shore, move w) {
+                    let c = connect(plain_settings())?
+                    defer c.close()
+                    let _ = c.batch(long)?
+                    assert wire(try tds.read_sql_batch(heard(shore, 0)[0].body))?.sql == long
+                }
+            }
+            for size in [0u32, 511, 32768] {
+                within<Error>(shore, parrot([hello()?, welcome([.EnvChange(.PacketSize { new: size, old: 4096 })])?])?) { assert refusal(plain_settings()) is .Some(.Protocol(_)) }
+            }
+        }
+    }
+}
+
+test "requests without parameters, a name or sense" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, [reply([done(0, 0)])?, reply([done(0, 0)])?]) { mut c =>
+                let _ = c.query("SELECT 1", [])?
+                let _ = c.call("p", [Param.bit("b", true)])?
+                assert (try c.call("", [])) is .Err(.Usage(why)) && why == "the procedure has no name" && (try c.query("x", [Param.int("", 1)])) is .Err(.Usage(_)) && c.is_open()
+                let all = calls_heard(shore, 0)?
+                assert all.len() == 2 && all[0].params.len() == 1 && all[1].procedure == .Name("p")
+                assert all[1].params == [tds.Parameter { name: "@b", info: .bit(), value: .Bit(true) }]
+            }?
+        }
+    }
+}
+
+test "prepared statements" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let handle = tds.Token.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) })
+            let answers = [reply([handle.clone(), done(0, 0)])?, reply([done(tds.DONE_COUNT, 1)])?, reply([done(0, 0)])?, reply([done(0, 0)])?]
+            told<Error>(shore, answers) { mut c =>
+                let p = c.prepare("SELECT @a", [Param.int("a", 0)])?
+                assert c.run(p, [Param.int("a", 5)])?.affected == [1]
+                c.unprepare(p)?
+                assert (try c.run(p, [])) is .Err(.Usage(_)) && (try c.unprepare(p)) is .Err(.Usage(_))
+                // A server that forgets to give a number.
+                assert (try c.prepare("x", [])) is .Err(.Protocol(_))
+                let text = tds.TypeInfo.nvarchar_max()
+                let number = tds.Parameter { info: .int(4), value: .Int(42) }
+                let all = calls_heard(shore, 0)?
+                assert all.len() == 4 && all[0] == tds.RpcCall { procedure: .Id(tds.PROC_PREPARE), params: [
+                    tds.Parameter { status: tds.PARAM_OUTPUT, info: .int(4), value: .Null }, tds.Parameter { info: text.clone(), value: .Text(.from_str("@a int")) },
+                    tds.Parameter { info: text.clone(), value: .Text(.from_str("SELECT @a")) }, tds.Parameter { info: .int(4), value: .Int(1) },
+                ] }
+                assert all[1] == tds.RpcCall { procedure: .Id(tds.PROC_EXECUTE), params: [number.clone(), tds.Parameter { name: "@a", info: .int(4), value: .Int(5) }] }
+                assert all[2] == tds.RpcCall { procedure: .Id(tds.PROC_UNPREPARE), params: [number.clone()] }
+            }?
+        }
+    }
+}
+
+test "a prepared statement on a new connection" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let handle = reply([.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) }), done(0, 0)])?
+            let ready = welcome([.FeatureExtAck([asked(try tds.Feature.recoverable([]))?])])?
+            let w = parrot([hello()?, move ready, handle.clone(), reply([done(tds.DONE_COUNT, 1)])?])?
+            w.hangs_up = true
+            within<Error>(shore, move w) {
+                let c = connect(plain_settings())?
+                defer c.close()
+                let p = c.prepare("x", [])?
+                for _i in 0..3 { assert c.run(p, [])?.affected == [1] }
+                // Prepared again on each line, and once.
+                for line in 0..3u64 { assert [x.procedure.clone() for x in calls_heard(shore, line)?] == [.Id(tds.PROC_PREPARE), .Id(tds.PROC_EXECUTE)] }
+                // The last line is dead too, and with it all that the server knew.
+                c.unprepare(p)?
+                assert calls_heard(shore, 3)?.is_empty()
+            }
+        }
+    }
+}
+
+test "transactions as the server hears them" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let ok = reply([done(0, 0)])?
+            let begun = reply([.EnvChange(.BeginTransaction(9)), done(0, 0)])?
+            let ended = reply([.EnvChange(.CommitTransaction(9)), done(0, 0)])?
+            let undone = reply([.EnvChange(.RollbackTransaction(9)), done(0, 0)])?
+            let long = std.text.repeat("x", 32)
+            told<Error>(shore, [begun.clone(), ok.clone(), ok.clone(), move ended, move begun, move undone]) { mut c =>
+                c.begin(.Snapshot)?
+                c.save(long)?
+                c.rollback_to("p")?
+                for bad in ["", "${long}x", "${std.text.repeat("x", 31)}😀"] { assert (try c.save(bad)) is .Err(.Usage(why)) && why == "a savepoint's name needs 1 to 32 characters" && (try c.rollback_to(bad)) is .Err(.Usage(_)) }
+                c.commit()?
+                assert !c.in_transaction()
+                c.begin(.ReadCommitted)?
+                c.rollback()?
+                assert !c.in_transaction()
+                let all = [wire(try tds.read_transaction(m.body))? for m in heard(shore, 0)]
+                assert [r.command.clone() for r in all] == [
+                    .Begin(tds.NewTransaction { isolation: .Snapshot }), .Save(long.clone()), .Rollback { name: "p", next: .None }, .Commit { name: "", next: .None },
+                    .Begin(tds.NewTransaction { isolation: .ReadCommitted }), .Rollback { name: "", next: .None },
+                ]
+                assert [r.headers for r in all] == [.Some(tds.RequestHeaders { descriptor: d }) for d in [0u64, 9, 9, 9, 0, 9]]
+            }?
+        }
+    }
+}
+
+test "a reset that the server refuses" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let reset = tds.Token.EnvChange(.ConnectionReset)
+            told<Error>(shore, [reply([reset.clone(), failure(1), done(tds.DONE_ERROR, 0)])?]) { mut c => assert (try c.reset()) is .Err(e) && e.number() == .Some(1) && !c.is_open() }?
+            told<Error>(shore, [reply([.EnvChange(.BeginTransaction(9)), done(0, 0)])?, reply([reset.clone(), done(0, 0)])?]) { mut c =>
+                c.begin(.ReadCommitted)?
+                c.copied = 5
+                c.reset()?
+                assert !c.in_transaction() && c.spent == 0 && c.copied == 0
+                let m = heard(shore, 0)[1].clone()
+                // The server ends the transaction before it looks at the request.
+                assert wire(try tds.read_sql_batch(m.body))?.headers == .Some(tds.RequestHeaders {})
+                assert m.reset is .Reset && wire(try tds.read_sql_batch(m.body))?.sql == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+            }?
+        }
+    }
+}
+
+test "what the server says while it lets us in" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let hint = mssql_mock.error_message(5701, 0, "Changed database context")
+            // The end of this login claims an error that nothing explains. It is over with the login.
+            let open = reply([.Info(hint.clone()), .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }), done(tds.DONE_ERROR, 0)])?
+            within<Error>(shore, parrot([hello()?, move open, reply([.Info(hint.clone()), done(tds.DONE_COUNT, 7)])?])?) {
+                let c = connect(plain_settings())?
+                defer c.close()
+                assert c.greetings == [hint.clone()]
+                let r = c.batch("x")?
+                assert r.affected == [7] && r.messages == [hint.clone()] && c.greetings.len() == 1
+            }
+        }
+    }
+}
+
+/// Three packets that each count one more row.
+priv fn slow_answer() -> Vec<u8> fails { Error } {
+    let out = framed(tokens([done(tds.DONE_MORE | tds.DONE_COUNT, 1)])?, false)
+    out.append_copy(framed(tokens([done(tds.DONE_MORE | tds.DONE_COUNT, 2)])?, false))
+    out.append_copy(reply([done(tds.DONE_COUNT, 3)])?)
+    out
+}
+
+/// Every packet takes this many milliseconds from now on.
+priv fn slow_down(shore: std.sync.Shared<std.sync.Mutex<World>>, ms: u64) { std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.pace_ns = ms * 1_000_000 } }
+
+test "a time limit covers all the waits of a request" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let sorry = reply([done(tds.DONE_ATTENTION, 0)])?
+            for (limit, enough) in [(13i64, true), (12, true), (11, false), (5, false)] {
+                told<Error>(shore, [slow_answer()?, sorry.clone()]) { mut c =>
+                    slow_down(shore, 4)
+                    c.timeout = std.time.millis(limit)
+                    let began = time_in(shore)
+                    let r = try c.batch("x")
+                    if enough { assert r is .Ok(x) && x.affected == [1, 2, 3] && time_in(shore) - began == 12_000_000 }
+                    else { assert r is .Err(.Timeout) && kinds(shore) == [.SqlBatch, .Attention] && c.is_open() }
+                    assert c.spent == 0
+                }?
+            }
+            // Sending takes 3 milliseconds here, and the answer 4.
+            let sql = std.text.repeat("x", 737)
+            for (limit, enough) in [(8i64, true), (6, false)] {
+                told<Error>(shore, [reply([done(tds.DONE_COUNT, 7)])?, sorry.clone()]) { mut c =>
+                    slow_down(shore, 4)
+                    std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.window = .Some(501); w.lines[0].room = 501 }
+                    c.timeout = std.time.millis(limit)
+                    assert (try c.batch(sql)) is .Ok(_) == enough
+                }?
+            }
+            // One nanosecond is a limit too.
+            told<Error>(shore, [[], sorry.clone()]) { mut c =>
+                c.timeout = std.time.nanos(1)
+                assert (try c.batch("x")) is .Err(.Timeout)
+            }?
+        }
+    }
+}
+
+test "preparing again counts towards the time limit" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let handle = reply([.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) }), done(0, 0)])?
+            let ready = welcome([.FeatureExtAck([asked(try tds.Feature.recoverable([]))?])])?
+            for (limit, enough) in [(9i64, true), (7, false)] {
+                within<Error>(shore, parrot([hello()?, ready.clone(), handle.clone(), reply([done(tds.DONE_COUNT, 1)])?, reply([done(tds.DONE_ATTENTION, 0)])?])?) {
+                    let c = connect(plain_settings())?
+                    defer c.close()
+                    let p = c.prepare("x", [])?
+                    slow_down(shore, 4)
+                    std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].ended = true }
+                    c.timeout = std.time.millis(limit)
+                    assert (try c.run(p, [])) is .Ok(_) == enough
+                }
+            }
+        }
+    }
+}

@@ -121,10 +121,11 @@ test "a pool replaces connections that died while idle" {
             let (a, b) = two(p)?
             assert (try a.client.batch("last words")) is .Ok(_)
             assert (try b.client.batch("last words")) is .Ok(_)
+            await_silence(mut a.client)
+            await_silence(mut b.client)
             p.release(move a)
             p.release(move b)
             assert p.stats().idle == 2
-            std.sys.Clock.sleep(std.time.millis(50))
             ping(p)?
             assert seen(state) == 3 && p.stats().idle == 1 && p.stats().in_use == 0
             assert p.permits.available_permits() == 2
@@ -252,10 +253,90 @@ test "a cancelled task gives up on a connection that does not answer" {
 }
 
 test "pools that make no sense" {
-    for options in [PoolOptions { max_size: 0 }, PoolOptions { max_size: 1, min_idle: 2 }] {
-        match move (try Pool.open(settings(1433, .On), options)) {
+    for (port, options) in [(1433u16, PoolOptions { max_size: 0 }), (1433, PoolOptions { max_size: 1, min_idle: 2 }), (0, PoolOptions {})] {
+        match move (try Pool.open(settings(port, .On), options)) {
             .Ok(p) => { provide { Machine } { p.close() }; assert false }
             .Err(e) => assert e is .Usage(_),
+        }
+    }
+}
+
+test "spans of time" { for (d, ns) in [(-1i64, 0u64), (0, 0), (1, 1), (2, 2)] { assert span(std.time.Duration { ns: d }) == ns } }
+
+/// A clock that goes ahead by 40 milliseconds whenever somebody looks at it.
+priv layer Hasty(looks: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<u64, u64>(looks) { mut n => n += 1; n * 40_000_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "a turn that never comes" {
+    provide { Machine } {
+        let fastest: u64 = 1_000_000_000_000
+        // A busy machine can only make this slower, so a few tries tell.
+        for _try in 0..5 {
+            let looks = std.sync.Shared.new_mutex<u64>(0)
+            defer { let _ = std.sync.Shared.release_mutex<u64>(move looks) }
+            let options = PoolOptions { max_size: 1, wait_timeout: std.time.millis(80) }
+            match move (try Pool.open(settings(1433, .Never), options)) {
+                .Ok(p) => {
+                    assert p.permits.try_acquire_one()
+                    let began = std.sys.Clock.now()
+                    provide { Hasty(looks) } { assert (try wait_turn(p)) is .Err(.Exhausted) }
+                    let took = std.sys.Clock.now() - began
+                    p.permits.release(1)
+                    p.close()
+                    // The first look sets the end, the second leaves 40 milliseconds to wait, and at the third they are over.
+                    assert took >= 40_000_000 && std.sync.Shared.with_mutex<u64, u64>(looks) { mut n => n } == 3
+                    fastest = std.num.min(fastest, took)
+                }
+                .Err(_) => assert false,
+            }
+        }
+        assert fastest < 95_000_000
+    }
+}
+
+test "a place that nobody came to fill" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let config = plain_settings()
+            config.port = FIRST_PORT + 9
+            match move (try Pool.open(move config, .{ max_size: 1 })) {
+                .Err(_) => assert false,
+                .Ok(p) => {
+                    for _i in 0..2 {
+                        match move (try p.acquire()) { .Ok(lease) => { p.release(move lease); assert false }, .Err(e) => assert e is .Timeout }
+                    }
+                    // One permit, as before.
+                    assert p.permits.try_acquire_one() && !p.permits.try_acquire_one()
+                    p.permits.release(1)
+                    p.close()
+                }
+            }
+        }
+    }
+}
+
+test "whoever waits takes one turn" {
+    provide { Machine } {
+        match move (try Pool.open(settings(1433, .Never), .{ max_size: 2 })) {
+            .Err(_) => assert false,
+            .Ok(p) => {
+                assert p.permits.try_acquire(2)
+                scope {
+                    let waiting = fork { wait_turn(p)? }
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    p.permits.release(2)
+                    assert waiting.join() is .Ok(_)
+                }
+                assert p.permits.try_acquire_one() && !p.permits.try_acquire_one()
+                p.permits.release(2)
+                p.close()
+            }
         }
     }
 }

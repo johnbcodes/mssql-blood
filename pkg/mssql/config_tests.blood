@@ -1,0 +1,63 @@
+/// Settings and errors, without a server.
+namespace mssql
+
+test "settings at their limits" {
+    let c = Config { host: "h" }
+    check_config(c)?
+    for size in [512u32, 32767] { c.packet_size = size; check_config(c)? }
+    for size in [0u32, 511, 32768] { c.packet_size = size; assert (try check_config(c)) is .Err(.Usage(_)) }
+    c.packet_size = 4096
+    c.port = 1
+    check_config(c)?
+    c.port = 0
+    assert (try check_config(c)) is .Err(.Usage(_))
+    assert (try check_config(Config { host: "" })) is .Err(.Usage(_))
+}
+
+test "what the defaults are" {
+    let c = Config { host: "h" }
+    assert c.port == 1433 && c.encrypt == .On && c.trust is .System && c.certificate_host is .None && c.server_name is .None
+    assert c.connect_timeout.ns == 15_000_000_000 && c.timeout.ns == 30_000_000_000 && c.reconnects == 1 && c.reconnect_wait.ns == 10_000_000_000
+    assert c.packet_size == 8000 && !c.read_only && !c.classification && c.database == "" && c.language == "" && c.workstation == ""
+    let p = PoolOptions {}
+    assert p.max_size == 10 && p.min_idle == 0 && p.idle_timeout.ns == 300_000_000_000 && p.max_lifetime.ns == 3_600_000_000_000 && p.wait_timeout.ns == 15_000_000_000
+}
+
+test "characters at the edge of what a token may have" {
+    for good in ["!", "~", "a.b-c_d"] { check_token(std.Redacted.new(good.clone()))? }
+    for bad in [" ", "\u{7F}", "a b"] { assert (try check_token(std.Redacted.new(bad.clone()))) is .Err(.Usage(_)) }
+}
+
+test "errors in words" {
+    let host = "db"
+    let all: [(Error, str)] = [
+        (.Usage("why"), "why"), (.Protocol("why"), "protocol error: why"), (.Lost("why"), "the connection was lost: why"),
+        (.Dns(.InvalidHost { host: host.clone() }), "\"db\" is not a server name"), (.Dns(.NotFound { host: host.clone() }), "there is no server named db"),
+        (.Dns(.TemporaryFailure { host: host.clone() }), "looking up db failed"), (.Dns(.ServerFailure { host: host.clone() }), "looking up db failed"),
+        (.Io(std.sys.io_of(std.os.ECONNRESET, "")), "network error: ${std.sys.io_of(std.os.ECONNRESET, "").kind.message()}"),
+        (.Tls(ossl.Error { message: "why" }), "TLS error: why"), (.Server([]), "the server reported a failure without saying why"),
+        (.Server([mssql_mock.error_message(208, 16, "no such table"), mssql_mock.error_message(1, 16, "other")]), "no such table (error 208)"),
+        (.Timeout, "timed out"), (.Cancelled, "cancelled"), (.Closed, "the connection is closed"),
+        (.Busy, "the last answer or bulk copy has not been finished"), (.Exhausted, "every connection of the pool is in use"),
+    ]
+    for (e, text) in all { assert e.text() == text }
+    assert Error.Server([mssql_mock.error_message(208, 16, "x"), mssql_mock.error_message(1, 16, "y")]).number() == .Some(208)
+    assert Error.Server([]).number() is .None && Error.Closed.number() is .None
+}
+
+test "where errors come from" {
+    let why = tds.Error.Protocol("why")
+    assert (try wire<u8>(.Err(why.clone()))) is .Err(.Protocol(t)) && t == "why"
+    assert (try asked<u8>(.Err(why))) is .Err(.Usage(t)) && t == "why"
+    assert (try wire<u8>(.Err(.TooLong("long")))) is .Err(.Protocol(t)) && t == "long"
+    assert (try wire<u8>(.Err(.Unsupported("this")))) is .Err(.Protocol(t)) && t == "not supported: this"
+    assert (try sys<u8>(.Err(std.sys.io_of(std.os.ETIMEDOUT, "")))) is .Err(.Timeout)
+    assert (try sys<u8>(.Err(std.sys.io_of(std.os.ECONNRESET, "")))) is .Err(.Io(_))
+    assert (try tls<u8>(.Err(ossl.Error { message: "why" }))) is .Err(.Tls(_))
+    assert wire<u8>(.Ok(1))? + asked<u8>(.Ok(2))? + sys<u8>(.Ok(3))? + tls<u8>(.Ok(4))? == 10
+}
+
+test "what went wrong on the wire, in words" {
+    let cases: Vec<(tds.Error, str)> = [(.Incomplete { need: 1 }, "a message ends too early"), (.Protocol("x"), "x"), (.TooLong("y"), "y"), (.Unsupported("z"), "not supported: z")]
+    for (e, text) in cases { assert wire_text(e) == text }
+}

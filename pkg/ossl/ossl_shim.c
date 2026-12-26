@@ -256,6 +256,24 @@ int bossl_write(void *p, const unsigned char *d, size_t n) {
     return outcome(c, SSL_write(c->ssl, d, fits(n) ? (int)n : INT_MAX));
 }
 
+/* Queues the wish for new keys. TLS 1.2 has only renegotiation for that, which starts over. */
+int bossl_rekey(void *p) {
+    Conn *c = p;
+    int ok;
+    ERR_clear_error();
+    if (SSL_version(c->ssl) == TLS1_3_VERSION) {
+        ok = SSL_key_update(c->ssl, SSL_KEY_UPDATE_REQUESTED) == 1;
+    } else {
+        SSL_clear_options(c->ssl, SSL_OP_NO_RENEGOTIATION);
+        ok = SSL_renegotiate(c->ssl) == 1;
+    }
+    if (!ok) {
+        take_error(c->error, sizeof c->error, "the keys cannot be changed");
+        return FAILED;
+    }
+    return outcome(c, SSL_do_handshake(c->ssl));
+}
+
 /* Queues close_notify, once the handshake is done. */
 void bossl_shutdown(void *p) {
     Conn *c = p;

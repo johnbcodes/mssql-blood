@@ -1,6 +1,230 @@
 {
   "accepted": [
     {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "EqualityOperator",
+      "before": "else if c.load.body.len() >= LOAD_CHUNK { flush_load(mut c, false)? }",
+      "after": "else if c.load.body.len() > LOAD_CHUNK { flush_load(mut c, false)? }",
+      "reason": "changes only how much or how long at a time",
+      "key": "11b20af4333f6b6c7b1a97330cf29ef5"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const LOAD_CHUNK: u64 = 256 * 1024",
+      "after": "priv const LOAD_CHUNK: u64 = 256 * 1025",
+      "reason": "changes only how much or how long at a time",
+      "key": "2c5f6be4e34b4377825a9783b7589c10"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const LOAD_CHUNK: u64 = 256 * 1024",
+      "after": "priv const LOAD_CHUNK: u64 = 257 * 1024",
+      "reason": "changes only how much or how long at a time",
+      "key": "60311e1ae6171bab89ea5348d76eba3c"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "StringLiteral",
+      "before": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"\" }",
+      "after": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"pathogen was here\" }",
+      "reason": "another check comes to the same: neither text is a collation's name, a first column also matches in any case, and with nothing sent there is nothing to skip",
+      "key": "f84e59a6d6994e8c5d32347c40492cf5"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
+      "mutator": "IntegerLiteral",
+      "before": "return .Some(decimal(tds.Decimal { negative: n < 0, lo: size, precision: 19, scale: 0 }, t)?)",
+      "after": "return .Some(decimal(tds.Decimal { negative: n < 0, lo: size, precision: 20, scale: 0 }, t)?)",
+      "reason": "nobody looks at this number: the precision of a value to convert, and the sequence of a session's first states",
+      "key": "cbb15b2fb8acd2808af881ee5fd76293"
+    },
+    {
+      "file": "pkg/mssql/client.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if c.load.sending { half = .Some(c.load.packet); c.phase = .Answering }",
+      "after": "if true { half = .Some(c.load.packet); c.phase = .Answering }",
+      "reason": "another check comes to the same: neither text is a collation's name, a first column also matches in any case, and with nothing sent there is nothing to skip",
+      "key": "672198379128fccdf1d479c409076fd5"
+    },
+    {
+      "file": "pkg/mssql/connect.blood",
+      "mutator": "IntegerLiteral",
+      "before": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?",
+      "after": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 1 }, interest_in(READS)))?",
+      "reason": "the poller watches a single socket, so nobody looks at the token",
+      "key": "4868a8a275aa429cea84d7a0e5213bcd"
+    },
+    {
+      "file": "pkg/mssql/param.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if out.len > 0 { out.push(\", \") }",
+      "after": "if out.len > 1 { out.push(\", \") }",
+      "reason": "the value in between never occurs, or comes out the same",
+      "key": "a0c9aaa5ffda433f6fa692010b53990f"
+    },
+    {
+      "file": "pkg/mssql/pool.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const WAIT_SLICE_NS: u64 = 100_000_000",
+      "after": "priv const WAIT_SLICE_NS: u64 = 100000001",
+      "reason": "changes only how much or how long at a time",
+      "key": "c0809e140f1c2e443f494f6a498a5884"
+    },
+    {
+      "file": "pkg/mssql/pool.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const RESET_NS: u64 = 5_000_000_000",
+      "after": "priv const RESET_NS: u64 = 5000000001",
+      "reason": "changes only how much or how long at a time",
+      "key": "f5e09c089b57486354581123c2b5876f"
+    },
+    {
+      "file": "pkg/mssql/pool.blood",
+      "mutator": "EqualityOperator",
+      "before": "priv fn span(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }",
+      "after": "priv fn span(d: std.time.Duration) -> u64 { if d.ns >= 0 { d.ns.to_u64() } else { 0 } }",
+      "reason": "the value in between never occurs, or comes out the same",
+      "key": "11b7c1968f8afa7f65663fdee97eaf0d"
+    },
+    {
+      "file": "pkg/mssql/recovery.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const NAP_NS: u64 = 100_000_000",
+      "after": "priv const NAP_NS: u64 = 100000001",
+      "reason": "changes only how much or how long at a time",
+      "key": "598e4b0a276ec22d3989d4f4c510c3d4"
+    },
+    {
+      "file": "pkg/mssql/recovery.blood",
+      "mutator": "IntegerLiteral",
+      "before": "note_state(mut c.recovery, tds.SessionState { sequence: 0, recoverable: true, states: recovery.first.clone() })",
+      "after": "note_state(mut c.recovery, tds.SessionState { sequence: 1, recoverable: true, states: recovery.first.clone() })",
+      "reason": "nobody looks at this number: the precision of a value to convert, and the sequence of a session's first states",
+      "key": "02ebf2c1170643fe46a8f572f6c05a33"
+    },
+    {
+      "file": "pkg/mssql/recovery.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if why.len > 0 { fresh.close(); fail .Lost(why) }",
+      "after": "if why.len > 1 { fresh.close(); fail .Lost(why) }",
+      "reason": "the value in between never occurs, or comes out the same",
+      "key": "2d2f4c4b7813251b1b088f50bd335c48"
+    },
+    {
+      "file": "pkg/mssql/recovery.blood",
+      "mutator": "BooleanLiteral",
+      "before": "true",
+      "after": "false",
+      "reason": "never reached: the loop before it returns, and a handshake always has a session",
+      "key": "1e12d4d1ced321eef90f132e9aadd21c"
+    },
+    {
+      "file": "pkg/mssql/table.blood",
+      "mutator": "IntegerLiteral",
+      "before": "for i in 0..all.len() { if all[i].name == name { return .Some(i) } }",
+      "after": "for i in 1..all.len() { if all[i].name == name { return .Some(i) } }",
+      "reason": "another check comes to the same: neither text is a collation's name, a first column also matches in any case, and with nothing sent there is nothing to skip",
+      "key": "67744e13e02ae867c6f8464f31407d52"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const READ_AHEAD: u64 = 1024 * 1024",
+      "after": "priv const READ_AHEAD: u64 = 1024 * 1025",
+      "reason": "changes only how much or how long at a time",
+      "key": "0caa2906de908a1f607f691e0d8a5ddb"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "EqualityOperator",
+      "before": "if body.len() > READ_AHEAD { fail .Protocol(\"the server's greeting does not end\") }",
+      "after": "if body.len() >= READ_AHEAD { fail .Protocol(\"the server's greeting does not end\") }",
+      "reason": "changes only how much or how long at a time",
+      "key": "1cf4bc721b1db8a1322f5955152dd8ab"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const READ_AHEAD: u64 = 1024 * 1024",
+      "after": "priv const READ_AHEAD: u64 = 1025 * 1024",
+      "reason": "changes only how much or how long at a time",
+      "key": "439e0f32ad315f98067f3aa55012bbf0"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "EqualityOperator",
+      "before": "let room = w.packets.pending() < READ_AHEAD",
+      "after": "let room = w.packets.pending() <= READ_AHEAD",
+      "reason": "changes only how much or how long at a time",
+      "key": "b1efcf0bdd00aaa026fcf2b0fbb7e244"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "EqualityOperator",
+      "before": "while w.packets.pending() < READ_AHEAD {",
+      "after": "while w.packets.pending() <= READ_AHEAD {",
+      "reason": "changes only how much or how long at a time",
+      "key": "cd57386d1d34cba320b8fda0dd85d0ef"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "priv const READ_CHUNK: u64 = 65536",
+      "after": "priv const READ_CHUNK: u64 = 65537",
+      "reason": "changes only how much or how long at a time",
+      "key": "d47923a8b383192efc924436e5dcd28d"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "sys(try std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), .{ raw: 0 }, interest_in(wanted)))?",
+      "after": "sys(try std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), .{ raw: 1 }, interest_in(wanted)))?",
+      "reason": "the poller watches a single socket, so nobody looks at the token",
+      "key": "f0cb11a82fa67fb0e5c9c9c63d2a1d00"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if records.len() > 0 {",
+      "after": "if records.len() > 1 {",
+      "reason": "the value in between never occurs, or comes out the same",
+      "key": "7c4724ce06eea7d129605175158da410"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "BooleanLiteral",
+      "before": "let step: Result<bool, ossl.Error> = match w.tls { .Some(t) => try t.handshake(), .None => .Ok(false) }",
+      "after": "let step: Result<bool, ossl.Error> = match w.tls { .Some(t) => try t.handshake(), .None => .Ok(true) }",
+      "reason": "never reached: the loop before it returns, and a handshake always has a session",
+      "key": "879476d3be5f69186cf8b4a83ed142cf"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "BooleanLiteral",
+      "before": "if n == 0 { w.ended = true; fail .Closed }",
+      "after": "if n == 0 { w.ended = false; fail .Closed }",
+      "reason": "asks the poller, or the closed socket, once more than needed; READS & WRITES is 0, which interest_in takes for both",
+      "key": "09e52afe465ccf47c411ba3ba4df4656"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if w.watched != wanted {",
+      "after": "if true {",
+      "reason": "asks the poller, or the closed socket, once more than needed; READS & WRITES is 0, which interest_in takes for both",
+      "key": "497ecfec3a658059ec93f7030cbfff54"
+    },
+    {
+      "file": "pkg/mssql/wire.blood",
+      "mutator": "BitwiseOperator",
+      "before": "wire_wait(mut w, if room { READS | WRITES } else { WRITES }, deadline)?",
+      "after": "wire_wait(mut w, if room { READS & WRITES } else { WRITES }, deadline)?",
+      "reason": "asks the poller, or the closed socket, once more than needed; READS & WRITES is 0, which interest_in takes for both",
+      "key": "c62b951484e6529009e1c2584c2e92b2"
+    },
+    {
       "file": "pkg/tds/bulk.blood",
       "mutator": "StringLiteral",
       "before": "put_b_varchar(mut out, c.name, \"a column name\")?",

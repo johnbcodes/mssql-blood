@@ -18,7 +18,13 @@ priv fn answers_state(mut s: mssql_mock.State, sql: str, sequence: u32, recovera
 
 priv fn lose(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let _ = c.batch("bye")?
-    std.sys.Clock.sleep(std.time.millis(50))
+    await_silence(mut c)
+}
+
+/// Waits until the server has hung up, which can take a while on a busy machine.
+priv fn await_silence(mut c: Client) needs { std.sys.Net, std.sys.Clock, ossl.Native } {
+    let began = std.sys.Clock.now()
+    while wire_is_up(mut c.wire) && std.sys.Clock.now() - began < 5_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
 /// Runs `body` with a client of a mock that restores sessions.
@@ -306,5 +312,81 @@ test "a pool replaces a lost connection but a lease continues on one" {
             ping(p)?
             assert seen(state) == 3 && state.with { mut s => !s.connections[2].is_recovery() }
         }?
+    }
+}
+
+test "errors that may pass" {
+    let listed = [4060u32, 4221, 10928, 10929, 17187, 18401, 40143, 40197, 40501, 40540, 40613, 42108, 42109, 49918, 49919, 49920]
+    let next: u64 = 0
+    for n in 0u32..60000 {
+        let one = next < listed.len() && listed[next] == n
+        if one { next += 1 }
+        assert passes(n) == one
+    }
+    assert may_pass(refused_with(40613)) && !may_pass(refused_with(4064)) && !may_pass(.Server([]))
+    for e in [sys_error(), Error.Closed, .Timeout, .Dns(.NotFound { host: "x" })] { assert may_pass(e) }
+    for e in [Error.Busy, .Cancelled, .Usage(""), .Protocol(""), .Lost("")] { assert !may_pass(e) }
+}
+
+priv fn refused_with(n: u32) -> Error { .Server([mssql_mock.error_message(18456, 14, "no"), mssql_mock.error_message(n, 16, "why")]) }
+
+priv fn sys_error() -> Error { .Io(std.sys.io_of(std.os.ECONNREFUSED, "")) }
+
+test "the sooner of two moments" {
+    assert sooner(.None, .None) is .None && sooner(.Some(1), .None) == .Some(1) && sooner(.None, .Some(2)) == .Some(2)
+    assert sooner(.Some(1), .Some(2)) == .Some(1) && sooner(.Some(2), .Some(1)) == .Some(1)
+}
+
+test "naps end on time" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let began = std.sys.Clock.now()
+            assert nap(std.time.nanos(0), .Some(began))? && std.sys.Clock.now() == began
+            assert nap(std.time.millis(250), .Some(began + 250_000_001))? && std.sys.Clock.now() == began + 250_000_000
+            // There would be no time left for anything else.
+            assert !nap(std.time.millis(250), .Some(began + 500_000_000))? && std.sys.Clock.now() == began + 250_000_000
+            assert nap(std.time.millis(1), .None)? && std.sys.Clock.now() == began + 251_000_000
+        }
+    }
+}
+
+test "what a new login says about the old session" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let ready = [tds.Token.EnvChange(.Language { new: "us", old: "" }), .FeatureExtAck([asked(try tds.Feature.recoverable([(5, [1])]))?]), .SessionState(tds.SessionState { sequence: 1, recoverable: true, states: [(9, [2])] })]
+            let chinese = tds.Collation { info: 0x0804 }
+            let changes: Vec<Option<tds.Token>> = [.None, .Some(.EnvChange(.Collation { new: .Some(chinese), old: .None })), .Some(.EnvChange(.Database { new: "db", old: "" })), .Some(.EnvChange(.Language { new: "x", old: "" }))]
+            for change in changes {
+                let all: Vec<tds.Token> = []
+                if change is .Some(t) { all.push(t.clone()) }
+                all.push(done(0, 0))
+                let w = parrot([hello()?, welcome(ready)?, reply(all)?])?
+                w.hangs_up = true
+                within<Error>(shore, move w) {
+                    let c = connect(plain_settings())?
+                    defer c.close()
+                    for _i in 0..3 { let _ = c.batch("x")? }
+                }
+                let expected = tds.SessionData { states: [(9, [2])] }
+                match change {
+                    .Some(.EnvChange(.Collation { .. })) => expected.collation = .Some(chinese),
+                    .Some(.EnvChange(.Database { .. })) => expected.database = "db",
+                    .Some(.EnvChange(.Language { .. })) => expected.language = "x",
+                    _ => {}
+                }
+                for line in 1..3u64 {
+                    let .Some(f) = login_of(shore, line)?.feature(tds.FEATURE_SESSION_RECOVERY) else { fail Error.Closed }
+                    let (first, changed) = wire(try f.lost_session())?
+                    assert first == tds.SessionData { database: "master", collation: .Some(.latin1()), language: "us", states: [(5, [1])] }
+                    // From the second time on, what the first new login said counts too.
+                    if line == 2 { expected.states = [(5, [1]), (9, [2])] }
+                    assert changed == expected
+                }
+            }
+        }
     }
 }

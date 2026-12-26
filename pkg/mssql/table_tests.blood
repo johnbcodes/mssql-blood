@@ -97,3 +97,25 @@ test "tables and columns that cannot be" {
         }?
     }
 }
+
+test "columns by name" {
+    let all = [int_column("a"), int_column("B"), int_column("b"), int_column("A")]
+    assert column_named(all, "a") == .Some(0) && column_named(all, "b") == .Some(2) && column_named(all, "A") == .Some(3) && column_named(all, "c") is .None
+    assert column_named(all[0..2], "A") == .Some(0) && column_named(all[0..2], "b") == .Some(1)
+}
+
+test "a table with and without its schema" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let columns = reply([.Columns([tds.Column { name: "n", info: .int(4), flags: 8 }, tds.Column { name: "m", info: .int(4), flags: 8 }]), done(0, 0)])?
+            told<Error>(shore, [columns.clone(), move columns]) { mut c =>
+                let short = c.table("items", [])?
+                assert short.schema == "" && short.name == "items" && [x.name.clone() for x in short.columns] == ["n", "m"]
+                let long = c.table("dbo.items", ["m"])?
+                assert long.schema == "dbo" && long.name == "items" && [x.name.clone() for x in long.columns] == ["m"]
+            }?
+        }
+    }
+}

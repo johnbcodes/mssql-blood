@@ -24,3 +24,144 @@ test "names cannot carry SQL" {
     }
     assert checked_name("Größe_1$#")? == "@Größe_1$#"
 }
+
+/// The name of a type in SQL, and the type that a column of it is bulk copied as.
+priv fn copied_as(t: tds.TypeInfo) -> (str, tds.TypeInfo) fails { Error } { bulk_type(t, .{ info: 0x0411 })? }
+
+test "SQL names of types" {
+    let plain = [
+        (tds.TypeId.Bit, "bit"), (.Int1, "tinyint"), (.Int2, "smallint"), (.Int4, "int"), (.Int8, "bigint"), (.Float4, "real"), (.Float8, "float"),
+        (.Money, "money"), (.SmallMoney, "smallmoney"), (.DateTime, "datetime"), (.SmallDateTime, "smalldatetime"), (.DateN, "date"),
+        (.Guid, "uniqueidentifier"), (.Xml, "xml"), (.Json, "json"), (.Variant, "sql_variant"),
+    ]
+    for (id, name) in plain { assert sql_type(.fixed(id))? == name }
+    let sized: [(tds.TypeId, u32, str)] = [
+        (.BitN, 1, "bit"), (.IntN, 1, "tinyint"), (.IntN, 2, "smallint"), (.IntN, 4, "int"), (.IntN, 8, "bigint"), (.FloatN, 4, "real"), (.FloatN, 8, "float"),
+        (.MoneyN, 4, "smallmoney"), (.MoneyN, 8, "money"), (.DateTimeN, 4, "smalldatetime"), (.DateTimeN, 8, "datetime"),
+        (.NVarChar, 14, "nvarchar(7)"), (.NVarChar, tds.MAX_LEN, "nvarchar(max)"), (.NChar, 14, "nchar(7)"),
+        (.VarChar, 7, "varchar(7)"), (.VarChar, tds.MAX_LEN, "varchar(max)"), (.Char, 7, "char(7)"),
+        (.VarBinary, 7, "varbinary(7)"), (.VarBinary, tds.MAX_LEN, "varbinary(max)"), (.Binary, 7, "binary(7)"),
+    ]
+    for (id, len, name) in sized { assert sql_type(tds.TypeInfo { id, len })? == name }
+    for (id, name) in [(tds.TypeId.TimeN, "time(3)"), (.DateTime2N, "datetime2(3)"), (.DateTimeOffsetN, "datetimeoffset(3)")] { assert sql_type(.time(id, 3))? == name }
+    for id in [tds.TypeId.DecimalN, .NumericN] { assert sql_type(tds.TypeInfo { id, len: 9, precision: 12, scale: 3 })? == "decimal(12, 3)" }
+    assert sql_type(tds.TypeInfo { id: .Table, names: ["", "my]schema", "t"] })? == "[my]]schema].[t] READONLY"
+    assert sql_type(tds.TypeInfo { id: .Table, names: ["", "", "t"] })? == "[t] READONLY"
+    for id in [tds.TypeId.Null, .Text, .NText, .Image, .Udt, .Vector] { assert (try sql_type(.fixed(id))) is .Err(.Usage(_)) }
+}
+
+test "types that a bulk copy sends as others" {
+    let wide = tds.TypeInfo.nvarchar_max()
+    wide.collation = .{ info: 0x0411 }
+    assert copied_as(.fixed(.Xml))? == ("xml", wide.clone()) && copied_as(.fixed(.Json))? == ("nvarchar(max)", wide.clone())
+    assert copied_as(.fixed(.Udt))? == ("varbinary(max)", .varbinary_max())
+    // Those that hold NULL.
+    let fixed: [(tds.TypeId, str, tds.TypeInfo)] = [
+        (.Bit, "bit", .bit()), (.Int1, "tinyint", .int(1)), (.Int2, "smallint", .int(2)), (.Int4, "int", .int(4)), (.Int8, "bigint", .int(8)),
+        (.Float4, "real", .float(4)), (.Float8, "float", .float(8)), (.SmallMoney, "smallmoney", tds.TypeInfo { id: .MoneyN, len: 4 }),
+        (.Money, "money", tds.TypeInfo { id: .MoneyN, len: 8 }), (.SmallDateTime, "smalldatetime", tds.TypeInfo { id: .DateTimeN, len: 4 }),
+        (.DateTime, "datetime", tds.TypeInfo { id: .DateTimeN, len: 8 }),
+    ]
+    for (id, name, sent) in fixed { assert copied_as(.fixed(id))? == (name.clone(), sent.clone()) }
+    // Those that stay as they are.
+    let same: [(tds.TypeInfo, str)] = [
+        (tds.TypeInfo { id: .Text, collation: .latin1() }, "text"), (tds.TypeInfo { id: .NText, collation: .latin1() }, "ntext"), (.fixed(.Image), "image"),
+        (tds.TypeInfo { id: .Vector, len: 20 }, "vector(3)"), (tds.TypeInfo { id: .Vector, len: 14, element: 1 }, "vector(3, float16)"),
+        (.nvarchar(7), "nvarchar(7)"), (.decimal(5, 2), "decimal(5, 2)"),
+    ]
+    for (t, name) in same { assert copied_as(t)? == (name.clone(), t.clone()) }
+    // A table parameter has no use for the old types.
+    let japanese = tds.Collation { info: 0x0411 }
+    assert table_type(tds.TypeInfo { id: .Text, collation: japanese }, .latin1())? == .varchar(tds.MAX_LEN, japanese)
+    assert table_type(.fixed(.NText), japanese)? == .nvarchar_max() && table_type(.fixed(.Image), japanese)? == .varbinary_max()
+    assert table_type(.fixed(.Int4), japanese)? == .int(4) && table_type(.fixed(.Xml), japanese)? == wide
+}
+
+test "integers change to any width that holds them" {
+    let ends: [(u32, i64, i64)] = [(1, 0, 255), (2, -32768, 32767), (4, -2147483648, 2147483647)]
+    for (width, low, high) in ends {
+        for n in [low, high, 7] {
+            let want: tds.Value = match width { 1 => .TinyInt(n.to_u8()), 2 => .SmallInt(n.to_i16()), _ => .Int(n.to_i32()) }
+            assert asked(try converted(.BigInt(n), .int(width)))? == .Some(want)
+        }
+        for n in [low - 1, high + 1] { assert (try converted(.BigInt(n), .int(width))) is .Err(.TooLong(_)) }
+    }
+    // Wider is always fine.
+    assert asked(try converted(.TinyInt(200), .int(8)))? == .Some(.BigInt(200)) && asked(try converted(.SmallInt(-3), .int(8)))? == .Some(.BigInt(-3))
+    assert asked(try converted(.Int(-3), .int(8)))? == .Some(.BigInt(-3)) && asked(try converted(.TinyInt(200), .int(2)))? == .Some(.SmallInt(200))
+    // The same width needs nothing, and other types are not for integers.
+    let same: [(tds.Value, u32)] = [(.TinyInt(1), 1), (.SmallInt(1), 2), (.Int(1), 4), (.BigInt(1), 8)]
+    for (v, width) in same { assert asked(try converted(v, .int(width)))? is .None && asked(try converted(v, .float(8)))? is .None }
+}
+
+test "numbers become decimals that hold them exactly" {
+    let t = tds.TypeInfo.decimal(20, 1)
+    let whole: [(tds.Value, bool, u64)] = [
+        (.TinyInt(7), false, 70), (.SmallInt(-7), true, 70), (.Int(-1), true, 10), (.BigInt(0), false, 0), (.BigInt(123), false, 1230),
+    ]
+    for (v, negative, lo) in whole { assert asked(try converted(v, t))? == .Some(.Decimal(tds.Decimal { negative, lo, precision: 20, scale: 1 })) }
+    let least = tds.Decimal { negative: true, lo: 9223372036854775808, precision: 19, scale: 0 }
+    assert asked(try converted(.BigInt(-9223372036854775808), tds.TypeInfo { id: .NumericN, len: 9, precision: 19 }))? == .Some(.Decimal(least))
+    assert (try converted(.Int(1000), .decimal(3, 0))) is .Err(.TooLong(why)) && why == "1000 does not fit decimal(3, 0) exactly"
+    let d = tds.Decimal { lo: 1250, precision: 9, scale: 2 }
+    for id in [tds.TypeId.DecimalN, .NumericN] {
+        assert asked(try converted(.Decimal(d), tds.TypeInfo { id, len: 9, precision: 9, scale: 1 }))? == .Some(.Decimal(tds.Decimal { lo: 125, precision: 9, scale: 1 }))
+        assert (try converted(.Decimal(d), tds.TypeInfo { id, len: 9, precision: 9 })) is .Err(.TooLong(_))
+    }
+    assert asked(try converted(.Decimal(d), .int(4)))? is .None
+    // Only the shorter float has to change.
+    assert asked(try converted(.Real(1.5), .float(8)))? == .Some(.Float(1.5)) && asked(try converted(.Real(1.5), .float(4)))? is .None
+    assert asked(try converted(.Float(1.5), .float(4)))? is .None && asked(try converted(.Real(1.5), .int(8)))? is .None
+}
+
+test "text changes to the column's encoding" {
+    let utf8 = tds.Collation { info: 0x0411 | (0x40 << 20) }
+    let (wide, narrow) = (tds.Text.from_str("é"), tds.Text.CodePage { bytes: [0xE9], collation: .latin1() })
+    let raw = tds.Text.Utf8([0xC3, 0xA9])
+    for id in [tds.TypeId.NVarChar, .NChar, .NText] {
+        let t = tds.TypeInfo { id, len: 20, collation: .latin1() }
+        assert asked(try converted(.Text(wide.clone()), t))? is .None
+        for x in [raw.clone(), narrow.clone()] { assert asked(try converted(.Text(x.clone()), t))? == .Some(.Text(wide.clone())) }
+    }
+    for id in [tds.TypeId.VarChar, .Char, .Text] {
+        let t = tds.TypeInfo { id, len: 20, collation: .latin1() }
+        assert asked(try converted(.Text(narrow.clone()), t))? is .None
+        for x in [raw.clone(), wide.clone()] { assert asked(try converted(.Text(x.clone()), t))? == .Some(.Text(narrow.clone())) }
+        t.collation = utf8
+        assert utf8.is_utf8() && asked(try converted(.Text(raw.clone()), t))? is .None
+        for x in [narrow.clone(), wide.clone()] { assert asked(try converted(.Text(x.clone()), t))? == .Some(.Text(raw.clone())) }
+    }
+    assert asked(try converted(.Text(raw), .int(4)))? is .None
+    // The server takes these two as text, but only where it asks for that.
+    assert asked(try converted(.Xml([0x3C, 0]), .nvarchar_max()))? == .Some(.Text(.Utf16([0x3C, 0]))) && asked(try converted(.Xml([0x3C, 0]), .fixed(.Xml)))? is .None
+    assert asked(try converted(.Json([0xC3, 0xA9]), .nvarchar_max()))? == .Some(.Text(wide)) && asked(try converted(.Json([0x31]), .fixed(.Json)))? is .None
+}
+
+test "each kind of parameter" {
+    let d = tds.Decimal { lo: 1250, precision: 9, scale: 2 }
+    let id = std.Uuid.parse("6f9619ff-8b86-d011-b42d-00c04fc964ff") ?? { fail Error.Closed }
+    let all: [(Param, tds.TypeInfo, tds.Value)] = [
+        (.bit("x", true), .bit(), .Bit(true)), (.int("x", -1), .int(4), .Int(-1)), (.bigint("x", -1), .int(8), .BigInt(-1)),
+        (.float("x", 1.5), .float(8), .Float(1.5)), (.guid("x", id), tds.TypeInfo { id: .Guid, len: 16 }, .Guid(id)),
+        (.decimal("x", d), .decimal(9, 2), .Decimal(d)), (.bytes("x", [1, 2]), .varbinary(8000), .Binary([1, 2])),
+        (.varchar("x", "é", .latin1())?, .varchar(8000, .latin1()), .Text(.CodePage { bytes: [0xE9], collation: .latin1() })),
+        (.null("x", .int(2)), .int(2), .Null),
+    ]
+    for (p, info, value) in all {
+        assert p == Param { name: "x", info: info.clone(), value: value.clone() }
+        assert argument(p)? == tds.Parameter { name: "@x", info: info.clone(), value: value.clone() }
+        assert argument(p.clone().out())? == tds.Parameter { name: "@x", status: tds.PARAM_OUTPUT, info: info.clone(), value: value.clone() }
+    }
+    assert (try Param.varchar("x", "日", .latin1())) is .Err(.Usage(_))
+    // The longest that need no `max`, and one more.
+    let most = std.text.repeat("x", 8000)
+    assert Param.varchar("x", most, .latin1())?.info.len == 8000 && Param.varchar("x", "${most}x", .latin1())?.info.len == tds.MAX_LEN
+    assert Param.bytes("x", std.bytes.of_str(most)).info.len == 8000 && Param.bytes("x", std.bytes.of_str("${most}x")).info.len == tds.MAX_LEN
+}
+
+test "the characters and the length of a name" {
+    for name in ["À", "a", "@_"] { assert checked_name(name)? == at_name(name) }
+    for name in ["-a", "@ a", "+"] { assert (try checked_name(name)) is .Err(.Usage(_)) }
+    for good in ["A", "Z", "a", "z", "_", "é", "a0", "a9", "a#", "a$$", std.text.repeat("x", 127)] { assert checked_name(good)? == "@$good" }
+    for bad in ["a@", "a[", "a`", "a{", "a/", "a:", "a\"", "a%", std.text.repeat("x", 128)] { assert (try checked_name(bad)) is .Err(.Usage(_)) }
+}

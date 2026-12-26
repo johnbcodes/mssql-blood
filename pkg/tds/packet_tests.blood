@@ -68,6 +68,16 @@ test "an ignored message arrives marked withdrawn" {
     assert reassemble(wire, 100)? == [Message { kind: .SqlBatch, body: [7], withdrawn: true }, Message { kind: .Attention }]
 }
 
+test "a message can be taken back half way" {
+    let out = std.bytes.Bytes.new()
+    let next = write_packets(mut out, .BulkLoad, bytes_from(1000), 512, .Keep, 1, false)
+    write_withdrawal(mut out, .BulkLoad, next)
+    write_message(mut out, .Attention, [], 512, .Keep)
+    let got = reassemble(out.view_of(), 2000)?
+    assert got == [Message { kind: .BulkLoad, body: bytes_from(1000), withdrawn: true }, Message { kind: .Attention }]
+    assert out.view_of()[out.len() - 16..out.len() - 8] == [0x07, 0x03, 0, 8, 0, 0, next, 0]
+}
+
 test "a message can be sent in stages" {
     let out = std.bytes.Bytes.new()
     let next = write_packets(mut out, .TabularResult, [1, 2], 512, .Keep, 1, false)

@@ -88,13 +88,12 @@ priv fn wire_receive(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } 
 
 /// Turns raw bytes into packets.
 priv fn wire_decode(mut w: Wire) needs { std.sys.Net, ossl.Native } fails { Error } {
-    if w.raw.len() == 0 { return }
     if w.secure && w.tls is .Some(t) {
         let data = std.bytes.Bytes.new()
         tls(try t.feed(w.raw.view_of()))?
         if !tls(try t.read(mut data))? { w.ended = true }
         w.packets.push(data.view_of())
-        // TLS sometimes has to answer by itself.
+        // TLS sometimes has to answer by itself, as to refuse a renegotiation.
         t.drain(mut w.tx)
     } else {
         w.packets.push(w.raw.view_of())
@@ -161,9 +160,22 @@ priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_siz
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let out = std.bytes.Bytes.new()
     let next = tds.write_packets(mut out, kind, body, packet_size, reset, first, end)
+    wire_put(mut w, out.view_of(), deadline)?
+    next
+}
+
+/// Takes back a message that was sent only in part. `id` is that of the next packet.
+priv fn wire_withdraw(mut w: Wire, kind: tds.PacketType, id: u8, deadline: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    tds.write_withdrawal(mut out, kind, id)
+    wire_put(mut w, out.view_of(), deadline)?
+}
+
+/// Sends whole packets.
+priv fn wire_put(mut w: Wire, all: [u8], deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     if w.secure && w.tls is .Some(t) {
         // One write per packet: SQL Server hangs up when a TLS record holds parts of two.
-        let all = out.view_of()
         let at: u64 = 0
         while at < all.len() {
             let len = (all[at + 2].to_u64() << 8) | all[at + 3].to_u64()
@@ -172,10 +184,9 @@ priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_siz
         }
         t.drain(mut w.tx)
     } else {
-        w.tx.push_bytes(out.view_of())
+        w.tx.push_bytes(all)
     }
     wire_send_all(mut w, deadline)?
-    next
 }
 
 /// Runs the TLS handshake: straight on the socket for TDS 8.0, or `wrapped` in PRELOGIN packets.

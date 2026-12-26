@@ -1,0 +1,247 @@
+/// The socket in memory: waiting, sending in pieces, and lines that break.
+namespace mssql
+
+test "moments to wait for" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let now = std.sys.Clock.now()
+            assert deadline_in(std.time.nanos(0)) is .None && deadline_in(std.time.Duration { ns: -1 }) is .None && deadline_in(std.time.nanos(1)) == .Some(now + 1)
+            assert left_until(.None)? is .None && left_until(.Some(now + 1))? == .Some(1)
+            for d in [now, now - 1] { assert (try left_until(.Some(d))) is .Err(.Timeout) }
+            let (r, w, both) = (interest_in(READS), interest_in(WRITES), interest_in(READS | WRITES))
+            assert r.contains(.Readable) && !r.contains(.Writable) && !w.contains(.Readable) && w.contains(.Writable) && both.contains(.Readable) && both.contains(.Writable)
+        }
+    }
+}
+
+/// The system takes `n` bytes at a time from now on.
+priv fn narrow(shore: std.sync.Shared<std.sync.Mutex<World>>, n: u64) {
+    std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.window = .Some(n); w.lines[0].room = n }
+}
+
+/// The server says something that nobody asked for.
+priv fn mumble(shore: std.sync.Shared<std.sync.Mutex<World>>, bytes: [u8]) { std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].out.push_bytes(bytes) } }
+
+priv fn unread(shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 { std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.lines[0].out.len() } }
+
+test "requests that the system takes in pieces" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // 30 bytes and 2 for each character, so that one byte is left over at first.
+            let sql = std.text.repeat("x", 737)
+            told<Error>(shore, [reply([done(tds.DONE_COUNT, 7)])?, reply([done(tds.DONE_COUNT, 8)])?]) { mut c =>
+                narrow(shore, 501)
+                let began = time_in(shore)
+                assert c.batch(sql)?.affected == [7] && time_in(shore) - began == 3_000_000 && statements(shore, 0)? == [sql.clone()]
+                // Too slow for the time there is.
+                c.timeout = std.time.millis(2)
+                let _ = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => std.mem.replace(mut w.lines[0].room, 0) }
+                let start = time_in(shore)
+                assert (try c.batch(sql)) is .Err(.Timeout) && !c.is_open()
+                // Half a request cannot be called back.
+                assert time_in(shore) - start == 2_000_000 && kinds(shore) == [.SqlBatch]
+            }?
+        }
+    }
+}
+
+test "a server that talks before it listens" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let sql = std.text.repeat("x", 4000)
+            let note = tds.Token.Info(mssql_mock.error_message(0, 0, "wait"))
+            told<Error>(shore, [reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                narrow(shore, 1000)
+                let early = framed(tokens([note.clone()])?, false)
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.outcry = early.clone() }
+                let r = c.batch(sql)?
+                assert r.affected == [7] && r.messages.len() == 1
+            }?
+            // The client keeps only so much of what it cannot look at yet.
+            told<Error>(shore, []) { mut c =>
+                narrow(shore, 1000)
+                let flood: Vec<u8> = []
+                let part = framed(filler(0, 60000), false)
+                for _i in 0..50 { flood.append_copy(part) }
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.outcry = flood.clone() }
+                assert (try c.batch(sql)) is .Err(.Timeout) && !c.is_open()
+                let taken = flood.len() - unread(shore)
+                assert taken >= READ_AHEAD && taken < READ_AHEAD + 2 * READ_CHUNK
+            }?
+            // So too if the server goes on reading all the same.
+            told<Error>(shore, []) { mut c =>
+                narrow(shore, 100)
+                c.timeout = std.time.millis(60)
+                let flood = filler(4, 4000000)
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.outcry = flood.clone(); w.patient = true }
+                assert (try c.batch(sql)) is .Err(.Timeout) && !c.is_open()
+                let taken = flood.len() - unread(shore)
+                assert taken >= READ_AHEAD && taken < READ_AHEAD + 2 * READ_CHUNK
+            }?
+        }
+    }
+}
+
+test "lines that break" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, []) { mut c =>
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].ended = true }
+                assert (try c.batch("x")) is .Err(.Io(_)) && !c.is_open()
+            }?
+            told<Error>(shore, []) { mut c =>
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].snaps = true }
+                assert (try c.batch("x")) is .Err(.Io(_)) && !c.is_open()
+            }?
+        }
+    }
+}
+
+test "whether a server is still there" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, []) { mut c =>
+                assert wire_is_up(mut c.wire)
+                mumble(shore, reply([done(0, 0)])?)
+                assert wire_is_up(mut c.wire) && unread(shore) == 0 && c.wire.packets.pending() > 0
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].ended = true }
+                assert !wire_is_up(mut c.wire)
+            }?
+            // One that talks without end is of no use.
+            told<Error>(shore, []) { mut c =>
+                mumble(shore, filler(4, 1100000))
+                assert !wire_is_up(mut c.wire)
+            }?
+        }
+    }
+}
+
+/// A server behind TLS that answers with just these.
+priv fn veiled(replies: [Vec<u8>]) -> World needs { ossl.Native } fails { Error } {
+    masked(replies.to_vec(), ossl.Limits { tls12_only: true }, .WrappedHandshake)?
+}
+
+test "TLS that ends or breaks" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.On) })?
+            let w = veiled([hi.clone(), welcome([])?, reply([done(tds.DONE_COUNT, 7)])?])?
+            w.says_goodbye = true
+            within<Error>(shore, move w) {
+                let c = connect(settings(FIRST_PORT, .On))?
+                defer c.close()
+                // The answer still counts, but it was the last.
+                assert c.batch("x")?.affected == [7]
+                let began = time_in(shore)
+                assert !wire_is_up(mut c.wire) && (try c.batch("x")) is .Err(_) && !c.is_open() && time_in(shore) == began
+            }
+            within<Error>(shore, veiled([move hi, welcome([])?])?) {
+                {
+                    let c = connect(settings(FIRST_PORT, .On))?
+                    defer c.close()
+                    mumble(shore, [0x17, 3, 3, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    assert !wire_is_up(mut c.wire)
+                }
+                // An alert tells the server why.
+                let heard = std.sync.Shared.with_mutex<World, Option<str>>(shore) { mut w => std.mem.replace(mut w.trouble, .None) }
+                assert std.text.contains(heard ?? "", "TLS failed on the server")
+            }
+        }
+    }
+}
+
+/// The server asks for new keys.
+priv fn rekey(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.Native } fails { Error } {
+    let asked: Result<(), ossl.Error> = std.sync.Shared.with_mutex<World, Result<(), ossl.Error>>(shore) { mut w =>
+        if w.lines[0].tls is .Some(t) {
+            let r: Result<(), ossl.Error> = try t.rekey()
+            t.drain(mut w.lines[0].out)
+            r
+        } else { .Ok(()) }
+    }
+    tls(move asked)?
+}
+
+test "a server that asks for new keys" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.On) })?
+            let answers: Vec<Vec<u8>> = [hi.clone(), welcome([])?, reply([done(tds.DONE_COUNT, 7)])?, reply([done(tds.DONE_COUNT, 8)])?]
+            within<Error>(shore, masked(move answers, ossl.Limits { alpn: [tds.TDS_8_ALPN] }, .Handshake)?) {
+                let c = connect(settings(FIRST_PORT, .Strict))?
+                defer c.close()
+                assert c.batch("x")?.affected == [7]
+                rekey(shore)?
+                assert c.batch("y")?.affected == [8]
+            }
+            // TLS 1.2 would start over. The client refuses at once, though the server owes it an answer:
+            // otherwise each would wait for the other.
+            within<Error>(shore, veiled([move hi, welcome([])?])?) {
+                {
+                    let c = connect(settings(FIRST_PORT, .On))?
+                    defer c.close()
+                    rekey(shore)?
+                    c.timeout = std.time.seconds(5)
+                    let began = time_in(shore)
+                    assert (try c.batch("x")) is .Err(.Closed) && !c.is_open() && time_in(shore) == began
+                }
+                let heard = std.sync.Shared.with_mutex<World, Option<str>>(shore) { mut w => std.mem.replace(mut w.trouble, .None) }
+                assert heard == .Some("TLS failed on the server: no renegotiation")
+            }
+        }
+    }
+}
+
+test "a server that never answers the TLS handshake" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let config = settings(FIRST_PORT, .Strict)
+            config.connect_timeout = std.time.seconds(2)
+            let w = parrot([])?
+            w.veil = .Handshake
+            within<Error>(shore, move w) {
+                let began = time_in(shore)
+                assert refusal(config) is .Some(.Timeout) && time_in(shore) - began == 2_000_000_000
+            }
+        }
+    }
+}
+
+test "half a request is not finished by hanging up" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let long = std.text.repeat("x", 3000)
+            let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.On) })?
+            within<Error>(shore, veiled([move hi, welcome([])?])?) {
+                let c = connect(settings(FIRST_PORT, .On))?
+                {
+                    defer c.close()
+                    narrow(shore, 1000)
+                    c.timeout = std.time.millis(2)
+                    assert (try c.batch(long)) is .Err(.Timeout) && !c.is_open()
+                    // Now there would be room.
+                    narrow(shore, 100000)
+                }
+            }
+            assert statements(shore, 0)?.is_empty() && !std.sync.Shared.with_mutex<World, bool>(shore) { mut w => w.lines[0].goodbye }
+        }
+    }
+}

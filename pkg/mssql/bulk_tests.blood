@@ -86,6 +86,8 @@ test "a bulk copy of many packets" {
             // Several chunks, sent while more rows come in.
             let _ = c.start_bulk("t", .{})?
             for i in 0..200000 { c.bulk_row([.Int(i.to_i32())])? }
+            // Most of it is gone already.
+            assert c.load.sending && c.load.body.len() < LOAD_CHUNK
             assert c.finish_bulk()? == 200000
             let loads = loads_of(state)
             assert loads.len() == 1 && loads[0].rows.len() == 200000
@@ -142,8 +144,197 @@ test "columns that cannot be filled" {
 
 test "table names" {
     for (name, quoted) in [
-        ("people", "[people]"), ("dbo.people", "[dbo].[people]"), ("db..people", "[db]..[people]"), ("#t", "[#t]"), ("my table", "[my table]"),
-        ("[a.b].[c]]d]", "[a.b].[c]]d]"), ("\"a\"\"b\"", "[a\"b]"), ("[ x ]", "[ x ]"), ("t; DROP TABLE t --", "[t; DROP TABLE t --]"), ("tablé", "[tablé]"),
+        ("people", "[people]"), ("dbo.people", "[dbo].[people]"), ("db..people", "[db]..[people]"), ("#t", "[#t]"), ("my table", "[my table]"), ("dbo.people ", "[dbo].[people]"),
+        ("[a.b].[c]]d]", "[a.b].[c]]d]"), ("\"a\"\"b\"", "[a\"b]"), ("[ x ]", "[ x ]"), ("t; DROP TABLE t --", "[t; DROP TABLE t --]"), (" a b . [ c ] .\" d \"", "[a b].[ c ].[ d ]"), ("tablé", "[tablé]"),
     ] { assert quoted_name(name)? == quoted }
-    for name in ["", " ", "a.", "[a", "[a]b", "a]", "a[b", "[a] b", "[]", "\"a"] { assert (try quoted_name(name)) is .Err(.Usage(_)) }
+    for name in ["", " ", "a.", "[a", "[a]b", "a]", "a[b", "[a] b", "[]", "\"a", "a\"b", "a\"", "[a]]"] { assert (try quoted_name(name)) is .Err(.Usage(_)) }
+}
+
+/// The server's answer to a look at the table.
+priv fn table_of(columns: [tds.Column]) -> Vec<u8> fails { Error } { reply([.Columns(columns.to_vec()), done(0, 0)])? }
+
+priv fn number(name: str) -> tds.Column { tds.Column { name: name.clone(), info: .int(4), flags: 8 } }
+
+test "INSERT BULK with hints one by one" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let cases: Vec<(BulkOptions, str)> = [
+                (.{}, ""), (.{ keep_nulls: true }, " WITH (KEEP_NULLS)"), (.{ check_constraints: true }, " WITH (CHECK_CONSTRAINTS)"),
+                (.{ fire_triggers: true }, " WITH (FIRE_TRIGGERS)"), (.{ lock_table: true }, " WITH (TABLOCK)"),
+            ]
+            for (given, tail) in cases {
+                let options = given.clone()
+                told<Error>(shore, [table_of([number("a"), number("b")])?, reply([done(0, 0)])?, reply([done(tds.DONE_COUNT, 1)])?]) { mut c =>
+                    options.columns = ["a", "b"]
+                    assert c.bulk_copy("t", options, [[.Int(1), .Int(2)]])? == 1
+                    assert statements(shore, 0)? == ["SELECT TOP (0) [a], [b] FROM [t]", "INSERT BULK [t] ([a] int, [b] int)$tail"]
+                }?
+            }
+        }
+    }
+}
+
+test "columns that a graph table fills by itself" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let columns = [number("$$node_id_A1"), number("$$edge_id_B2"), number("n$$node_id_"), number("e$$edge_id_")]
+            told<Error>(shore, [table_of(columns)?, table_of(columns)?]) { mut c =>
+                assert [x.name.clone() for x in c.start_bulk("t", .{})?] == ["n$$node_id_", "e$$edge_id_"]
+                c.cancel()?
+                // Whoever names them wants them.
+                assert c.start_bulk("t", .{ columns: ["$$node_id", "$$edge_id", "x", "y"] })?.len() == 4
+                c.cancel()?
+            }?
+        }
+    }
+}
+
+test "columns that are not there to be filled" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let fixed = tds.Column { name: "sum", info: .int(4), flags: 0 }
+            told<Error>(shore, [table_of([fixed.clone(), number("n")])?, table_of([fixed.clone()])?]) { mut c =>
+                assert (try c.start_bulk("t", .{ columns: ["sum", "n"] })) is .Err(.Usage(why)) && std.text.contains(why, "sum")
+                assert (try c.start_bulk("t", .{})) is .Err(.Usage(why)) && std.text.starts_with(why, "[t] has no columns")
+                assert statements(shore, 0)?.len() == 2
+            }?
+        }
+    }
+}
+
+test "a bulk copy that is not under way, or already is" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, [table_of([number("n")])?, reply([done(0, 0)])?, reply([done(tds.DONE_COUNT, 1)])?]) { mut c =>
+                assert (try c.bulk_row([])) is .Err(.Usage(why)) && why == "no bulk copy is under way"
+                let _ = c.start_bulk("t", .{ batch_rows: 1 })?
+                c.bulk_row([.Int(1)])?
+                assert (try c.start_bulk("t", .{})) is .Err(.Busy) && c.copied == 1
+                c.cancel()?
+            }?
+        }
+    }
+}
+
+test "a bulk copy in packets" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // Rows go out while more come in, in full packets, and every message starts counting at 1.
+            let ok = reply([done(0, 0)])?
+            let counted = reply([done(tds.DONE_COUNT, 60000)])?
+            told<Error>(shore, [table_of([number("n")])?, ok.clone(), counted.clone(), move ok, move counted]) { mut c =>
+                let _ = c.start_bulk("t", .{ batch_rows: 60000 })?
+                for i in 0..120000 { c.bulk_row([.Int(i.to_i32())])? }
+                assert c.finish_bulk()? == 120000
+                let all = heard(shore, 0)
+                assert [m.kind for m in all] == [.SqlBatch, .SqlBatch, .BulkLoad, .SqlBatch, .BulkLoad]
+                for (at, start) in [(2u64, 0i32), (4, 60000)] {
+                    let load = wire(try tds.read_bulk_load(all[at].body))?
+                    assert load.rows.len() == 60000 && load.rows[0] == [.Int(start)] && load.rows[59999] == [.Int(start + 59999)]
+                }
+            }?
+        }
+    }
+}
+
+test "a bulk copy whose connection is lost for good" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let begun = reply([.EnvChange(.BeginTransaction(9)), done(0, 0)])?
+            let (table, ok, one) = (table_of([number("n")])?, reply([done(0, 0)])?, reply([done(tds.DONE_COUNT, 1)])?)
+            let ready = welcome([.FeatureExtAck([asked(try tds.Feature.recoverable([]))?]), .SessionState(tds.SessionState { sequence: 1, recoverable: false, states: [(9, [2])] })])?
+            // `Lost` says that nothing was stored, so that all of it may be repeated.
+            let cases: Vec<(Vec<Vec<u8>>, bool, u64)> = [([table.clone()], false, 0), ([table.clone(), ok.clone(), one.clone()], false, 1), ([begun.clone(), table.clone(), ok.clone(), one.clone()], true, 1)]
+            for (more, inside, stored) in cases {
+                let all: Vec<Vec<u8>> = [hello()?, ready.clone()]
+                for m in more { all.push(m.clone()) }
+                let w = parrot(move all)?
+                w.hangs_up = true
+                within<Error>(shore, move w) {
+                    let c = connect(plain_settings())?
+                    defer c.close()
+                    if inside { c.begin(.ReadCommitted)? }
+                    let _ = c.start_bulk("t", .{ batch_rows: 1 })?
+                    for _i in 0..stored { c.bulk_row([.Int(1)])? }
+                    let end = try c.bulk_row([.Int(2)])
+                    assert c.copied == stored && !c.is_open()
+                    if stored > 0 && !inside { assert end is .Err(.Closed) } else { assert end is .Err(.Lost(_)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn narrow_column(name: str) -> tds.Column { tds.Column { name: name.clone(), info: .varchar(10, .latin1()), flags: 8 } }
+
+priv fn words(s: str) -> tds.Value { .Text(.from_str(s)) }
+
+/// The server's answer to the question for `wide` collations.
+priv fn names_of(rows: [Vec<tds.Value>], wide: u64) -> Vec<tds.Token> {
+    let all: Vec<tds.Token> = [.Columns([tds.Column { info: .nvarchar(128) } for _i in 0..wide])]
+    for r in rows { all.push(.Row(r.clone())) }
+    all.push(done(0, 0))
+    all
+}
+
+test "collations that the server names" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let columns = table_of([narrow_column("a"), number("n"), narrow_column("b")])?
+            told<Error>(shore, [columns.clone(), reply(names_of([[words("Latin1_General_100_CI_AS_SC_UTF8"), words("azAZ09_")]], 2))?]) { mut c =>
+                let _ = c.start_bulk("t", .{})?
+                assert c.load.command == "INSERT BULK [t] ([a] varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8, [n] int, [b] varchar(10) COLLATE azAZ09_)"
+                c.cancel()?
+            }?
+            let twice = names_of([[words("x"), words("y")]], 2)
+            twice[2] = done(tds.DONE_MORE, 0)
+            for t in names_of([[words("x"), words("y")]], 2) { twice.push(t.clone()) }
+            let bad: Vec<Vec<tds.Token>> = [names_of([], 2), names_of([[words("x"), words("x")], [words("x"), words("x")]], 2), names_of([[words("x")]], 1), names_of([[.Null, words("x")]], 2), names_of([[words("x"), words("")]], 2), move twice]
+            for odd in ["/", ":", "@", "[", "`", "{", "-", " ", ";", "é"] { bad.push(names_of([[words("x"), words("a${odd}b")]], 2)) }
+            for tokens_of in bad {
+                told<Error>(shore, [columns.clone(), reply(tokens_of)?]) { mut c =>
+                    assert (try c.start_bulk("t", .{})) is .Err(.Protocol(_)) && c.load.command == "" && statements(shore, 0)?.len() == 2
+                }?
+            }
+        }
+    }
+}
+
+test "a bulk copy given up half way" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // Only a batch that is on its way has to be taken back. An Attention in the middle of a message
+            // is not for every server.
+            let (ok, sorry) = (reply([done(0, 0)])?, reply([failure(4002), done(tds.DONE_ERROR, 0)])?)
+            told<Error>(shore, [table_of([number("n")])?, move ok, move sorry, reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                let _ = c.start_bulk("t", .{})?
+                for i in 0..60000 { c.bulk_row([.Int(i.to_i32())])? }
+                c.cancel()?
+                assert c.is_open() && c.batch("x")?.affected == [7]
+                assert kinds(shore) == [.SqlBatch, .SqlBatch, .BulkLoad, .SqlBatch] && [m.withdrawn for m in heard(shore, 0)] == [false, false, true, false]
+            }?
+            told<Error>(shore, [table_of([number("n")])?, reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                let _ = c.start_bulk("t", .{})?
+                c.bulk_row([.Int(1)])?
+                c.cancel()?
+                assert c.batch("x")?.affected == [7] && kinds(shore) == [.SqlBatch, .SqlBatch]
+            }?
+        }
+    }
 }

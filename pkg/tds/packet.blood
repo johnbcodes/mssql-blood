@@ -158,6 +158,12 @@ pub struct Message {
     pub withdrawn: bool = false,
 }
 
+/// Ends a message that was sent only in part, and has the server ignore it. The server answers with
+/// a DONE that reports an error.
+pub fn write_withdrawal(mut out: std.bytes.Bytes, kind: PacketType, id: u8) {
+    Header { kind, status: STATUS_END | STATUS_IGNORE, len: HEADER_LEN.to_u16(), packet_id: id }.write(mut out)
+}
+
 /// Joins packets into whole messages, up to `limit` body bytes each.
 pub struct MessageReader {
     priv packets: PacketReader,

@@ -1,5 +1,5 @@
-/// Servers in memory, for tests that attack the network. Nothing here takes real time or depends
-/// on chance, so a run can be repeated exactly.
+/// Servers in memory, for tests that attack the network or need a server to say just this. Nothing
+/// here takes real time or depends on chance, so a run can be repeated exactly.
 namespace mssql
 
 /// The port of the first server. The others follow.
@@ -19,6 +19,23 @@ priv linear struct Line {
     veil: Veil = .None,
     /// Unwraps the handshake.
     wrapped: tds.MessageReader = tds.MessageReader.new(65536),
+    /// The part of a TLS record that is here.
+    sealed: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The client has ended TLS as it should.
+    goodbye: bool = false,
+    /// Packets on their way to the client, and when the first arrives.
+    coming: Vec<Vec<u8>> = [],
+    coming_at: u64 = 0,
+    /// Reading fails from now on.
+    snaps: bool = false,
+    packets: tds.PacketReader = tds.PacketReader.new(),
+    /// The number that the next packet has to have.
+    next_id: u8 = 1,
+    messages: tds.MessageReader = tds.MessageReader.new(67108864),
+    /// Everything the client has said.
+    heard: Vec<tds.Message> = [],
+    /// How many more bytes the system takes from the client for now, if `World.window` limits that.
+    room: u64 = 0,
     /// On its way to the client.
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Something has arrived since the server last looked.
@@ -37,6 +54,10 @@ priv linear struct Line {
     loads: u64 = 0,
 }
 
+/// A poller, with the line it watches.
+@derive(Copy)
+priv struct Watch { line: Option<u64> = .None, reads: bool = false, writes: bool = false, closed: bool = false }
+
 /// Servers and the network between.
 priv linear struct World {
     /// One for each server.
@@ -45,10 +66,33 @@ priv linear struct World {
     /// for TDS 8.0.
     tls: Option<ossl.Config> = .None,
     veil: Veil = .None,
+    /// Raw answers, one for each message on a line. They take the place of the scripts.
+    replies: Option<Vec<Vec<u8>>> = .None,
+    /// With `replies`: hangs up after the last.
+    hangs_up: bool = false,
+    /// With `replies` and TLS: ends TLS after the last, but stays on the line.
+    says_goodbye: bool = false,
+    /// What the server says while it does not read, the first time that the client cannot send on.
+    outcry: Vec<u8> = [],
+    /// With `replies`: TLS ends after the login.
+    login_only: bool = false,
+    /// With `replies`: how long each packet takes to come, once the login is over. Not for TLS.
+    pace_ns: u64 = 0,
+    /// Reads on while nobody listens to what it says.
+    patient: bool = false,
+    /// The size of all but the last packet of a message.
+    packet_size: u64 = 4096,
+    /// How many bytes the system takes at a time. It takes `drain_ns` to pass them on, and the server
+    /// does not read on while the client has not read what it said.
+    window: Option<u64> = .None,
+    drain_ns: u64 = 1_000_000,
+    /// What every name stands for. Nobody is at 127.0.0.2, and others do not even answer.
+    addresses: Vec<str> = ["127.0.0.1"],
+    /// How long each attempt to connect was allowed to take, in nanoseconds.
+    dials: Vec<Option<u64>> = [],
     now: u64 = START_NS,
     lines: Vec<Line> = [],
-    /// The socket that each poller watches, and whether the poller is closed.
-    pollers: Vec<(Option<u64>, bool)> = [],
+    pollers: Vec<Watch> = [],
     /// The work that will last, in the order it was done: the names of the procedures called, and
     /// the numbers bulk copied.
     done: Vec<str> = [],
@@ -67,20 +111,14 @@ priv fn World.line(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
 
 /// Lets the server work with what has arrived so far, and writes down what it did.
 priv fn World.serve(mut w: World, at: u64) needs { ossl.Native } {
-    if w.lines[at].ended || !(w.lines[at].fresh || w.lines[at].session.due() is .Some(_)) { return }
+    if w.replies is .Some(_) || w.lines[at].ended || !(w.lines[at].fresh || w.lines[at].session.due() is .Some(_)) { return }
     w.lines[at].fresh = false
     let script = w.scripts[w.lines[at].server].clone()
     let said = std.bytes.Bytes.new()
     let stepped: Result<(), tds.Error> = try w.lines[at].session.step(script, w.now, mut said)
-    if w.lines[at].veil == .On && w.lines[at].tls is .Some(t) {
-        let sealed: Result<(), ossl.Error> = try t.write(said.view_of())
-        if sealed is .Err(e) { w.blame("TLS failed on the server: ${e.message}") }
-        if w.lines[at].session.ended { t.shutdown() }
-        t.drain(mut w.lines[at].out)
-    } else {
-        w.lines[at].out.push_bytes(said.view_of())
-        if w.lines[at].veil == .Greeting && w.lines[at].session.greeted { w.lines[at].veil = .WrappedHandshake }
-    }
+    let bye = w.lines[at].session.ended
+    w.say(at, said.view_of(), bye)
+    if w.lines[at].veil == .Greeting && w.lines[at].session.greeted { w.lines[at].veil = .WrappedHandshake }
     if stepped is .Err(e) { w.blame("the server did not understand: $e"); w.lines[at].ended = true }
     if w.lines[at].session.ended { w.lines[at].ended = true }
     let r = w.lines[at].session.record.clone()
@@ -111,34 +149,104 @@ priv fn World.serve(mut w: World, at: u64) needs { ossl.Native } {
     w.lines[at].loads = r.loads.len()
 }
 
+priv fn World.send_slowly(mut w: World, at: u64, bytes: [u8]) {
+    if w.lines[at].coming.is_empty() { w.lines[at].coming_at = w.now + w.pace_ns }
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = from + ((bytes[from + 2].to_u64() << 8) | bytes[from + 3].to_u64())
+        w.lines[at].coming.push(bytes[from..end].to_vec())
+        from = end
+    }
+}
+
+/// Lets the packets arrive whose time has come.
+priv fn World.land(mut w: World, at: u64) {
+    while !w.lines[at].coming.is_empty() && w.lines[at].coming_at <= w.now {
+        let p = w.lines[at].coming.remove(0) ?? []
+        w.lines[at].out.push_bytes(p)
+        w.lines[at].coming_at += w.pace_ns
+    }
+}
+
+/// Sends to the client, through TLS where it is on.
+priv fn World.say(mut w: World, at: u64, bytes: [u8], bye: bool) needs { ossl.Native } {
+    if w.lines[at].veil == .On && w.lines[at].tls is .Some(t) {
+        let sealed: Result<(), ossl.Error> = try t.write(bytes)
+        if sealed is .Err(e) { w.blame("TLS failed on the server: ${e.message}") }
+        if bye { t.shutdown() }
+        t.drain(mut w.lines[at].out)
+    } else { w.lines[at].out.push_bytes(bytes) }
+}
+
 /// Passes on what arrived, through TLS where it is on.
 priv fn World.hear(mut w: World, at: u64, bytes: [u8]) needs { ossl.Native } {
-    w.lines[at].fresh = true
-    if w.lines[at].veil is .None | .Greeting { w.lines[at].session.push(bytes); return }
-    let records: Vec<u8> = []
+    if w.lines[at].veil is .None | .Greeting { w.take(at, bytes); return }
     if w.lines[at].veil == .WrappedHandshake {
         w.lines[at].wrapped.push(bytes)
-        while (try w.lines[at].wrapped.next()) is .Ok(.Some(m)) { records.append_copy(m.body) }
-    } else { records = bytes.to_vec() }
-    if records.is_empty() { return }
+        while (try w.lines[at].wrapped.next()) is .Ok(.Some(m)) { w.lines[at].sealed.push_bytes(m.body) }
+    } else { w.lines[at].sealed.push_bytes(bytes) }
+    // One record at a time.
+    while w.lines[at].sealed.len() >= 5 {
+        let head = w.lines[at].sealed.view_range(0, 5).to_vec()
+        let len = 5 + ((head[3].to_u64() << 8) | head[4].to_u64())
+        if w.lines[at].sealed.len() < len { return }
+        let record = w.lines[at].sealed.view_range(0, len).to_vec()
+        w.lines[at].sealed.consume(len)
+        let plain = w.unseal(at, record)
+        if plain.is_empty() { continue }
+        // SQL Server hangs up otherwise.
+        if plain.len() < 8 || plain.len() != (plain[2].to_u64() << 8 | plain[3].to_u64()) { w.blame("a TLS record holds something other than one packet") }
+        w.take(at, plain)
+    }
+}
+
+/// What a TLS record says, once the handshake is over.
+priv fn World.unseal(mut w: World, at: u64, record: [u8]) -> Vec<u8> needs { ossl.Native } {
     let plain = std.bytes.Bytes.new()
     let heard: Result<(), ossl.Error> = try {
         if w.lines[at].tls is .Some(t) {
-            t.feed(records)?
+            t.feed(record)?
             if w.lines[at].veil != .On {
                 let out = std.bytes.Bytes.new()
                 let shaken = t.handshake()?
                 t.drain(mut out)
                 if w.lines[at].veil == .Handshake { w.lines[at].out.push_bytes(out.view_of()) }
                 else if out.len() > 0 { tds.write_message(mut w.lines[at].out, .Prelogin, out.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }
-                if !shaken { return }
-                w.lines[at].veil = .On
+                if shaken { w.lines[at].veil = .On }
             }
-            let _ = t.read(mut plain)?
+            if w.lines[at].veil == .On && !t.read(mut plain)? { w.lines[at].goodbye = true }
         }
     }
     if heard is .Err(e) { w.blame("TLS failed on the server: ${e.message}"); w.lines[at].ended = true }
-    w.lines[at].session.push(plain.view_of())
+    plain.into_vec()
+}
+
+/// Takes in what the client said, in plain text, and answers it if there are `replies`.
+priv fn World.take(mut w: World, at: u64, bytes: [u8]) needs { ossl.Native } {
+    w.lines[at].fresh = true
+    w.lines[at].packets.push(bytes)
+    w.lines[at].messages.push(bytes)
+    while (try w.lines[at].packets.next()) is .Ok(.Some(p)) {
+        // An Attention may come in the middle of a message, whose end then never comes.
+        if p.header.packet_id != w.lines[at].next_id && !(p.header.kind is .Attention) { w.blame("packet ${p.header.packet_id} came instead of ${w.lines[at].next_id}") }
+        w.lines[at].next_id = if p.header.is_end() { 1 } else { p.header.packet_id.wrapping_add(1) }
+        if !p.header.is_end() && p.header.len.to_u64() != w.packet_size { w.blame("a packet of ${p.header.len} bytes in the middle of a message") }
+    }
+    let news: Vec<tds.Message> = []
+    while (try w.lines[at].messages.next()) is .Ok(.Some(m)) { news.push(move m) }
+    for m in news {
+        if w.replies is .Some(all) {
+            let k = w.lines[at].heard.len()
+            if w.login_only && m.kind is .Login7 { w.lines[at].veil = .None }
+            let last = w.hangs_up && k + 1 >= all.len()
+            let answer: Vec<u8> = if k < all.len() { all[k].clone() } else { [] }
+            if w.pace_ns > 0 && k >= 2 { w.send_slowly(at, answer) } else { w.say(at, answer, last || (w.says_goodbye && k + 1 >= all.len())) }
+            if last { w.lines[at].ended = true }
+            if w.lines[at].veil == .Greeting { w.lines[at].veil = .WrappedHandshake }
+        }
+        w.lines[at].heard.push(m.clone())
+    }
+    if w.replies is .None { w.lines[at].session.push(bytes) }
 }
 
 priv fn World.work(mut w: World, at: u64, name: str) {
@@ -150,7 +258,7 @@ priv fn left_open(w: World) -> (u64, u64) {
     let sockets = 0u64
     for l in w.lines { if !l.closed { sockets += 1 } }
     let pollers = 0u64
-    for (_, closed) in w.pollers { if !closed { pollers += 1 } }
+    for p in w.pollers { if !p.closed { pollers += 1 } }
     (sockets, pollers)
 }
 
@@ -170,39 +278,143 @@ priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.N
         forget(std.mem.replace(mut w.lines, []))
         w.now = START_NS
         w.pollers = []
+        w.dials = []
         w.done = []
         w.trouble = .None
     }
 }
 
 priv fn sink(move shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.Native } {
-    std.sync.Shared.release_mutex_with<World>(move shore) { move w =>
-        let World { tls, lines, .. } = move w
-        if move tls is .Some(c) { c.close() }
-        forget(move lines)
+    std.sync.Shared.release_mutex_with<World>(move shore) { move w => end(move w) }
+}
+
+/// `body` as a server's message, or its beginning.
+priv fn framed(body: [u8], end: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = tds.write_packets(mut out, .TabularResult, body, 4096, .Keep, 1, end)
+    out.into_vec()
+}
+
+priv fn tokens(all: [tds.Token]) -> Vec<u8> fails { Error } {
+    let w = tds.TokenWriter.new()
+    for t in all { asked(try w.push(t))? }
+    w.into_vec()
+}
+
+/// A server's whole answer.
+priv fn reply(all: [tds.Token]) -> Vec<u8> fails { Error } { framed(tokens(all)?, true) }
+
+priv fn done(status: u16, rows: u64) -> tds.Token { .Done(tds.Done { status, rows }) }
+
+/// The answer to a PRELOGIN.
+priv fn greeting(p: tds.Prelogin) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    asked(try p.write(mut out))?
+    framed(out.view_of(), true)
+}
+
+priv fn hello() -> Vec<u8> fails { Error } { greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.NotSupported) })? }
+
+/// Lets the client in, after `more`.
+priv fn welcome(more: [tds.Token]) -> Vec<u8> fails { Error } {
+    let all: Vec<tds.Token> = [.EnvChange(.Database { new: "master", old: "" })]
+    for t in more { all.push(t.clone()) }
+    all.push(.LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }))
+    all.push(done(0, 0))
+    reply(all)?
+}
+
+/// A world whose servers just say this, whatever they hear.
+priv fn parrot(move replies: Vec<Vec<u8>>) -> World fails { Error } { World { scripts: [asked(try mssql_mock.Script.new())?], replies: .Some(move replies) } }
+
+/// The same behind TLS.
+priv fn masked(move replies: Vec<Vec<u8>>, limits: ossl.Limits, veil: Veil) -> World needs { ossl.Native } fails { Error } {
+    let script = asked(try mssql_mock.Script.new())?
+    World { scripts: [move script], replies: .Some(move replies), tls: .Some(tls(try ossl.Config.server(identity(), limits))?), veil }
+}
+
+/// Runs `body` in this world, and checks that it was left as it should be.
+@inline priv fn within<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World, body: || -> () fails E) needs { ossl.Native } fails { E } {
+    enter_world(shore, move w)
+    body()?
+    let (trouble, open) = std.sync.Shared.with_mutex<World, (Option<str>, (u64, u64))>(shore) { mut w => (w.trouble.clone(), left_open(w)) }
+    assert trouble is .None && open == (0, 0)
+}
+
+priv fn enter_world(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World) needs { ossl.Native } {
+    end(std.sync.Shared.with_mutex<World, World>(shore) { mut old => std.mem.replace(mut old, move w) })
+}
+
+priv fn end(move w: World) needs { ossl.Native } {
+    let World { tls, lines, .. } = move w
+    if move tls is .Some(c) { c.close() }
+    forget(move lines)
+}
+
+/// A world without anyone, to begin with.
+priv fn nowhere() -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex<World>(World { scripts: [] }) }
+
+priv fn plain_settings() -> Config { settings(FIRST_PORT, .Never) }
+
+/// Runs `body` with a client whose server lets it in, and then answers with one of `replies` each time.
+@inline priv fn told<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, replies: [Vec<u8>], body: |mut Client| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    let all: Vec<Vec<u8>> = [hello()?, welcome([])?]
+    for r in replies { all.push(r.clone()) }
+    enter_world(shore, parrot(move all)?)
+    {
+        let c = connect(plain_settings())?
+        defer c.close()
+        body(mut c)?
     }
+    let (trouble, open) = std.sync.Shared.with_mutex<World, (Option<str>, (u64, u64))>(shore) { mut w => (w.trouble.clone(), left_open(w)) }
+    assert trouble is .None && open == (0, 0)
+}
+
+priv fn filler(b: u8, n: u64) -> Vec<u8> { [b for _i in 0..n] }
+
+/// Every message on a line, starting with PRELOGIN.
+priv fn all_said(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<tds.Message> { std.sync.Shared.with_mutex<World, Vec<tds.Message>>(shore) { mut w => w.lines[line].heard.clone() } }
+
+priv fn login_of(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> tds.Login fails { Error } { wire(try tds.Login.read(all_said(shore, line)[1].body))? }
+
+priv fn time_in(shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 { std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.now } }
+
+/// The statements that the client sent on a line.
+priv fn statements(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for m in heard(shore, line) { if m.kind is .SqlBatch { out.push(wire(try tds.read_sql_batch(m.body))?.sql.clone()) } }
+    out
+}
+
+/// What the client said on a line, without PRELOGIN and login.
+priv fn heard(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<tds.Message> {
+    std.sync.Shared.with_mutex<World, Vec<tds.Message>>(shore) { mut w => w.lines[line].heard[2..].to_vec() }
 }
 
 priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.sys.Dns needs { crip.Plot, ossl.Native } {
-    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] }
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.addresses.clone() } }
 
     fn connect(a: std.sys.SocketAddr, t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         let port: u16 = match a { .V4 { port, .. } | .V6 { port, .. } => port }
         let here = (try std.sys.SocketAddr.parse_ip("127.0.0.1", port)) is .Ok(home) && a == home
+        let nobody = (try std.sys.SocketAddr.parse_ip("127.0.0.2", port)) is .Ok(home) && a == home
         let at = std.sync.Shared.with_mutex<World, Option<u64>>(shore) { mut w =>
+            let limit: Option<u64> = if t is .Some(x) { .Some(x.sec.to_u64() * 1_000_000_000 + x.nsec.to_u64()) } else { .None }
+            w.dials.push(limit)
+            if nobody { return .None }
             if !here || port < FIRST_PORT || (port - FIRST_PORT).to_u64() >= w.scripts.len() {
-                // Nobody answers there, so it takes all the time there is.
-                if t is .Some(x) { w.now += x.sec.to_u64() * 1_000_000_000 + x.nsec.to_u64() }
+                w.now += limit ?? 0
                 .None
             } else {
                 let id = w.lines.len()
                 let veil = if w.veil == .WrappedHandshake { Veil.Greeting } else { w.veil }
                 let tls: Option<ossl.Tls> = if w.tls is .Some(config) { try config.open("") } else { .None }
-                w.lines.push(Line { session: .new(id, w.tls is .Some(_)), server: (port - FIRST_PORT).to_u64(), tls: move tls, veil })
+                w.lines.push(Line { session: .new(id, w.tls is .Some(_)), server: (port - FIRST_PORT).to_u64(), tls: move tls, veil, room: w.window ?? 0 })
                 .Some(id)
             }
         }
-        let .Some(id) = at else { fail std.sys.io_of(std.os.ETIMEDOUT, "") }
+        let .Some(id) = at else { fail std.sys.io_of(if nobody { std.os.ECONNREFUSED } else { std.os.ETIMEDOUT }, "") }
         std.os.from_raw((FIRST_FD + id).to_i32())
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
@@ -212,19 +424,33 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
             let .Some(at) = w.line(fd, "sending") else { return .None }
             if w.lines[at].ended { return .None }
             if lost { w.lines[at].ended = true; w.lines[at].pending = []; return .Some(tx.len() - from) }
-            let new = tx.view_of()[from..].to_vec()
+            let n = tx.len() - from
+            if w.window is .Some(_) {
+                n = std.num.min(n, w.lines[at].room)
+                if n == 0 {
+                    w.lines[at].out.push_bytes(w.outcry)
+                    w.outcry = []
+                    return .Some(0)
+                }
+                w.lines[at].room -= n
+            }
+            let new = tx.view_of()[from..from + n].to_vec()
             w.hear(at, new)
             // The work gets done whether or not the client is still there for the answer.
             w.serve(at)
             .Some(new.len())
         }
         let .Some(n) = sent else { fail std.sys.io_of(std.os.EPIPE, "") }
+        if n == 0 && tx.len() > from { fail nothing_yet() }
         n
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let snaps = std.sync.Shared.with_mutex<World, bool>(shore) { mut w => if w.line(fd, "reading") is .Some(at) { w.lines[at].snaps } else { false } }
+        if snaps { fail std.sys.io_of(std.os.ECONNRESET, "") }
         let got = std.sync.Shared.with_mutex<World, Option<Vec<u8>>>(shore) { mut w =>
             let .Some(at) = w.line(fd, "reading") else { return .Some([]) }
             w.serve(at)
+            w.land(at)
             let n = std.num.min(max, w.lines[at].out.len())
             if n == 0 && !w.lines[at].ended { return .None }
             let part = w.lines[at].out.view_range(0, n).to_vec()
@@ -264,15 +490,15 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
 priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll needs { ossl.Native } {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
         let p = std.sys.test_poller()
-        let id = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.pollers.push((.None, false)); w.pollers.len() - 1 }
+        let id = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.pollers.push(Watch {}); w.pollers.len() - 1 }
         std.sys.test_poll_set_tag(mut p, id)?
         p
     }
-    fn register(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {
-        watch(shore, p, fd)
+    fn register(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+        watch(shore, p, fd, i)
     }
-    fn modify(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {
-        watch(shore, p, fd)
+    fn modify(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
+        watch(shore, p, fd, i)
     }
     fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, t: Option<u64>) -> u64 fails { std.sys.IoError } {
@@ -280,19 +506,27 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
         let tag = std.sys.test_poll_tag(p)
         let ready = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>
             let .Some(id) = tag else { w.blame("waiting with a closed poller"); return false }
-            let (.Some(at), false) = w.pollers[id] else { w.blame("waiting for nothing"); return false }
-            w.serve(at)
-            if w.lines[at].out.len() > 0 || w.lines[at].ended { return true }
-            let due = w.lines[at].session.due()
+            let Watch { line: .Some(at), reads, writes, closed: false } = w.pollers[id] else { w.blame("waiting for nothing"); return false }
             let end: Option<u64> = if t is .Some(ns) { .Some(w.now.saturating_add(ns)) } else { .None }
-            match (due, end) {
-                (.Some(d), .Some(e)) if d <= e => w.now = std.num.max(w.now, d),
-                (.Some(d), .None) => w.now = std.num.max(w.now, d),
-                (_, .Some(e)) => { w.now = e; return false }
-                (.None, .None) => { w.blame("waiting for ever"); w.lines[at].ended = true }
+            // A second look, once the time has come for what is next.
+            for _look in 0..2 {
+                w.serve(at)
+                w.land(at)
+                if w.lines[at].ended || (reads && w.lines[at].out.len() > 0) || (writes && (w.window is .None || w.lines[at].room > 0)) { return true }
+                let next: Option<u64> = if reads { w.lines[at].session.due() } else { .None }
+                if reads && !w.lines[at].coming.is_empty() { next = .Some(w.lines[at].coming_at) }
+                if writes && (w.patient || w.lines[at].out.len() == 0) {
+                    next = .Some(w.now + w.drain_ns)
+                    w.lines[at].room = w.window ?? 0
+                }
+                match (next, end) {
+                    (.Some(d), .Some(e)) if d <= e => w.now = std.num.max(w.now, d),
+                    (.Some(d), .None) => w.now = std.num.max(w.now, d),
+                    (_, .Some(e)) => { w.now = e; return false }
+                    (.None, .None) => { w.blame("waiting for ever"); w.lines[at].ended = true }
+                }
             }
-            w.serve(at)
-            true
+            false
         }
         if ready { out.push(std.sys.PollEvent { token: .{ raw: 0 }, readable: true, writable: true, hangup: false, error: false }) }
         out.len()
@@ -301,7 +535,7 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
         let tag = std.sys.test_poll_tag(p)
         std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
             let .Some(id) = tag else { w.blame("closing a poller twice"); return }
-            w.pollers[id] = (w.pollers[id].0, true)
+            w.pollers[id].closed = true
         }
         p = std.sys.test_poller()
     }
@@ -314,10 +548,10 @@ priv layer Hours(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Clock {
     fn sleep(d: std.time.Duration) { std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if d.ns > 0 { w.now += d.ns.to_u64() } } }
 }
 
-priv fn watch(shore: std.sync.Shared<std.sync.Mutex<World>>, p: std.sys.Poller, fd: i32) {
+priv fn watch(shore: std.sync.Shared<std.sync.Mutex<World>>, p: std.sys.Poller, fd: i32, i: std.sys.Interest) {
     let tag = std.sys.test_poll_tag(p)
     std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
         let .Some(id) = tag else { w.blame("watching with a closed poller"); return }
-        w.pollers[id] = (.Some(fd.to_u64() - FIRST_FD), false)
+        w.pollers[id] = Watch { line: .Some(fd.to_u64() - FIRST_FD), reads: i.contains(.Readable), writes: i.contains(.Writable) }
     }
 }

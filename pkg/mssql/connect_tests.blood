@@ -1,0 +1,248 @@
+/// Opening a connection and what the server hears of it, in memory.
+namespace mssql
+
+test "what a login says" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let ok: Vec<Vec<u8>> = [hello()?, welcome([])?]
+            within<Error>(shore, parrot(ok.clone())?) { connect(plain_settings())?.close() }
+            let plain = login_of(shore, 0)?
+            let first = wire(try tds.Prelogin.read(all_said(shore, 0)[0].body))?
+            assert first.mars == .Some(false) && first.encryption == .Some(.NotSupported) && first.fed_auth_required is .None
+            assert plain.tds_version == tds.TDS_7_4 && plain.type_flags == 0 && plain.packet_size == 8000 && plain.server_name == "localhost" && plain.library_name == "mssql-blood"
+            assert plain.features == [
+                tds.Feature { id: tds.FEATURE_UTF8 }, tds.Feature { id: tds.FEATURE_JSON, data: [1] }, tds.Feature { id: tds.FEATURE_VECTOR, data: [1] },
+                tds.Feature { id: tds.FEATURE_ENHANCED_ROUTING }, tds.Feature { id: tds.FEATURE_SESSION_RECOVERY },
+            ]
+            within<Error>(shore, parrot(move ok)?) {
+                let config = plain_settings()
+                config.read_only = true
+                config.server_name = .Some("behind.the.tunnel")
+                connect(config)?.close()
+            }
+            let other = login_of(shore, 0)?
+            assert other.type_flags == tds.TYPE_READ_ONLY_INTENT && other.server_name == "behind.the.tunnel"
+        }
+    }
+}
+
+test "settings are checked before anything is sent" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let bad = plain_settings()
+            bad.port = 0
+            within<Error>(shore, parrot([])?) {
+                assert refusal(bad) is .Some(.Usage(why)) && why == "the port is 0"
+                match move (try connect_with_token<Error>(Config { host: "", encrypt: .Never }) { _i => std.Redacted.new("t") }) {
+                    .Ok(c) => { c.close(); assert false }
+                    .Err(e) => assert e is .Usage(why) && why == "the host is empty"
+                }
+            }
+            assert std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.dials.len() } == 0
+        }
+    }
+}
+
+test "which encryption both sides can live with" {
+    let cases: Vec<(Encrypt, tds.Encryption, Option<bool>)> = [
+        (.Strict, .Off, .Some(true)), (.Strict, .On, .Some(true)), (.Strict, .NotSupported, .Some(true)), (.Strict, .Required, .Some(true)),
+        (.On, .Off, .None), (.On, .On, .Some(true)), (.On, .NotSupported, .None), (.On, .Required, .Some(true)),
+        (.LoginOnly, .Off, .Some(false)), (.LoginOnly, .On, .Some(true)), (.LoginOnly, .NotSupported, .None), (.LoginOnly, .Required, .Some(true)),
+        (.Never, .Off, .Some(false)), (.Never, .On, .None), (.Never, .NotSupported, .Some(false)), (.Never, .Required, .None),
+    ]
+    for (wanted, answer, whole) in cases {
+        match (try agree(wanted, answer)) {
+            .Ok(b) => assert whole == .Some(b),
+            .Err(e) => assert whole is .None && e is .Protocol(why) && std.text.contains(why, if wanted is .Never { "insists" } else { "does not offer" }),
+        }
+    }
+}
+
+test "the versions of the protocol" {
+    for v in [0x7200_0000u32, 0x7209_0002, 0x730A_0003, 0x730B_0003, 0x7400_0004, 0x74FF_FFFF, 0x0800_0000] { check_version(v)? }
+    for v in [0u32, 0x0700_0000, 0x7100_0001, 0x71FF_FFFF, 0x7500_0000, 0x0800_0001, 0x07FF_FFFF, 0xFFFF_FFFF] { assert (try check_version(v)) is .Err(.Protocol(_)) }
+}
+
+test "the addresses share the time" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let config = plain_settings()
+            config.connect_timeout = std.time.seconds(3)
+            let cases: Vec<(Vec<str>, Vec<u64>, str)> = [
+                (["10.0.0.1", "10.0.0.2", "10.0.0.3"], [1_000_000_001, 1_000_000_000, 1_000_000_000], "timeout"),
+                // Those that refuse at once leave their time to the others.
+                (["127.0.0.2", "10.0.0.1"], [1_500_000_001, 3_000_000_001], "timeout"),
+                (["10.0.0.1", "127.0.0.2"], [1_500_000_001, 1_500_000_000], "refused"),
+                (["", "nonsense"], [], "useless"),
+            ]
+            for (addresses, limits, end) in cases {
+                let w = parrot([])?
+                w.addresses = addresses.clone()
+                within<Error>(shore, move w) {
+                    match refusal(config) {
+                        .Some(.Timeout) => assert end == "timeout",
+                        .Some(.Io(e)) => assert end == "refused" && !(e.kind is .TimedOut),
+                        .Some(.Protocol(_)) => assert end == "useless",
+                        _ => assert false,
+                    }
+                }
+                assert std.sync.Shared.with_mutex<World, Vec<Option<u64>>>(shore) { mut w => w.dials.clone() } == [.Some(n) for n in limits]
+            }
+            // The first that answers is good enough, and zero sets no limit.
+            let w = parrot([hello()?, welcome([])?])?
+            w.addresses = ["127.0.0.2", "127.0.0.1", "10.0.0.1"]
+            config.connect_timeout = std.time.seconds(0)
+            within<Error>(shore, move w) { connect(config)?.close() }
+            assert std.sync.Shared.with_mutex<World, Vec<Option<u64>>>(shore) { mut w => w.dials.clone() } == [.None, .None]
+        }
+    }
+}
+
+priv fn route(port: u16) -> tds.Token { .EnvChange(.Routing { server: "localhost", port, database: .None }) }
+
+test "only the first of two redirects counts" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // The first leads back here, and the second nowhere.
+            within<Error>(shore, parrot([hello()?, welcome([route(FIRST_PORT), route(FIRST_PORT + 9)])?])?) {
+                assert refusal(plain_settings()) is .Some(.Protocol(why)) && std.text.contains(why, "redirected")
+            }
+            assert std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.lines.len() } == MAX_REDIRECTS + 1
+        }
+    }
+}
+
+test "answers to a login that make no sense" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let odd: Vec<Vec<tds.Token>> = [[done(0, 0)], [.LoginAck(tds.LoginAck { tds_version: 0x7100_0001 }), done(0, 0)], [.FedAuthInfo(tds.FedAuthInfo {}), done(0, 0)]]
+            for tokens_of in odd {
+                within<Error>(shore, parrot([hello()?, reply(tokens_of)?])?) { assert refusal(plain_settings()) is .Some(.Protocol(_)) }
+            }
+            // A greeting that goes on for ever, and one in two packets.
+            let endless: Vec<u8> = []
+            let part = framed(filler(0, 60000), false)
+            for _i in 0..20 { endless.append_copy(part) }
+            within<Error>(shore, parrot([move endless])?) { assert refusal(plain_settings()) is .Some(.Protocol(why)) && std.text.contains(why, "does not end") }
+            let out = std.bytes.Bytes.new()
+            asked(try tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.NotSupported) }.write(mut out))?
+            let whole = out.into_vec()
+            let halves = framed(whole[0..9], false)
+            halves.append_copy(framed(whole[9..], true))
+            within<Error>(shore, parrot([move halves, welcome([])?])?) {
+                let c = connect(plain_settings())?
+                defer c.close()
+                assert c.server_version.major == 17
+            }
+        }
+    }
+}
+
+test "access tokens as the server hears them" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let ack = tds.Token.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }])
+            let asks = reply([.FedAuthInfo(tds.FedAuthInfo { sts_url: "https://login", spn: "https://db" }), done(0, 0)])?
+            let secret = std.Redacted.new("t0ken")
+            let echoes: Vec<Option<bool>> = [.None, .Some(false), .Some(true)]
+            for echo in echoes {
+                let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.On), fed_auth_required: echo })?
+                let config = Config { host: "localhost", port: FIRST_PORT, trust: .Pem(std.bytes.of_str(CERT)) }
+                within<Error>(shore, veiled([hi.clone(), asks.clone(), welcome([ack.clone()])?])?) {
+                    connect_with_token<Error>(config) { info => assert info.spn == "https://db"; secret }?.close()
+                }
+                assert wire(try tds.Prelogin.read(all_said(shore, 0)[0].body))?.fed_auth_required == .Some(true)
+                let login = login_of(shore, 0)?
+                assert login.feature(tds.FEATURE_FED_AUTH) == .Some(tds.Feature.token_later(tds.WORKFLOW_INTERACTIVE, echo ?? false)) && login.feature(tds.FEATURE_SESSION_RECOVERY) is .None
+                assert all_said(shore, 0).len() == 3 && all_said(shore, 0)[2].kind is .FedAuthToken
+                // A server that lets us in without a word about the token.
+                within<Error>(shore, veiled([hi.clone(), asks.clone(), welcome([])?])?) {
+                    match move (try connect_with_token<Error>(config) { _i => secret }) {
+                        .Ok(c) => { c.close(); assert false }
+                        .Err(e) => assert e is .Protocol(why) && std.text.contains(why, "ignored")
+                    }
+                }
+                config.access_token = .Some(secret.clone())
+                within<Error>(shore, veiled([hi.clone(), welcome([ack.clone()])?])?) { connect(config)?.close() }
+                assert wire(try tds.Prelogin.read(all_said(shore, 0)[0].body))?.fed_auth_required == .Some(true)
+                assert login_of(shore, 0)?.feature(tds.FEATURE_FED_AUTH) == .Some(asked(try tds.Feature.access_token(secret, echo ?? false))?)
+            }
+        }
+    }
+}
+
+test "TLS for the login, for everything, or from the start" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let long = std.text.repeat("x", 9000)
+            let cases: Vec<(Encrypt, tds.Encryption, Veil, str)> = [
+                (.On, .On, .WrappedHandshake, "TLSv1.2"), (.LoginOnly, .Off, .WrappedHandshake, ""), (.LoginOnly, .On, .WrappedHandshake, "TLSv1.2"), (.Strict, .On, .Handshake, "TLSv1.3"),
+            ]
+            for (encrypt, answer, veil, version) in cases {
+                let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(answer) })?
+                let limits = if encrypt is .Strict { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits {} }
+                let w = masked([move hi, welcome([])?, reply([done(tds.DONE_COUNT, 7)])?], limits, veil)?
+                // This server knows every version, so the client has to choose.
+                w.login_only = version == ""
+                within<Error>(shore, move w) {
+                    let c = connect(settings(FIRST_PORT, encrypt))?
+                    defer c.close()
+                    assert (c.tls_version() ?? "") == version
+                    // Many packets, each in a record of its own.
+                    assert c.batch(long)?.affected == [7]
+                    let protocol: Option<str> = if c.wire.tls is .Some(t) { t.alpn() } else { .None }
+                    assert protocol == (if encrypt is .Strict { Option.Some(tds.TDS_8_ALPN) } else { .None })
+                }
+                assert statements(shore, 0)? == [long.clone()]
+                assert login_of(shore, 0)?.tds_version == (if encrypt is .Strict { tds.TDS_8_0 } else { tds.TDS_7_4 })
+                assert std.sync.Shared.with_mutex<World, bool>(shore) { mut w => w.lines[0].goodbye } == (version != "")
+                // Nor does anything of TLS come after it has ended.
+                assert std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.lines[0].packets.pending() } == 0
+            }
+            // Nothing to prepare without TLS, not even for certificates that make no sense.
+            let config = plain_settings()
+            config.trust = .Pem([1, 2, 3])
+            within<Error>(shore, parrot([hello()?, welcome([])?])?) { connect(config)?.close() }
+        }
+    }
+}
+
+/// Looks up nothing and connects to nobody once it is cancelled.
+priv fn dial_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
+    match move (try dial("localhost", FIRST_PORT + 9, .None)) {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd),
+        .Err(e) => std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.done.push(if e is .Cancelled { "cancelled" } else { e.text() }) }
+    }
+}
+
+test "a cancelled task tries no more addresses" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let work = fork { dial_late(shore) }
+                    work.cancel()
+                }
+            }
+            let (done, dials) = std.sync.Shared.with_mutex<World, (Vec<str>, u64)>(shore) { mut w => (w.done.clone(), w.dials.len()) }
+            assert done == ["cancelled"] && dials == 0
+        }
+    }
+}

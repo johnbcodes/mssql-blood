@@ -208,6 +208,15 @@ test "one way to log in, and a token that looks like one" {
     half.password = std.Redacted.new("secret")
     assert (try check_credentials(half, false)) is .Err(.Usage(_))
     assert (try check_credentials(fine, true)) is .Err(.Usage(_)) && (try check_credentials(settings(1433, .On), true)) is .Err(.Usage(_))
+    // One letter is enough, in either place.
+    for later in [true, false] {
+        for (user, password) in [("x", ""), ("", "x")] {
+            let mixed = token_settings(1433, .On, if later { .None } else { .Some(TOKEN) })
+            mixed.user = user.clone()
+            mixed.password = std.Redacted.new(password.clone())
+            assert (try check_credentials(mixed, later)) is .Err(.Usage(_))
+        }
+    }
     // The token would go out after TLS has ended.
     assert (try check_credentials(token_settings(1433, .LoginOnly, .None), true)) is .Err(.Usage(_))
     for bad in ["", "abc\n", "Bearer abc", "é", "a\tb"] {

@@ -64,6 +64,45 @@ test "both sides agree on a version and a protocol" {
     }
 }
 
+/// What one side reads of what the other has to send.
+priv fn pass(from: Tls, to: Tls) -> Vec<u8> needs { Native } fails { Error } {
+    let (wire, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    from.drain(mut wire)
+    to.feed(wire.view_of())?
+    if !to.read(mut got)? { fail Error { message: "ended early" } }
+    got.into_vec()
+}
+
+test "a peer that is asked for new keys" {
+    provide { Native } {
+        for old in [false, true] {
+            let cc = Config.client(.Anyone, Limits { tls12_only: old })?
+            defer cc.close()
+            let sc = Config.server(identity(), Limits {})?
+            defer sc.close()
+            let c = cc.open("")?
+            defer c.close()
+            let s = sc.open("")?
+            defer s.close()
+            shake(c, s)?
+            s.rekey()?
+            assert pass(s, c)? == []
+            if old {
+                // The refusal does not wait until the client has something to say.
+                let r = try { let _ = pass(c, s)?; "" } catch { Error { message } => message.clone() }
+                assert r == "no renegotiation"
+            } else {
+                // The new keys come with the next data.
+                assert pass(c, s)? == []
+                c.write([3])?
+                assert pass(c, s)? == [3]
+                s.write([4])?
+                assert pass(s, c)? == [4]
+            }
+        }
+    }
+}
+
 test "a client refuses a certificate it should not trust" {
     provide { Native } {
         let refusals: Vec<str> = []
