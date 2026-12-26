@@ -19,6 +19,9 @@ pub struct ResultSet {
     pub error: Option<tds.ServerMessage> = .None,
 }
 
+@derive(Copy, Eq, Show)
+pub enum TransactionChange { Began, RolledBack }
+
 /// The answer to one query. The default is a bare DONE, as for a statement with no result.
 pub struct Response {
     pub sets: Vec<ResultSet> = [],
@@ -32,6 +35,8 @@ pub struct Response {
     pub database: Option<str> = .None,
     /// Reports a change to this language, as SET LANGUAGE does.
     pub language: Option<str> = .None,
+    /// Reports that a transaction began, or that the server rolled one back, as after a deadlock.
+    pub transaction: Option<TransactionChange> = .None,
     /// Reports a change to what a lost session needs to continue.
     pub state: Option<tds.SessionState> = .None,
     /// How long the query runs. An Attention cuts it short.
@@ -180,6 +185,9 @@ priv fn response_tokens(r: Response) -> Vec<u8> fails { tds.Error } {
     let w = tds.TokenWriter.new()
     if r.database is .Some(d) { w.push(.EnvChange(.Database { new: d.clone(), old: "" }))? }
     if r.language is .Some(l) { w.push(.EnvChange(.Language { new: l.clone(), old: "" }))? }
+    if r.transaction is .Some(change) {
+        w.push(.EnvChange(match change { .Began => .BeginTransaction(TRANSACTION), .RolledBack => .RollbackTransaction(TRANSACTION) }))?
+    }
     if r.state is .Some(s) { w.push(.SessionState(s.clone()))? }
     if r.leading_error is .Some(e) {
         w.push(.Error(e.clone()))?

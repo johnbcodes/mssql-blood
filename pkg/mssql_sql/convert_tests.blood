@@ -1,0 +1,82 @@
+/// Values and errors. The live tests compare most of them with what the server makes of them.
+namespace mssql_sql
+
+priv fn shown(v: tds.Value, t: tds.TypeInfo) -> str fails { Failure } { if val_of(v, t)? is .Text(s) { s.clone() } else { "?" } }
+
+test "values that go in" {
+    assert param_of("x", sql.null())? is .None
+    let cases: [(sql.Val, mssql.Param)] = [
+        (sql.bool(true), .bit("x", true)), (sql.int(-5), .bigint("x", -5)), (sql.real(1.5), .float("x", 1.5)), (sql.text("é"), .text("x", "é")), (sql.bytes([1, 2]), .bytes("x", [1, 2])),
+    ]
+    for (v, want) in cases { assert param_of("x", v)? == .Some(want.clone()) }
+    for f in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN] { assert err_of(try param_of("x", sql.real(f))) is .Some(e) && e.error == .Usage && e.text.len > 0 }
+    assert err_of(try param_of("x", sql.ext(.Postgres, 1, false, []))) is .Some(e) && e.error == .Usage && e.text.len > 0
+}
+
+test "values that come out" {
+    let int = tds.TypeInfo.int(4)
+    let same: [(tds.Value, sql.Val)] = [
+        (.Null, .Null), (.Bit(true), .Bool(true)), (.TinyInt(255), .Int(255)), (.SmallInt(-1), .Int(-1)), (.Int(-1), .Int(-1)), (.BigInt(-1), .Int(-1)),
+        (.Real(1.5), .Real(1.5)), (.Float(-2.5), .Real(-2.5)), (.Binary([1, 2]), .Bytes([1, 2])), (.Text(.from_str("é")), .Text("é")),
+        (.Text(.CodePage { bytes: [0xE9], collation: .latin1() }), .Text("é")), (.Xml([0x3C, 0]), .Text("<")), (.Json([0xC3, 0xA9]), .Text("é")),
+        (.Vector(tds.Vector.from_f32s([1.5, -2.0])), .Text("[1.5,-2.0]")), (.Vector(tds.Vector.from_f32s([])), .Text("[]")),
+        (.Decimal(tds.Decimal { negative: true, lo: 1250, precision: 9, scale: 2 }), .Text("-12.50")),
+        (.Money(-9223372036854775808), .Text("-922337203685477.5808")), (.Money(5), .Text("0.0005")), (.Money(0), .Text("0.0000")), (.SmallMoney(-10000), .Text("-1.0000")),
+        (.Variant(Box.new(tds.Variant { info: .time(.TimeN, 2), value: .Time(1_234_567) })), .Text("00:00:00.12")),
+    ]
+    for (v, want) in same { let got = val_of(v, int)?; if got != want { assert "$got" == "$want" } }
+    for bad in [tds.Value.Text(.Utf16([1])), .Text(.Utf8([0xFF])), .Json([0xFF])] { assert err_of(try val_of(bad, int)) is .Some(e) && e.error == .Decode && e.text.len > 0 }
+    let table = tds.Table.of_rows([], 0, [])
+    assert err_of(try val_of(.Table(table), int)) is .Some(e) && e.error == .Decode && e.text.len > 0
+}
+
+test "times as text" {
+    let end = 863_999_999_999u64
+    let cases: [(tds.Value, tds.TypeInfo, str)] = [
+        (.Date(0), .fixed(.DateN), "0001-01-01"), (.Date(738_944), .fixed(.DateN), "2024-02-29"), (.Date(3_652_058), .fixed(.DateN), "9999-12-31"),
+        (.Time(end), .time(.TimeN, 7), "23:59:59.9999999"), (.Time(10_000_001), .time(.TimeN, 1), "00:00:01.0"), (.Time(36_610_000_000), .time(.TimeN, 0), "01:01:01"),
+        (.DateTime2 { days: 738_944, ticks: end }, .time(.DateTime2N, 3), "2024-02-29T23:59:59.999"),
+        (.SmallDateTime { days: 0, minutes: 61 }, .fixed(.SmallDateTime), "1900-01-01T01:01:00"),
+        (.DateTime { days: -53690, ticks: 1 }, .fixed(.DateTime), "1753-01-01T00:00:00.003"), (.DateTime { days: 1, ticks: 25_919_999 }, .fixed(.DateTime), "1900-01-02T23:59:59.997"),
+        (.DateTime { days: 1, ticks: 300 }, .fixed(.DateTime), "1900-01-02T00:00:01.000"),
+        (.DateTimeOffset { days: 738_944, ticks: end, offset: 1 }, .time(.DateTimeOffsetN, 7), "2024-03-01T00:00:59.9999999+00:01"),
+        (.DateTimeOffset { days: 738_945, ticks: 0, offset: -61 }, .time(.DateTimeOffsetN, 0), "2024-02-29T22:59:00-01:01"),
+        (.DateTimeOffset { days: 738_944, ticks: 0, offset: 0 }, .time(.DateTimeOffsetN, 0), "2024-02-29T00:00:00+00:00"),
+    ]
+    for (v, t, want) in cases { let got = shown(v, t)?; assert got == want }
+}
+
+test "every kind of error" {
+    let server: [([(u32, u8, str)], sql.Error)] = [
+        ([(2627, 14, "")], .UniqueViolation), ([(2601, 14, "")], .UniqueViolation), ([(547, 16, "the FOREIGN KEY constraint")], .ForeignKeyViolation),
+        ([(547, 16, "the REFERENCE constraint")], .ForeignKeyViolation), ([(547, 16, "the CHECK constraint")], .Constraint), ([(515, 16, "")], .Constraint),
+        ([(1205, 13, "")], .Busy), ([(1222, 16, "")], .Busy), ([(40501, 20, "")], .Busy), ([(102, 15, "")], .Syntax { at: 0 }), ([(208, 16, "")], .Usage),
+        ([(8152, 16, "")], .Decode), ([(3930, 16, "")], .Transaction), ([(18456, 14, "")], .Connection), ([(50000, 16, "")], .Internal), ([(50000, 19, "")], .Internal), ([(50000, 20, "")], .Connection),
+        // The first that says something.
+        ([(50000, 16, ""), (2627, 14, ""), (208, 16, "")], .UniqueViolation), ([], .Internal),
+    ]
+    for (all, want) in server {
+        let messages = [tds.ServerMessage { number: n, severity: s, message: m.clone() } for (n, s, m) in all]
+        let f = explain(.Server(messages.clone()))
+        assert f.error == want && f.messages == messages
+    }
+    let numbers: [(Vec<u32>, sql.Error)] = [
+        ([2601, 2627], .UniqueViolation),
+        ([515, 550], .Constraint),
+        ([1205, 1222, 3960, 41302, 41305, 41325], .Busy),
+        ([10928, 10929, 40501, 49918, 49919, 49920], .Busy),
+        ([102, 103, 105, 113, 156, 319, 4145], .Syntax { at: 0 }),
+        ([109, 110, 137, 201, 207, 208, 213, 229, 230, 262, 273, 334, 544, 1088, 1785, 2714, 2812, 3701, 3704, 4104, 4902, 8144, 8178, 10738], .Usage),
+        ([220, 232, 241, 242, 244, 245, 248, 2628, 8114, 8115, 8134, 8152, 8169], .Decode),
+        ([3902, 3903, 3930, 3931, 3971, 3998, 6401], .Transaction),
+        ([4060, 18452, 18456, 40197, 40613], .Connection),
+    ]
+    for (all, want) in numbers {
+        for number in all { assert explain(.Server([tds.ServerMessage { number, severity: 16, message: "" }])).error == want }
+    }
+    let others: [(mssql.Error, sql.Error)] = [
+        (.Usage("why"), .Usage), (.Dns(.NotFound { host: "h" }), .Connection), (.Closed, .Connection), (.Lost("why"), .Connection), (.Cancelled, .Connection),
+        (.Timeout, .Timeout), (.Exhausted, .Timeout), (.Protocol("why"), .Internal), (.Busy, .Internal),
+    ]
+    for (e, want) in others { assert explain(e) == Failure { error: want, text: e.text() } }
+}

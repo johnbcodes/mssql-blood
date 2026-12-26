@@ -32,6 +32,9 @@ test "answers without rows" {
         .EnvChange(.Database { new: "shop", old: "" }), .EnvChange(.Language { new: "Deutsch", old: "" }),
         .SessionState(tds.SessionState { sequence: 3, recoverable: true, states: [(9, [1, 2])] }), done(0, 0),
     ]
+    for (change, told) in [(TransactionChange.Began, tds.EnvChange.BeginTransaction(1)), (.RolledBack, .RollbackTransaction(1))] {
+        assert read_back(response_tokens(Response { transaction: .Some(change) })?)? == [.EnvChange(told.clone()), done(0, 0)]
+    }
     // The batch goes on, though it has nothing more to give than a count.
     let half = Response.affected(2)
     half.leading_error = .Some(error_message(1, 16, "first"))

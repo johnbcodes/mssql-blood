@@ -1,0 +1,58 @@
+/// `sql.Db` for SQL Server, so that code written for Blood's `sql` package runs on it.
+///
+///     provide { mssql_sql.Open(mssql.Config { host: "db.example.com", user: "app", password }, .{}) } {
+///         let found = sql"SELECT id, name FROM items WHERE id = $id".query_one<Item>()?
+///     }
+///
+/// `sql` has no name for SQL Server's dialect, so the layers say `Sqlite`, which comes closest.
+/// See `translate.blood` for what they do about the differences, and the README for what is left.
+namespace mssql_sql
+
+/// What only SQL Server offers. Every layer here provides it along with `sql.Db`.
+pub service Mssql {
+    /// Begins a transaction with this isolation level, for `sql.Db.run`, `commit` and `rollback`, or
+    /// `sql.InTx`.
+    fn begin_with(isolation: tds.Isolation) -> u64 fails { sql.Error }
+    /// More about the last failure of any task that uses the same pool, such as the server's words.
+    fn last_failure() -> Option<Failure>
+    /// How many connections are idle and in use, and how that came about.
+    fn stats() -> pool.Stats
+}
+
+priv fn pool_open(move config: mssql.Config, options: mssql.PoolOptions) -> Pool fails { sql.Error } {
+    match move (try Pool.open(move config, options)) { .Ok(p) => move p, .Err(e) => fail explain(e).error }
+}
+
+/// Opens a pool of connections, and closes it in the end.
+pub layer Open(move config: mssql.Config, options: mssql.PoolOptions): sql.Db, Mssql
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    let p: Pool = pool_open(move config, options)?
+    defer pool_close(move p)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(p, tx, kind, s, params)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(p, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_run_script(p, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(p, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(p, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(p, tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { pool_savepoint(p, tx_id, op, seq)? }
+    fn begin_with(isolation: tds.Isolation) -> u64 fails { sql.Error } { pool_begin_with(p, isolation)? }
+    fn last_failure() -> Option<Failure> { p.last_failure() }
+    fn stats() -> pool.Stats { p.stats() }
+}
+
+/// Uses a pool that stays open afterwards.
+pub layer Pooled(p: Pool): sql.Db, Mssql needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(p, tx, kind, s, params)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(p, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_run_script(p, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(p, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(p, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(p, tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { pool_savepoint(p, tx_id, op, seq)? }
+    fn begin_with(isolation: tds.Isolation) -> u64 fails { sql.Error } { pool_begin_with(p, isolation)? }
+    fn last_failure() -> Option<Failure> { p.last_failure() }
+    fn stats() -> pool.Stats { p.stats() }
+}

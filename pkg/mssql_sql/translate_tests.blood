@@ -1,0 +1,126 @@
+/// What becomes of the SQL text.
+namespace mssql_sql
+
+priv fn plain(src: str) -> str fails { Failure } { translate(src, [])?.0 }
+
+priv fn err_of<T, E>(move r: Result<T, E>) -> Option<E> { match move r { .Ok(_) => .None, .Err(e) => .Some(move e) } }
+
+/// Where the translation gives up.
+priv fn wrong_at(src: str) -> Option<u64> {
+    if err_of(try plain(src)) is .Some(f) && f.error is .Syntax { at } && f.text.len > 0 { .Some(at) } else { .None }
+}
+
+test "text without anything to change stays as it is" {
+    for s in [
+        "", "SELECT 1", "SELECT '?', 'it''s ?', \"a\"\"?\", [b]]?] -- ? RETURNING\n/* ? /* ? */ ? */ FROM t - 1 / 2",
+        "SELECT returning FROM t", "INSERT INTO t(returning) VALUES (1)", "UPDATE t SET t.returning = 1", "UPDATE t SET @returning = 1",
+        "SELECT JSON_VALUE(a, '$' RETURNING int) FROM t", "CREATE TABLE t(a TEXT, b INTEGER, c REAL, d BLOB)", "CREATE TABLE IF NOT EXISTS", "é - 1", "x TABLE IF NOT EXISTS t(a TEXT)", "CREATE x IF NOT EXISTS t(a TEXT)",
+        "IF NOT EXISTS (SELECT 1) CREATE TABLE t(a int)", "INSERT INTO t OUTPUT inserted.id VALUES (1)", ")) (",
+    ] { assert plain(s)? == s }
+}
+
+test "text that does not end" {
+    let cases: [(str, u64)] = [("a 'b", 2), ("a 'b''", 2), ("\"", 0), ("[a]]", 0), (" /* /* */", 1), ("/*/", 0), ("a /*", 2), ("/* *", 0), ("'a'' ", 0)]
+    for (s, at) in cases { assert wrong_at(s) == .Some(at) }
+}
+
+priv fn names(params: [mssql.Param]) -> Vec<str> { [p.name.clone() for p in params] }
+
+test "values get names" {
+    let three = [sql.int(1), sql.text("x"), sql.bool(true)]
+    let cases: [(str, str)] = [
+        ("SELECT ?, ?,?", "SELECT @p1, @p2,@p3"), ("SELECT ?3, ?2, ?1", "SELECT @p3, @p2, @p1"), ("a=?1 AND b=?1 OR c=? AND d=?", "a=@p1 AND b=@p1 OR c=@p2 AND d=@p3"),
+        // On from the highest so far.
+        ("?2 ? ?1", "@p2 @p3 @p1"), ("'?' ? /* ? */ ? \"?\" ? -- ?", "'?' @p1 /* ? */ @p2 \"?\" @p3 -- ?"),
+    ]
+    for (from_, to) in cases {
+        let (text, params) = translate(from_, three)?
+        assert text == to && names(params) == ["p1", "p2", "p3"]
+        assert params[0].value == .BigInt(1) && params[1].value == .Text(.from_str("x")) && params[2].value == .Bit(true)
+    }
+    // Between what looks like quotes and comments.
+    assert translate("''?-?/**/? /* / * ? */ - /", three)?.0 == "''@p1-@p2/**/@p3 /* / * ? */ - /"
+    assert translate("'a''' ? 'b''c' ?, ?/* a */", three)?.0 == "'a''' @p1 'b''c' @p2, @p3/* a */"
+    assert translate("/* a */? -- \n? / * ?", three)?.0 == "/* a */@p1 -- \n@p2 / * @p3" && translate("? /? *-- ?\n?", three)?.0 == "@p1 /@p2 *-- ?\n@p3"
+    let ten = Vec.filled<sql.Val>(10, sql.int(1))
+    assert translate("?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?10", ten)?.0 == "@p1 @p2 @p3 @p4 @p5 @p6 @p7 @p8 @p9 @p10"
+    let (text, params) = translate("? ? ?", [sql.int(1), sql.null(), sql.int(2)])?
+    assert text == "@p1 NULL @p3" && names(params) == ["p1", "p3"]
+}
+
+test "values and places have to match" {
+    for bad in ["?", "? ? ?", "?1 ?1", "?0 ? ?", "?3 ?1 ?2", "?99999999999999999999 ? ?", ""] {
+        let f = err_of(try translate(bad, [sql.int(1), sql.int(2)])) ?? { fail sql.Error.NotFound }
+        assert f.error == .Usage && f.messages.is_empty()
+    }
+    assert err_of(try translate("?99999999999999999999", [sql.int(1)])) is .Some(f) && f.error == .Usage
+    assert err_of(try plain("SELECT ?")) is .Some(f) && f.text == "the statement asks for value 1, and there are 0"
+    assert err_of(try translate("? ?1", [sql.int(1), sql.int(2)])) is .Some(f) && f.text == "the statement does not use value 2"
+}
+
+test "the most values" {
+    let marks = "?${std.text.repeat(",?", 2097)}"
+    let values = Vec.filled<sql.Val>(2098, sql.int(1))
+    assert translate(marks, values)?.1.len() == 2098
+    values.push(sql.null())
+    // A NULL is not sent.
+    assert translate("$marks,?", values)?.1.len() == 2098
+    values.push(sql.int(1))
+    assert err_of(try translate("$marks,?,?", values)) is .Some(f) && f.error == .Usage && std.text.contains(f.text, "not 2099")
+}
+
+test "RETURNING becomes OUTPUT" {
+    let cases: [(str, str)] = [
+        ("INSERT INTO t(a) VALUES (1) RETURNING id, \"a b\"", "INSERT INTO t(a) OUTPUT inserted.id, inserted.\"a b\" VALUES (1) "),
+        ("insert into t default values returning *", "insert into t OUTPUT inserted.* default values "),
+        ("INSERT INTO t(a) SELECT a FROM u WHERE a = 1 RETURNING t.id AS x, [dbo].t.*;", "INSERT INTO t(a) OUTPUT inserted.id AS x, inserted.* SELECT a FROM u WHERE a = 1 ;"),
+        ("INSERT INTO t EXEC p RETURNING a", "INSERT INTO t OUTPUT inserted.a EXEC p "), ("INSERT INTO t EXECUTE p RETURNING a", "INSERT INTO t OUTPUT inserted.a EXECUTE p "),
+        ("UPDATE t SET a = (SELECT 1 FROM u WHERE 1 = 1) WHERE b = 2 RETURNING a", "UPDATE t SET a = (SELECT 1 FROM u WHERE 1 = 1) OUTPUT inserted.a WHERE b = 2 "),
+        ("UPDATE t SET a = t.b RETURNING a", "UPDATE t SET a = t.b OUTPUT inserted.a"), ("UPDATE t SET a = 1 RETURNING a", "UPDATE t SET a = 1 OUTPUT inserted.a"),
+        ("UPDATE x SET a = 1 FROM t x WHERE b = 2 RETURNING a", "UPDATE x SET a = 1 OUTPUT inserted.a FROM t x WHERE b = 2 "),
+        ("DELETE FROM t WHERE a = 1 RETURNING a -- all", "DELETE FROM t OUTPUT deleted.a WHERE a = 1  -- all"), ("DELETE FROM t RETURNING a", "DELETE FROM t OUTPUT deleted.a"),
+        ("DELETE x FROM t x RETURNING a", "DELETE x OUTPUT deleted.a FROM t x "), ("DELETE t WHERE a = 1 RETURNING a", "DELETE t OUTPUT deleted.a WHERE a = 1 "),
+        ("WITH c AS (SELECT 1 a) DELETE FROM c RETURNING a", "WITH c AS (SELECT 1 a) DELETE FROM c OUTPUT deleted.a"),
+        // Each statement for itself.
+        ("DELETE FROM t WHERE a = 1; UPDATE t SET a = 1 RETURNING a; SELECT 1", "DELETE FROM t WHERE a = 1; UPDATE t SET a = 1 OUTPUT inserted.a; SELECT 1"),
+        ("DELETE FROM t RETURNING a, z, A, Z, _, x0, x9, x@, x#, x$, À, #x", "DELETE FROM t OUTPUT deleted.a, deleted.z, deleted.A, deleted.Z, deleted._, deleted.x0, deleted.x9, deleted.x@, deleted.x#, deleted.x$, deleted.À, deleted.#x"),
+        ("DELETE FROM t; RETURNING a", "DELETE FROM t; RETURNING a"), ("RETURNING a", "RETURNING a"),
+        ("DELETE FROM t RETURNING a; RETURNING b", "DELETE FROM t OUTPUT deleted.a; RETURNING b"),
+    ]
+    for (from_, to) in cases { assert plain(from_)? == to }
+    let (text, params) = translate("UPDATE t SET a = ? WHERE b = ? RETURNING a", [sql.int(1), sql.int(2)])?
+    assert text == "UPDATE t SET a = @p1 OUTPUT inserted.a WHERE b = @p2 " && params.len() == 2
+}
+
+test "RETURNING with more than columns" {
+    let cases: [(str, u64)] = [
+        ("DELETE FROM t RETURNING", 23), ("DELETE FROM t RETURNING a + 1", 26), ("DELETE FROM t RETURNING 1", 24), ("DELETE FROM t RETURNING a,", 26),
+        ("DELETE FROM t RETURNING f(a)", 25), ("DELETE FROM t RETURNING 'a'", 24), ("DELETE FROM t RETURNING a b", 26), ("DELETE FROM t RETURNING a AS", 26), ("DELETE FROM t RETURNING t.", 26), ("DELETE FROM t RETURNING 1.5", 24),
+        ("DELETE FROM t RETURNING a`", 25), ("DELETE FROM t RETURNING a{", 25), ("DELETE FROM t RETURNING a/", 25), ("DELETE FROM t RETURNING a:", 25), ("DELETE FROM t RETURNING a[b]", 25),
+    ]
+    for (s, at) in cases { assert wrong_at(s) == .Some(at) }
+}
+
+test "tables that may exist" {
+    let cases: [(str, str)] = [
+        ("CREATE TABLE IF NOT EXISTS t (a int)", "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t (a int)"),
+        ("create table if not exists dbo.\"it's\"(a int);", "IF OBJECT_ID(N'dbo.\"it''s\"', N'U') IS NULL CREATE TABLE dbo.\"it's\"(a int);"),
+        ("CREATE TABLE IF NOT EXISTS t(a INTEGER PRIMARY KEY NOT NULL, b REAL, c blob, d TEXT NOT NULL, \"e\" TEXT UNIQUE)",
+            "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(a bigint PRIMARY KEY NOT NULL, b float, c varbinary(max), d nvarchar(max) NOT NULL, \"e\" nvarchar(450) UNIQUE)"),
+        ("CREATE TABLE IF NOT EXISTS t(f TEXT PRIMARY KEY, b TEXT CHECK (b IN ('a', 'UNIQUE')), text int, c TEXT(5))",
+            "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(f nvarchar(450) PRIMARY KEY, b nvarchar(max) CHECK (b IN ('a', 'UNIQUE')), text int, c TEXT(5))"),
+        // One after the other, and nothing outside of them.
+        ("CREATE TABLE IF NOT EXISTS t(a TEXT); CREATE TABLE u(a TEXT); CREATE TABLE IF NOT EXISTS v(a TEXT)",
+            "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(a nvarchar(max)); CREATE TABLE u(a TEXT); IF OBJECT_ID(N'v', N'U') IS NULL CREATE TABLE v(a nvarchar(max))"),
+        ("; CREATE TABLE IF NOT EXISTS a.b.c(a TEXT)", "; IF OBJECT_ID(N'a.b.c', N'U') IS NULL CREATE TABLE a.b.c(a nvarchar(max))"),
+        ("CREATE TABLE IF NOT EXISTS t.u", "IF OBJECT_ID(N't.u', N'U') IS NULL CREATE TABLE t.u"),
+        ("CREATE TABLE IF NOT EXISTS t(a int UNIQUE, b TEXT CHECK (b IN ('a', 'b')) UNIQUE, c TEXT)",
+            "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(a int UNIQUE, b nvarchar(450) CHECK (b IN ('a', 'b')) UNIQUE, c nvarchar(max))"),
+        ("CREATE TABLE IF NOT EXISTS t.", "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t."),
+        ("CREATE TABLE IF NOT EXISTS t(a REAL, UNIQUE (a), b REAL), (c REAL)", "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(a float, UNIQUE (a), b float), (c REAL)"),
+        ("CREATE TABLE IF NOT EXISTS t", "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t"), ("CREATE TABLE IF NOT EXISTS t(a", "IF OBJECT_ID(N't', N'U') IS NULL CREATE TABLE t(a"),
+    ]
+    for (from_, to) in cases { assert plain(from_)? == to && translate_script(from_)? == to }
+}
+
+test "scripts take no values" { assert translate_script("SELECT ?; DELETE FROM t RETURNING a")? == "SELECT ?; DELETE FROM t OUTPUT deleted.a" }

@@ -1,0 +1,294 @@
+/// Connections and transactions, against `mssql_mock`.
+namespace mssql_sql
+
+bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native }
+
+priv fn settings(port: u16) -> mssql.Config {
+    mssql.Config { host: "localhost", port, user: "sa", password: std.Redacted.new("pässword"), encrypt: .Never, timeout: std.time.millis(5000) }
+}
+
+priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// A server that knows `one`, `slow`, `last` before it hangs up, `three` rows changed, `more` than one result, `bad`,
+/// and what `begins` and `ends` a transaction.
+priv fn script() -> mssql_mock.Script fails { tds.Error } {
+    let s = mssql_mock.Script.new()?
+    let one = mssql_mock.Response.rows([tds.Column { info: .int(4), name: "n" }], [[.Int(1)]])
+    s.on("one", one)?
+    one.delay = std.time.millis(300)
+    s.on("slow", one)?
+    let last = mssql_mock.Response.affected(1)
+    last.close = true
+    s.on("last", last)?
+    s.on("three", mssql_mock.Response.affected(3))?
+    let more = mssql_mock.Response.rows([tds.Column { info: .int(4), name: "m" }], [[.Int(1)], [.Int(2)]])
+    more.sets.push(mssql_mock.ResultSet { columns: [tds.Column { info: .int(4), name: "o" }], rows: [[.Int(3)]] })
+    s.on("more", more)?
+    let change = mssql_mock.Response.affected(1)
+    change.transaction = .Some(.Began)
+    s.on("begins", change)?
+    change.transaction = .Some(.RolledBack)
+    s.on("ends", change)?
+    s.on("bad", mssql_mock.Response.error(2627, 14, "already there"))?
+    move s
+}
+
+@inline priv fn with_pool<E>(options: mssql.PoolOptions, body: |std.sync.Mutex<mssql_mock.State>, Pool| -> () fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, mssql.Error, E } {
+    let state = std.sync.Mutex.new(mssql_mock.State.from_script(script()?))
+    defer let_go(move state)
+    scope {
+        let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+        defer mock.cancel()
+        let p = Pool.open(settings(mssql_mock.port_of(state)?), options)?
+        defer p.close()
+        body(state, p)?
+    }
+}
+
+priv fn exec(p: Pool, tx: sql.TxScope, text: str) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    pool_run(p, tx, .Exec, text, [])?
+}
+
+/// Whether the last failure is explained with these words.
+priv fn said_why(p: Pool, words: str) -> bool { if p.last_failure() is .Some(f) { std.text.contains(f.text, words) } else { false } }
+
+test "statements go out with their values" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { state, p =>
+            assert exec(p, .Auto, "three")? == .Exec { changes: 3 }
+            assert state.with { mut s => s.connections[0].calls.is_empty() }
+            let out = pool_run(p, .Auto, .Query, "one ?, ?, ?", [sql.int(5), sql.null(), sql.text("x")])?
+            assert out == .Rows { rows: sql.Rows { columns: ["n"], items: [sql.Record { vals: [sql.int(1)] }] } }
+            let sent = state.with { mut s => [a.value.clone() for a in s.connections[0].calls[0].params] }
+            assert sent == [.Text(.from_str("one @p1, NULL, @p3")), .Text(.from_str("@p1 bigint, @p3 nvarchar(4000)")), .BigInt(5), .Text(.from_str("x"))]
+            // Nothing was sent for these.
+            assert err_of(try pool_run(p, .Auto, .Query, "one", [sql.int(5)])) == .Some(.Usage) && state.with { mut s => s.connections[0].calls.len() } == 1
+            assert p.stats().in_use == 0 && p.stats().idle == 1
+        }?
+    }
+}
+
+test "a transaction keeps its connection" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { state, p =>
+            let id = pool_begin(p, .Immediate)?
+            assert p.stats().in_use == 1
+            let _ = exec(p, .In(id), "three")?
+            // On another connection.
+            let _ = exec(p, .Auto, "three")?
+            assert p.stats().in_use == 1 && state.with { mut s => s.connections.len() } == 2
+            pool_savepoint(p, id, .Save, 1)?
+            pool_savepoint(p, id, .Release, 1)?
+            pool_savepoint(p, id, .Rollback, 1)?
+            assert err_of(try pool_savepoint(p, id, .Save, 0)) == .Some(.Usage) && said_why(p, "count from 1")
+            pool_commit(p, id)?
+            assert p.stats().in_use == 0
+            for gone in [id, 0, id + 1000] {
+                assert err_of(try exec(p, .In(gone), "three")) == .Some(.Transaction) && said_why(p, "no such transaction")
+                assert err_of(try pool_commit(p, gone)) == .Some(.Transaction) && err_of(try pool_rollback(p, gone)) == .Some(.Transaction)
+                assert err_of(try pool_savepoint(p, gone, .Release, 1)) == .Some(.Transaction) && err_of(try pool_run_batch(p, .In(gone), [])) == .Some(.Transaction)
+            }
+            let said = state.with { mut s => s.connections[0].transactions.clone() }
+            assert said == [
+                .Begin(tds.NewTransaction { isolation: .ReadCommitted }), .Save("sp_1"), .Rollback { name: "sp_1", next: .None }, .Commit { name: "", next: .None },
+            ]
+        }?
+    }
+}
+
+test "statements that begin or end transactions" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{ max_size: 2 }) { state, p =>
+            for text in ["begins", "one ?"] {
+                let values: Vec<sql.Val> = if text == "begins" { [] } else { [sql.int(1)] }
+                assert (err_of(try pool_run(p, .Auto, .Exec, text, values)) == .Some(.Transaction)) == (text == "begins")
+            }
+            assert err_of(try pool_run_script(p, "begins")) == .Some(.Transaction) && said_why(p, "began a transaction") && err_of(try pool_run_batch(p, .Auto, [op(.Exec, "begins")])) == .Some(.Transaction)
+            // Those connections are gone.
+            assert p.stats().in_use == 0 && state.with { mut s => s.connections.len() } == 3
+            // The next statement would run on its own.
+            let id = pool_begin(p, .Deferred)?
+            assert exec(p, .In(id), "ends")? == .Exec { changes: 1 } && err_of(try exec(p, .In(id), "three")) == .Some(.Transaction)
+            let id = pool_begin(p, .Deferred)?
+            assert err_of(try pool_run_batch(p, .In(id), [op(.Exec, "ends"), op(.Exec, "last")])) == .Some(.Transaction) && said_why(p, "ended the transaction")
+            assert p.stats().in_use == 0 && p.stats().idle > 0
+            // It is still in there afterwards.
+            let (a, b) = (pool_begin(p, .Deferred)?, pool_begin(p, .ReadOnly)?)
+            pool_savepoint(p, b, .Save, 1)?
+            assert err_of(try exec(p, .In(b), "three")) == .Some(.Usage) && said_why(p, "reading only") && exec(p, .In(a), "three")? == .Exec { changes: 3 }
+            pool_commit(p, b)?
+            pool_commit(p, a)?
+        }?
+    }
+}
+
+test "a statement has one result" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { _state, p =>
+            assert err_of(try pool_run(p, .Auto, .Query, "more", [])) == .Some(.Decode) && p.last_failure() is .Some(f) && std.text.contains(f.text, "2 results")
+            // Nobody asked for them here.
+            assert exec(p, .Auto, "more")? == .Exec { changes: 0 }
+            assert exec(p, .Auto, "nothing")? == .Exec { changes: 0 }
+            assert pool_run(p, .Auto, .Query, "three", [])? == .Rows { rows: sql.Rows { columns: [], items: [] } }
+        }?
+    }
+}
+
+priv fn begun(isolation: tds.Isolation) -> tds.TransactionCommand { .Begin(tds.NewTransaction { isolation }) }
+
+priv fn op(kind: sql.BatchKind, text: str) -> sql.BatchOp { sql.BatchOp { kind, sql: text.clone(), params: [] } }
+
+test "how transactions begin and end" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{ max_size: 1 }) { state, p =>
+            for mode in [sql.TxMode.Deferred, .Exclusive, .ReadOnly] {
+                let id = pool_begin(p, mode)?
+                assert (err_of(try exec(p, .In(id), "three")) is .None) == !(mode is .ReadOnly)
+                assert pool_run(p, .In(id), .Query, "one", [])? is .Rows { .. }
+                pool_commit(p, id)?
+            }
+            pool_rollback(p, pool_begin_with(p, .Snapshot)?)?
+            let back = tds.TransactionCommand.Rollback { name: "", next: .None }
+            let said = state.with { mut s => s.connections[0].transactions.clone() }
+            assert said == [begun(.ReadCommitted), .Commit { name: "", next: .None }, begun(.Serializable), .Commit { name: "", next: .None }, begun(.ReadCommitted), back.clone(), begun(.Snapshot), back.clone()]
+        }?
+    }
+}
+
+test "a lost connection ends its transaction" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{ max_size: 1 }) { _state, p =>
+            let id = pool_begin(p, .Deferred)?
+            assert exec(p, .In(id), "last")? == .Exec { changes: 1 }
+            assert err_of(try exec(p, .In(id), "three")) == .Some(.Connection)
+            assert p.stats().in_use == 0 && err_of(try exec(p, .In(id), "three")) == .Some(.Transaction)
+            for commit in [true, false] {
+                let id = pool_begin(p, .Deferred)?
+                let _ = exec(p, .In(id), "last")?
+                assert err_of(if commit { try pool_commit(p, id) } else { try pool_rollback(p, id) }) == .Some(.Connection)
+                assert p.stats().in_use == 0
+            }
+            // There is room for others.
+            let _ = exec(p, .Auto, "three")?
+        }?
+    }
+}
+
+priv fn two_at_once(p: Pool, id: u64, own: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { sql.Error } {
+    scope {
+        let other = fork { let _ = exec(p, .In(id), "slow")? }
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert err_of(try exec(p, .In(id), "three")) == .Some(.Busy) && err_of(try pool_commit(p, id)) == .Some(.Busy)
+        // Another transaction makes no difference.
+        assert err_of(try exec(p, .In(own), "three")) is .None && err_of(try exec(p, .In(id), "three")) == .Some(.Busy) && said_why(p, "another task")
+        other.join()?
+    }
+}
+
+test "one task at a time uses a transaction" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { _state, p =>
+            let id = pool_begin(p, .Deferred)?
+            let own = pool_begin(p, .Deferred)?
+            two_at_once(p, id, own)?
+            pool_commit(p, own)?
+            let _ = exec(p, .In(id), "three")?
+            pool_commit(p, id)?
+        }?
+    }
+}
+
+test "waiting for a connection ends in time" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{ max_size: 1, wait_timeout: std.time.millis(50) }) { _state, p =>
+            let id = pool_begin(p, .Deferred)?
+            assert err_of(try exec(p, .Auto, "three")) == .Some(.Timeout) && err_of(try pool_begin(p, .Deferred)) == .Some(.Timeout)
+            // The pool can be closed with the transaction open.
+            let _ = exec(p, .In(id), "three")?
+        }?
+    }
+}
+
+test "batches stop at the first failure" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { state, p =>
+            assert pool_run_batch(p, .Auto, [])?.is_empty() && state.with { mut s => s.connections.len() } == 0
+            let out = pool_run_batch(p, .Auto, [op(.Exec, "three"), op(.Query, "one")])?
+            assert out.len() == 2 && out[0] == .Exec { changes: 3 } && out[1] is .Rows { .. }
+            assert err_of(try pool_run_batch(p, .Auto, [op(.Exec, "bad"), op(.Exec, "last")])) == .Some(.UniqueViolation)
+            // So the server did not hang up.
+            let _ = pool_run_batch(p, .Auto, [op(.Exec, "three")])?
+            assert state.with { mut s => s.connections.len() } == 1
+            let id = pool_begin(p, .ReadOnly)?
+            assert pool_run_batch(p, .In(id), [op(.Query, "one")])?.len() == 1 && pool_run_batch(p, .In(id), [])?.is_empty()
+            assert err_of(try pool_run_batch(p, .In(id), [op(.Query, "one"), op(.Returning, "one")])) == .Some(.Usage)
+            pool_rollback(p, id)?
+        }?
+    }
+}
+
+test "the last failure keeps the server's words" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { _state, p =>
+            assert p.last_failure() is .None
+            let id = pool_begin(p, .Deferred)?
+            assert err_of(try exec(p, .In(id), "bad")) == .Some(.UniqueViolation)
+            pool_rollback(p, id)?
+            // What cleans up afterwards does not hide it.
+            assert err_of(try pool_rollback(p, id)) == .Some(.Transaction)
+            let f = p.last_failure() ?? { fail sql.Error.NotFound }
+            assert f.error == .UniqueViolation && f.text == "already there (error 2627)" && f.messages[0].number == 2627
+            assert err_of(try pool_run_script(p, "'")) == .Some(.Syntax { at: 0 }) && p.last_failure() is .Some(f) && f.messages.is_empty()
+        }?
+    }
+}
+
+priv fn every_operation() needs { sql.Db, Mssql } fails { sql.Error } {
+    assert sql.Db.dialect() == .Sqlite && sql.Db.run(.Auto, .Exec, "three", [], 0)? == .Exec { changes: 3 }
+    assert sql.Db.run_batch(.Auto, [op(.Exec, "three")])? == [.Exec { changes: 3 }]
+    assert err_of(try sql.exec_script("bad")) == .Some(.UniqueViolation)
+    assert Mssql.last_failure() is .Some(f) && f.error == .UniqueViolation
+    for commit in [true, false] {
+        let id = if commit { sql.Db.begin(.Deferred)? } else { Mssql.begin_with(.Snapshot)? }
+        assert sql.Db.run(.In(id), .Exec, "three", [], 0)? == .Exec { changes: 3 } && Mssql.stats().in_use == 1
+        assert err_of(try sql.Db.run_savepoint(id, .Save, 0)) == .Some(.Usage)
+        if commit { sql.Db.commit(id)? } else { sql.Db.rollback(id)? }
+        assert Mssql.stats().in_use == 0
+    }
+}
+
+test "both layers" {
+    provide { Machine } {
+        with_pool<sql.Error>(.{}) { state, p =>
+            provide { Pooled(p) } {
+                every_operation()?
+                assert sql.scalar<i64>("one", [])? == 1 && sql.exec("three", [])? == 3 && sql.Db.dialect() == .Sqlite
+                sql.exec_script("three")?
+                sql.tx<()>(|mut tx: sql.Tx| { assert tx.exec(sql"three")? == 3 })?
+                assert err_of(try sql.exec("bad", [])) == .Some(.UniqueViolation)
+                assert Mssql.last_failure() is .Some(_) && Mssql.stats() == p.stats()
+            }
+            // Still open.
+            assert p.stats().idle == 1
+            let port = (try mssql_mock.port_of(state)).ok() ?? { fail sql.Error.NotFound }
+            provide { Open(settings(port), .{}) } {
+                every_operation()?
+                let _left_open = Mssql.begin_with(.Snapshot)?
+                assert sql.scalar<i64>("one", [])? == 1
+            }
+        }?
+    }
+}
+
+priv fn refused(move config: mssql.Config, options: mssql.PoolOptions) -> Option<sql.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+    match move (try pool_open(move config, options)) { .Ok(p) => { p.close(); .None }, .Err(e) => .Some(e) }
+}
+
+test "settings that make no sense" {
+    provide { Machine } {
+        let bad = settings(1)
+        bad.host = ""
+        assert refused(move bad, .{}) == .Some(.Usage) && refused(settings(1), .{ max_size: 0 }) == .Some(.Usage)
+    }
+}

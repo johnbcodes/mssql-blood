@@ -1,0 +1,8 @@
+{
+    "mutate": ["pkg/mssql_sql"],
+    "tests": ["pkg/mssql_sql/convert_tests.blood", "pkg/mssql_sql/pool_tests.blood", "pkg/mssql_sql/translate_tests.blood"],
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "output": "pathogen-report/mssql_sql",
+    "incremental": true,
+    "reporters": ["text", "json"]
+}

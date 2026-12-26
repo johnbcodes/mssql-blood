@@ -558,6 +558,10 @@ test "transactions, with all that may come between" {
     script.settings.transaction_messages = [tds.ServerMessage { number: 1, message: "hm" }]
     let again: Option<tds.NewTransaction> = .Some(tds.NewTransaction {})
     assert ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "", next: .None })?, 0)? == [info.clone(), .EnvChange(.RollbackTransaction(1)), done(0, 0)]
+    // Back to a savepoint, the transaction goes on. Any other name is the transaction's own.
+    let _ = ask(mut s, script, .TransactionManager, transaction_body(.Save("p"))?, 0)?
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "p", next: again.clone() })?, 0)? == [info.clone(), done(0, 0)]
+    assert ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "q", next: .None })?, 0)? == [info.clone(), .EnvChange(.RollbackTransaction(1)), done(0, 0)]
     assert s.changed && ask(mut s, script, .TransactionManager, transaction_body(.Rollback { name: "", next: again.clone() })?, 0)? == [
         info.clone(), .EnvChange(.RollbackTransaction(1)), .EnvChange(.BeginTransaction(2)), done(0, 0),
     ]

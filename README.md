@@ -17,6 +17,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 |---|---|
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
 | `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification |
+| `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/ossl` | TLS through the system's OpenSSL 3 |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
@@ -56,6 +57,30 @@ If the server hung up between two requests, the next request logs in again and t
 - A session with an open transaction, a temporary table, a cursor or a session lock cannot be restored. The request then fails with `Error.Lost` without having been sent.
 - **Values from `sp_set_session_context` are lost without a word**, because the server does not report them. If you use them, for instance for row-level security, set `reconnects` to 0.
 - Connections opened with `connect_with_token` are not restored, since their token is not kept.
+
+### Blood's `sql` package
+
+`mssql_sql` runs code written for Blood's [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package on SQL Server: queries, `@derive(sql.Row)` and `@derive(sql.Table)`, transactions, batches and migrations.
+
+```blood
+provide { mssql_sql.Open(move config, .{ max_size: 20 }) } {
+    let found = sql"SELECT id, name FROM people WHERE id = $id".query_opt<Person>()?
+    let added = sql"INSERT INTO people(name) VALUES($name) RETURNING id, name".returning_one<Person>()?
+}
+```
+
+In your `package.blood`, `mssql_sql` needs `Dep { name: "mssql_sql", allow_ffi: true, caps: [.Clock] }`, and the package itself the capabilities `.Clock` and `.Net`.
+
+`mssql_sql.Pooled` uses a `mssql_sql.Pool` that stays open. Since `sql.Error` only names the kind of error, `mssql_sql.Mssql.last_failure()` has the server's own words.
+
+`sql` does not know SQL Server's dialect, so the adapter says that it is SQLite and translates what SQL Server would not understand: `?`, `RETURNING` with plain column names, and `CREATE TABLE IF NOT EXISTS` together with SQLite's column types, where `INTEGER` becomes `bigint`. Everything else is sent as you wrote it, so write T-SQL: `TOP` instead of `LIMIT`, for example. Some limits remain:
+
+- **A statement takes at most 2098 values, and `VALUES` 1000 rows.** `sql` believes that more will fit, so `insert_many` and `load_many` fail with `Usage` when they have many rows. Use `insert_many_chunked` and `load_many_chunked` with a `max_binds` that keeps to both.
+- `sql.Update.set_default` is refused, because SQLite does not have it.
+- `RETURNING` becomes `OUTPUT`, which SQL Server refuses on tables with triggers.
+- `INTEGER PRIMARY KEY` does not number rows by itself. Use `bigint IDENTITY PRIMARY KEY`.
+- `TxMode.ReadOnly` refuses `exec` and `returning_*`, and always rolls back. A write inside a query call is undone without a word.
+- `decimal`, `money`, dates, times and GUIDs arrive as text. Access tokens work only if they are set in the `Config`.
 
 ### Data classification
 
@@ -120,12 +145,13 @@ This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a pa
 
 ### Mutation testing
 
-[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock` and `pkg/ossl`, each with a settings file of its own.
+[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql` and `pkg/ossl`, each with a settings file of its own.
 
 ```sh
 pathogen                                          # tests every change to tds; allow half an hour or more
 pathogen --config pathogen-mssql.json             # the same for mssql
 pathogen --config pathogen-mssql_mock.json        # and for the mock server, in a few minutes
+pathogen --config pathogen-mssql_sql.json         # for the adapter to sql
 pathogen --config pathogen-ossl.json              # and for TLS, where leaks count too
 pathogen pkg/tds/rpc.blood:60-80                  # only some lines
 pathogen pkg/tds/rpc.blood:67 --accept "REASON"   # the change does no harm, so stop counting it
@@ -165,12 +191,13 @@ These are ordinary tests, so `blood test` runs them. After a failure, `only: "..
 - [x] Connection reset and pooling
 - [x] Automatic reconnect
 - [x] Data classification
+- [x] An adapter for Blood's `sql` package
 - [ ] Named instances
 - [ ] macOS and Windows
 
 **Integration**
 
-- [ ] An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package, so that code written for `sql.Db` runs on SQL Server. Its list of dialects has no SQL Server yet, so this probably needs a change to Blood too.
+- [ ] SQL Server as a dialect of Blood's `sql` package, which needs a change to Blood. Until then the adapter poses as SQLite, with the limits listed above.
 
 **Testing**
 

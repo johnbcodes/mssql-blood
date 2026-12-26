@@ -1,0 +1,305 @@
+/// Turns what `sql` writes into what SQL Server reads.
+///
+/// Only three things change, none of which means anything to SQL Server: `?` for a value, `RETURNING`,
+/// and `CREATE TABLE IF NOT EXISTS` with SQLite's column types. All else is sent as it is.
+namespace mssql_sql
+
+/// A procedure call takes 2100 arguments, and `sp_executesql` needs two of them for itself.
+priv const MAX_VALUES: u64 = 2098
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    /// A keyword, a plain name, a variable or a number.
+    Word,
+    /// `"name"` or `[name]`.
+    Quoted,
+    Literal,
+    /// `?`, or `?2` for the second value.
+    Value(Option<u64>),
+    Symbol(u8),
+}
+
+/// `depth` counts the parentheses around it. A pair has the depth of what surrounds it.
+@derive(Copy, Eq, Show)
+priv struct Token { kind: Kind, start: u64, end: u64, depth: u64 }
+
+/// Puts `text` in place of what stands from `start` to `end`.
+@derive(Eq, Show)
+priv struct Edit { start: u64, end: u64, text: str }
+
+/// The statement with its values, by name. A NULL becomes part of the text, because a parameter
+/// would need a type, and SQL Server converts no single type to all others.
+priv fn translate(src: str, values: [sql.Val]) -> (str, Vec<mssql.Param>) fails { Failure } {
+    let tokens = tokens_of(src)?
+    let edits = rewrites(src, tokens)?
+    let params = place_values(src, tokens, values, mut edits)?
+    (edited(src, move edits), move params)
+}
+
+/// The same for a script, which takes no values.
+priv fn translate_script(src: str) -> str fails { Failure } { edited(src, rewrites(src, tokens_of(src)?)?) }
+
+priv fn rewrites(src: str, tokens: [Token]) -> Vec<Edit> fails { Failure } {
+    let edits: Vec<Edit> = []
+    create_tables(src, tokens, mut edits)
+    move_returning(src, tokens, mut edits)?
+    move edits
+}
+
+priv fn edited(src: str, move edits: Vec<Edit>) -> str {
+    edits.sort_by_key(|e| e.start)
+    let out = ""
+    let at = 0u64
+    for e in edits {
+        out.push(src[at..e.start])
+        out.push(e.text)
+        at = e.end
+    }
+    out.push(src[at..src.len])
+    out
+}
+
+// --- Reading ---
+
+priv fn in_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '@' || b == '#' || b == '$' || b >= 0x80
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn bad_syntax(at: u64, why: str) -> Failure { Failure { error: .Syntax { at }, text: why.clone() } }
+
+/// All but blanks and comments.
+priv fn tokens_of(src: str) -> Vec<Token> fails { Failure } {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let out: Vec<Token> = []
+    let depth = 0u64
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        let next = if i + 1 < n { bytes[i + 1] } else { 0 }
+        let start = i
+        if b <= ' ' {
+            i += 1
+        } else if b == '-' && next == '-' {
+            while i < n && bytes[i] != '\n' { i += 1 }
+        } else if b == '/' && next == '*' {
+            i = comment_end(bytes, i) ?? { fail bad_syntax(start, "a comment does not end") }
+        } else if b == '\'' || b == '"' || b == '[' {
+            i = quote_end(bytes, i, if b == '[' { ']' } else { b }) ?? { fail bad_syntax(start, "a text or a quoted name does not end") }
+            out.push(Token { kind: if b == '\'' { .Literal } else { .Quoted }, start, end: i, depth })
+        } else if in_word(b) {
+            while i < n && in_word(bytes[i]) { i += 1 }
+            out.push(Token { kind: .Word, start, end: i, depth })
+        } else if b == '?' {
+            i += 1
+            while i < n && is_digit(bytes[i]) { i += 1 }
+            let number: Option<u64> = if i == start + 1 { .None } else { .Some(std.text.parse_u64(src[start + 1..i]) ?? 0) }
+            out.push(Token { kind: .Value(number), start, end: i, depth })
+        } else {
+            i += 1
+            if b == ')' && depth > 0 { depth -= 1 }
+            out.push(Token { kind: .Symbol(b), start, end: i, depth })
+            if b == '(' { depth += 1 }
+        }
+    }
+    out
+}
+
+/// Comments nest.
+priv fn comment_end(bytes: [u8], start: u64) -> Option<u64> {
+    let open = 0u64
+    let i = start
+    while i + 1 < bytes.len {
+        if bytes[i] == '/' && bytes[i + 1] == '*' {
+            open += 1
+            i += 2
+        } else if bytes[i] == '*' && bytes[i + 1] == '/' {
+            open -= 1
+            i += 2
+            if open == 0 { return .Some(i) }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Inside, the closing character counts double.
+priv fn quote_end(bytes: [u8], start: u64, close: u8) -> Option<u64> {
+    let i = start + 1
+    while i < bytes.len {
+        if bytes[i] == close {
+            if i + 1 == bytes.len || bytes[i + 1] != close { return .Some(i + 1) }
+            i += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn text_of(src: str, t: Token) -> str { src[t.start..t.end].clone() }
+
+/// Whether token `i` is this keyword, which is given in capitals.
+priv fn is_word(src: str, tokens: [Token], i: u64, word: str) -> bool {
+    // Other kinds carry their quotes or are no letters.
+    i < tokens.len && std.text.eq_ignore_ascii_case(src[tokens[i].start..tokens[i].end], word)
+}
+
+priv fn is_symbol(tokens: [Token], i: u64, b: u8) -> bool { i < tokens.len && tokens[i].kind == .Symbol(b) }
+
+priv fn is_one_of(src: str, tokens: [Token], i: u64, words: [str]) -> bool {
+    for w in words { if is_word(src, tokens, i, w) { return true } }
+    false
+}
+
+// --- Values ---
+
+priv fn place_values(src: str, tokens: [Token], values: [sql.Val], mut edits: Vec<Edit>) -> Vec<mssql.Param> fails { Failure } {
+    let used = Vec.filled<bool>(values.len, false)
+    let next = 1u64
+    for t in tokens {
+        let .Value(number) = t.kind else { continue }
+        // As in `sql.pg`, a plain `?` goes on after the highest number so far.
+        let n = number ?? next
+        if n == 0 || n > values.len { fail usage("the statement asks for value $n, and there are ${values.len}") }
+        next = std.num.max(next, n + 1)
+        used[n - 1] = true
+        edits.push(Edit { start: t.start, end: t.end, text: if values[n - 1].is_null() { "NULL" } else { "@p$n" } })
+    }
+    let params: Vec<mssql.Param> = []
+    for i in 0..values.len {
+        if !used[i] { fail usage("the statement does not use value ${i + 1}") }
+        if param_of("p${i + 1}", values[i])? is .Some(p) { params.push(move p) }
+    }
+    if params.len() > MAX_VALUES {
+        fail usage("SQL Server takes at most $MAX_VALUES values at once, not ${params.len()}. The `_chunked` functions of `sql` can send fewer")
+    }
+    move params
+}
+
+// --- RETURNING ---
+
+/// `RETURNING` ends a statement, and `OUTPUT` stands in its middle.
+priv fn move_returning(src: str, tokens: [Token], mut edits: Vec<Edit>) fails { Failure } {
+    // The table that OUTPUT reads, and where it goes.
+    let rows = ""
+    let verb = 0u64
+    let place: Option<u64> = .None
+    let i = 0u64
+    while i < tokens.len {
+        let t = tokens[i]
+        if t.depth > 0 || (i > 0 && is_symbol(tokens, i - 1, '.')) { i += 1; continue }
+        if is_symbol(tokens, i, ';') {
+            rows = ""
+        } else if is_one_of(src, tokens, i, ["INSERT", "UPDATE", "DELETE"]) {
+            rows = if is_word(src, tokens, i, "DELETE") { "deleted" } else { "inserted" }
+            verb = i
+            place = .None
+        } else if rows.len > 0 && is_word(src, tokens, i, "RETURNING") {
+            let (columns, end) = output_columns(src, tokens, i, rows)?
+            let upto = tokens[end - 1].end
+            match place {
+                .Some(at) => {
+                    edits.push(Edit { start: at, end: at, text: "OUTPUT $columns " })
+                    edits.push(Edit { start: t.start, end: upto, text: "" })
+                }
+                .None => edits.push(Edit { start: t.start, end: upto, text: "OUTPUT $columns" }),
+            }
+            i = end
+            continue
+        } else if place is .None {
+            let here = if is_word(src, tokens, verb, "INSERT") {
+                is_one_of(src, tokens, i, ["VALUES", "SELECT", "DEFAULT", "EXEC", "EXECUTE"])
+            } else {
+                // Not the FROM of DELETE FROM.
+                is_word(src, tokens, i, "WHERE") || (is_word(src, tokens, i, "FROM") && i != verb + 1)
+            }
+            if here { place = .Some(t.start) }
+        }
+        i += 1
+    }
+}
+
+/// The columns after `RETURNING` at `at`, as OUTPUT names them, and the token that follows them.
+priv fn output_columns(src: str, tokens: [Token], at: u64, rows: str) -> (str, u64) fails { Failure } {
+    let out = ""
+    let i = at + 1
+    while true {
+        // The table's name may stand before the column's.
+        while is_name(src, tokens, i) && is_symbol(tokens, i + 1, '.') { i += 2 }
+        if !is_name(src, tokens, i) && !is_symbol(tokens, i, '*') {
+            let where_ = if i < tokens.len { tokens[i].start } else { src.len }
+            fail bad_syntax(where_, "RETURNING becomes OUTPUT, which works here for columns only, not for calculations")
+        }
+        if out.len > 0 { out.push(", ") }
+        out.push("$rows.${text_of(src, tokens[i])}")
+        i += 1
+        if is_word(src, tokens, i, "AS") && is_name(src, tokens, i + 1) {
+            out.push(" AS ${text_of(src, tokens[i + 1])}")
+            i += 2
+        }
+        if !is_symbol(tokens, i, ',') { break }
+        i += 1
+    }
+    if i < tokens.len && !is_symbol(tokens, i, ';') {
+        fail bad_syntax(tokens[i].start, "RETURNING becomes OUTPUT, which works here for columns only, not for calculations")
+    }
+    (out, i)
+}
+
+priv fn is_name(src: str, tokens: [Token], i: u64) -> bool {
+    if i >= tokens.len { return false }
+    tokens[i].kind is .Quoted || (tokens[i].kind is .Word && !is_digit(std.text.byte(src, tokens[i].start)))
+}
+
+// --- CREATE TABLE IF NOT EXISTS ---
+
+/// `sql.migrate` and `create_table_sql` write this. Since SQL Server never does, SQLite's column
+/// types are meant in it: `INTEGER` has 64 bits, and `REAL` is a double.
+priv fn create_tables(src: str, tokens: [Token], mut edits: Vec<Edit>) {
+    let i = 0u64
+    while i + 5 < tokens.len {
+        let found = true
+        let words = ["CREATE", "TABLE", "IF", "NOT", "EXISTS"]
+        for k in 0..words.len { if !is_word(src, tokens, i + k, words[k]) { found = false } }
+        if !found { i += 1; continue }
+        let first = i + 5
+        let last = first
+        while is_symbol(tokens, last + 1, '.') && last + 2 < tokens.len { last += 2 }
+        let name = src[tokens[first].start..tokens[last].end].clone()
+        edits.push(Edit {
+            start: tokens[i].start, end: tokens[first].start,
+            text: "IF OBJECT_ID(N'${std.text.replace(name, "'", "''")}', N'U') IS NULL CREATE TABLE ",
+        })
+        i = last + 1
+        if is_symbol(tokens, i, '(') { i = column_types(src, tokens, i, mut edits) }
+    }
+}
+
+/// Goes through the columns between the parentheses that open at `open`, and says where they end.
+priv fn column_types(src: str, tokens: [Token], open: u64, mut edits: Vec<Edit>) -> u64 {
+    let inner = tokens[open].depth + 1
+    let start = open + 1
+    while start < tokens.len {
+        let end = start
+        while end < tokens.len && tokens[end].depth >= inner && !(tokens[end].depth == inner && is_symbol(tokens, end, ',')) { end += 1 }
+        // The name, then the type.
+        let at = start + 1
+        if !is_symbol(tokens, at + 1, '(') {
+            let indexed = false
+            for k in at..end { if is_one_of(src, tokens, k, ["PRIMARY", "UNIQUE"]) { indexed = true } }
+            let better = if is_word(src, tokens, at, "INTEGER") { "bigint" }
+                else if is_word(src, tokens, at, "REAL") { "float" }
+                else if is_word(src, tokens, at, "BLOB") { "varbinary(max)" }
+                // The most that a key can hold.
+                else if is_word(src, tokens, at, "TEXT") { if indexed { "nvarchar(450)" } else { "nvarchar(max)" } }
+                else { "" }
+            if better.len > 0 { edits.push(Edit { start: tokens[at].start, end: tokens[at].end, text: better }) }
+        }
+        if !is_symbol(tokens, end, ',') { return end }
+        start = end + 1
+    }
+    start
+}

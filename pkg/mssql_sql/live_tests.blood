@@ -1,0 +1,364 @@
+/// Code written for `sql.Db` on a real SQL Server. See `pkg/mssql/live_tests.blood` for how to run them.
+namespace mssql_sql
+
+bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, ossl.Native }
+
+priv fn real(database: str) -> Option<mssql.Config> needs { std.sys.Env } {
+    let .Some(port) = std.sys.Env.var("MSSQL_TEST_PORT") else { return .None }
+    let password = std.sys.Env.var("MSSQL_TEST_PASSWORD") ?? ""
+    .Some(mssql.Config {
+        host: "localhost", port: (std.text.parse_u64(port) ?? 0).to_u16(), user: "sa", password: std.Redacted.new(move password),
+        database: database.clone(), trust: .Pem(std.bytes.of_str(std.sys.Env.var("MSSQL_TEST_CERT") ?? "")), app_name: "live tests",
+    })
+}
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "live_sql_people")
+priv struct Person {
+    pub id: i64,
+    @sql.Table(unique: true) pub email: str,
+    pub height: Option<f64>,
+    pub photo: Option<Vec<u8>>,
+    pub active: bool,
+}
+
+@derive(sql.Patch)
+priv struct PersonPatch {
+    pub email: std.FieldPatch<str> = .Unchanged,
+    pub height: std.FieldPatch<Option<f64>> = .Unchanged,
+}
+
+priv fn drop_table(name: str) needs { sql.Db } { let _ = try sql.exec_script("DROP TABLE IF EXISTS $name") }
+
+/// Makes sure that a test which failed before left nothing.
+priv fn fresh(name: str) needs { sql.Db } fails { sql.Error } { sql.exec_script("DROP TABLE IF EXISTS $name")? }
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM ${sql.ident(table)}".scalar<i64>()? }
+
+@tag("live") test "live: tables, patches and updates" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}) } {
+            fresh("live_sql_people")?
+            defer drop_table("live_sql_people")
+            sql.exec_script(Person.create_table_sql(sql.Db.dialect()))?
+            // Once more does no harm.
+            let _ = sql.exec(Person.create_table_sql(sql.Db.dialect()), [])?
+            let ann = Person { id: 3_000_000_000, email: "ann@例.com", height: .Some(1.7000000000000002), photo: .Some([0, 255]), active: true }
+            let bob = Person { id: 2, email: "bob@example.com", height: .None, photo: .None, active: false }
+            assert Person.insert(ann)? == 1 && Person.insert(bob)? == 1
+            let found: Option<Person> = Person.find(3_000_000_000)?
+            assert found == .Some(ann.clone())
+            let found: Option<Person> = Person.find(2)?
+            assert found == .Some(bob.clone())
+            assert err_of(try Person.insert(bob)) == .Some(.UniqueViolation)
+            assert Mssql.last_failure() is .Some(f) && f.messages[0].number == 2627 && std.text.contains(f.text, "live_sql_people")
+            bob.height = .Some(1.8)
+            assert Person.update(bob)? == 1
+            let back = sql.patch_one<Person, PersonPatch, i64>(2, .{ email: .Set("rob@example.com"), height: .Set(.None) })?
+            assert back == Person { id: 2, email: "rob@example.com", height: .None, photo: .None, active: false }
+            assert sql.patch_one<Person, PersonPatch, i64>(2, .{})? == back
+            assert sql.patch_opt<Person, PersonPatch, i64>(77, .{ email: .Set("x") })? is .None
+            let u = sql.Update.new("live_sql_people")?
+            u.set("active", sql.bool(true))?
+            u.where_eq("id", sql.int(2))?
+            assert u.returning_one<Person>()?.active
+            assert Person.delete(2)? == 1 && Person.delete(2)? == 0 && count("live_sql_people")? == 1
+        }
+    }
+}
+
+/// The first row.
+priv fn vals_of(out: sql.BatchOut) -> Vec<sql.Val> {
+    match out { .Rows { rows } => rows.items[0].vals.clone(), .Exec { .. } => [] }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Item { pub id: i64, pub name: str }
+
+@tag("live") test "live: RETURNING" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}) } {
+            fresh("live_sql_items")?
+            defer drop_table("live_sql_items")
+            sql.exec_script("CREATE TABLE live_sql_items(id bigint IDENTITY PRIMARY KEY, name nvarchar(50) NOT NULL)")?
+            let name = "alpha?"
+            assert sql"INSERT INTO live_sql_items(name) VALUES($name) RETURNING id, name".returning_one<Item>()? == Item { id: 1, name: "alpha?" }
+            let more = sql"INSERT INTO live_sql_items(name) SELECT name + $name FROM live_sql_items RETURNING live_sql_items.id, [name];".returning_all<Item>()?
+            assert more == [Item { id: 2, name: "alpha?alpha?" }]
+            let new_name = "beta"
+            assert sql"UPDATE live_sql_items SET name = $new_name WHERE id = ${2i64} RETURNING *".returning_one<Item>()? == Item { id: 2, name: "beta" }
+            assert sql"UPDATE live_sql_items SET name = $new_name RETURNING id, name".returning_all<Item>()?.len() == 2
+            assert sql"UPDATE i SET name = o.name FROM live_sql_items i JOIN live_sql_items o ON o.id = i.id WHERE i.id = 1 RETURNING i.id, name".returning_one<Item>()?.id == 1
+            // What was there before.
+            assert sql"DELETE FROM live_sql_items WHERE id = ${2i64} RETURNING id, name AS \"name\"".returning_opt<Item>()? == .Some(Item { id: 2, name: "beta" })
+            // Without a result the rows still count.
+            assert sql"DELETE FROM live_sql_items RETURNING id".exec()? == 1 && count("live_sql_items")? == 0
+        }
+    }
+}
+
+@tag("live") test "live: values in both directions" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}) } {
+            let (t, b, n, f, w) = ("日本 'x' ?", true, -9_223_372_036_854_775_808i64, 1.0e-300f64, Option<str>.None)
+            let raw: Vec<u8> = [0, 1, 255]
+            let r = sql.Db.run(.Auto, .Query, "SELECT ?, ?, ?, ?, ?, ?, ?1, LEN(?3 + ?1)", [sql.text(t), sql.bool(b), sql.text("c"), sql.real(f), sql.null(), sql.bytes(raw)], 0)?
+            assert vals_of(r) == [sql.text(t), sql.bool(b), sql.text("c"), sql.real(f), sql.null(), sql.bytes(raw), sql.text(t), sql.int(9)]
+            assert sql"SELECT $n".scalar<i64>()? == n
+            assert sql"SELECT $w".scalar_opt<str>()? is .None
+            assert sql"SELECT COALESCE($w, $t)".scalar<str>()? == t
+            // Longer than any type without `max`.
+            let long = std.text.repeat("ж", 5000)
+            assert sql"SELECT $long".scalar<str>()? == long
+            // As text, and back from it.
+            let same: [(str, str)] = [
+                ("decimal(10, 3)", "-12.500"), ("money", "-922337203685477.5808"), ("smallmoney", "0.0100"), ("date", "0001-01-01"), ("date", "9999-12-31"), ("time(7)", "23:59:59.9999999"),
+                ("time(0)", "01:02:03"), ("datetime2(3)", "2024-02-29T13:14:15.678"), ("datetime2(0)", "2024-02-29T13:14:15"),
+                ("datetime", "1753-01-01T00:00:00.003"), ("datetime", "2024-02-29T23:59:59.997"), ("datetime", "2024-02-29T00:00:01.007"), ("smalldatetime", "2024-02-29T13:14:00"),
+                ("datetimeoffset(2)", "2024-03-01T00:30:00.12+05:30"), ("datetimeoffset(0)", "2024-02-29T23:30:00-03:00"),
+                ("uniqueidentifier", "6f9619ff-8b86-d011-b42d-00c04fc964ff"), ("xml", "<a>é</a>"), ("char(3)", "ab "),
+            ]
+            for (type_, text) in same {
+                assert sql"SELECT CAST($text AS ${sql.unsafe_raw(type_)})".scalar<str>()? == text
+                // The server writes the older types with fewer digits or its own style, so it compares them itself.
+                if type_ != "xml" { assert sql"SELECT COUNT(*) WHERE CAST($text AS ${sql.unsafe_raw(type_)}) = $text".scalar<i64>()? == 1 }
+            }
+            assert sql"SELECT CAST(CAST(${"2024-02-29"} AS date) AS sql_variant)".scalar<str>()? == "2024-02-29"
+            assert sql"SELECT CAST(1.5 AS real)".scalar<f64>()? == 1.5 && sql"SELECT CAST(200 AS tinyint)".scalar<u8>()? == 200
+            // NULL has every type.
+            fresh("live_sql_nulls")?
+            defer drop_table("live_sql_nulls")
+            sql.exec_script("CREATE TABLE live_sql_nulls(a varbinary(5), b date, c uniqueidentifier, d xml, e decimal(5, 2), f bit)")?
+            assert sql"INSERT INTO live_sql_nulls VALUES ($w, $w, $w, $w, $w, $w)".exec()? == 1
+        }
+    }
+}
+
+priv fn add(table: str, id: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"INSERT INTO ${sql.ident(table)} VALUES ($id)".exec()? }
+
+/// The second row of the pair is there already, and only the savepoint is undone.
+priv fn add_twice(table: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.savepoint<()>(|| {
+        let _ = add(table, id)?
+        let _ = add(table, 1)?
+    })?
+}
+
+priv fn add_nested(table: str) needs { sql.Db } fails { sql.Error } {
+    sql.savepoint<()>(|| { let _ = add(table, 5)? })?
+}
+
+@tag("live") test "live: transactions and savepoints" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{ max_size: 2 }) } {
+            let table = "live_sql_tx"
+            fresh(table)?
+            defer drop_table(table)
+            sql.exec_script("CREATE TABLE live_sql_tx(id bigint PRIMARY KEY)")?
+            sql.tx_write<()>(|mut tx: sql.Tx| {
+                assert tx.exec(sql"INSERT INTO live_sql_tx VALUES (1)")? == 1
+                provide { sql.InTx(tx.id()) } {
+                    assert err_of(try add_twice(table, 2)) == .Some(.UniqueViolation)
+                    add_nested(table)?
+                }
+                assert tx.scalar<i64>(sql"SELECT COUNT(*) FROM live_sql_tx")? == 2
+            })?
+            assert count(table)? == 2
+            let failed = try sql.tx<()>(|mut tx: sql.Tx| {
+                let _ = tx.exec(sql"INSERT INTO live_sql_tx VALUES (7)")?
+                fail sql.Error.NotFound
+            })
+            assert err_of(move failed) == .Some(.NotFound) && count(table)? == 2
+            // For reading only, whatever the statement says.
+            let id = sql.Db.begin(.ReadOnly)?
+            assert err_of(try sql.Db.run(.In(id), .Exec, "INSERT INTO live_sql_tx VALUES (8)", [], 0)) == .Some(.Usage)
+            assert err_of(try sql.Db.run(.In(id), .Query, "INSERT INTO live_sql_tx VALUES (8); SELECT 1", [], 0)) is .None
+            sql.Db.commit(id)?
+            assert count(table)? == 2
+            // Isolation levels end with the transaction.
+            let id = Mssql.begin_with(.Serializable)?
+            let level = "SELECT CAST(transaction_isolation_level AS int) FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
+            assert vals_of(sql.Db.run(.In(id), .Query, level, [], 0)?) == [sql.int(4)]
+            sql.Db.rollback(id)?
+            assert sql.scalar<i64>(level, [])? == 2
+            assert err_of(try sql.Db.commit(id)) == .Some(.Transaction)
+            // A transaction that the statement began itself.
+            assert err_of(try sql.exec("BEGIN TRANSACTION; INSERT INTO live_sql_tx VALUES (9)", [])) == .Some(.Transaction)
+            assert count(table)? == 2 && Mssql.stats().in_use == 0
+            // One inside another ends only when both do.
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "BEGIN TRANSACTION; INSERT INTO live_sql_tx VALUES (9)", [], 0)?
+            assert err_of(try sql.Db.commit(id)) == .Some(.Transaction)
+            assert count(table)? == 2 && Mssql.stats().in_use == 0
+            // An error that makes the server give up the whole transaction.
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO live_sql_tx VALUES (10)", [], 0)?
+            assert err_of(try sql.Db.run(.In(id), .Exec, "SET XACT_ABORT ON; INSERT INTO live_sql_tx VALUES (1)", [], 0)) == .Some(.UniqueViolation)
+            assert err_of(try sql.Db.run(.In(id), .Exec, "INSERT INTO live_sql_tx VALUES (11)", [], 0)) == .Some(.Transaction)
+            assert count(table)? == 2 && Mssql.stats().in_use == 0
+        }
+    }
+}
+
+@tag("live") test "live: a deadlock is tried again" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}), std.tasks.PoolTasks } {
+            fresh("live_sql_locks")?
+            defer drop_table("live_sql_locks")
+            sql.exec_script("CREATE TABLE live_sql_locks(id bigint PRIMARY KEY, n int NOT NULL); INSERT INTO live_sql_locks VALUES (1, 0), (2, 0)")?
+            let tries = std.sync.Mutex.new(0u64)
+            let ready = std.sync.Mutex.new(0u64)
+            scope {
+                let other = fork { swap(2, tries, ready) }
+                swap(1, tries, ready)
+                other.join()
+            }
+            let _ = std.sync.Mutex.into_inner(move ready)
+            assert std.sync.Mutex.into_inner(move tries) == 3
+            assert sql"SELECT SUM(n) FROM live_sql_locks".scalar<i64>()? == 4
+        }
+    }
+}
+
+/// Changes both rows, starting with `first`. The first time round, two of these wait for each other.
+priv fn swap(first: i64, tries: std.sync.Mutex<u64>, ready: std.sync.Mutex<u64>) needs { sql.Db, std.sys.Clock } {
+    let done = try sql.tx_retry<()>(3, |mut tx: sql.Tx| -> Result<(), sql.Error> {
+        try {
+            tries.with { mut n => n += 1 }
+            let _ = tx.exec(sql"UPDATE live_sql_locks SET n = n + 1 WHERE id = $first")?
+            ready.with { mut n => n += 1 }
+            while (ready.with { mut n => n }) < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let _ = tx.exec(sql"UPDATE live_sql_locks SET n = n + 1 WHERE id = ${3 - first}")?
+        }
+    })
+    assert done is .Ok(_)
+}
+
+priv fn insert_numbers(all: [i64]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.insert_many<i64>("live_sql_many", ["id"], all, |n: i64, mut row: Vec<sql.Val>| { row.push(sql.int(n)) })?
+}
+
+@tag("live") test "live: batches and many rows" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}) } {
+            fresh("live_sql_many")?
+            defer drop_table("live_sql_many")
+            sql.exec_script("CREATE TABLE live_sql_many(id bigint PRIMARY KEY, name nvarchar(20) NOT NULL)")?
+            let ids: Vec<i64> = [i.to_i64() for i in 0..3000u64]
+            let cols = ["id", "name"]
+            assert sql.insert_many_chunked<i64>("live_sql_many", cols, ids, 2000, |id: i64, mut row: Vec<sql.Val>| { row.push(sql.int(id)); row.push(sql.text("n${id % 3}")) })? == 3000
+            // The most that fits, and one more.
+            let most = [i.to_i64() for i in 0..2098u64]
+            assert sql"SELECT COUNT(*) FROM live_sql_many WHERE id IN ${sql.list(most)}".scalar<i64>()? == 2098
+            most.push(5000)
+            assert err_of(try sql"SELECT COUNT(*) FROM live_sql_many WHERE id IN ${sql.list(most)}".scalar<i64>()) == .Some(.Usage)
+            assert Mssql.last_failure() is .Some(f) && std.text.contains(f.text, "2098") && f.messages.is_empty()
+            // More rows than VALUES takes, though not more values.
+            assert err_of(try insert_numbers([i.to_i64() for i in 0..1001u64])) == .Some(.Usage)
+            assert Mssql.last_failure() is .Some(f) && f.messages[0].number == 10738
+            let groups = sql.load_many_chunked<Item, i64>("live_sql_many", "id", ids, 2000, |r: Item| -> i64 { r.id })?
+            assert groups.len() == 3000
+
+            let b = sql.batch()
+            let changed = b.exec(sql"UPDATE live_sql_many SET name = ${"x"} WHERE id < ${10i64}")
+            let one = b.query_one<Item>(sql"SELECT id, name FROM live_sql_many WHERE id = ${9i64}")
+            let gone = b.returning_all<Item>(sql"DELETE FROM live_sql_many WHERE id >= ${2i64} RETURNING id, name")
+            let out = b.run()?
+            assert out.exec(changed)? == 10 && out.one(one)? == Item { id: 9, name: "x" } && out.rows(gone)?.len() == 2998
+            assert sql.column<str>(sql"SELECT name FROM live_sql_many ORDER BY id")? == ["x", "x"]
+        }
+    }
+}
+
+@tag("live") test "live: the server's errors" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        provide { Open(move config, .{}) } {
+            fresh("live_sql_child")?
+            fresh("live_sql_parent")?
+            defer drop_table("live_sql_parent")
+            defer drop_table("live_sql_child")
+            sql.exec_script("CREATE TABLE live_sql_parent(id int PRIMARY KEY, n int NOT NULL CHECK (n > 0), s nvarchar(2)); CREATE TABLE live_sql_child(id int REFERENCES live_sql_parent(id)); INSERT INTO live_sql_parent VALUES (1, 1, 'a'); INSERT INTO live_sql_child VALUES (1)")?
+            let cases: [(str, sql.Error)] = [
+                ("INSERT INTO live_sql_parent VALUES (1, 1, 'a')", .UniqueViolation), ("INSERT INTO live_sql_child VALUES (2)", .ForeignKeyViolation),
+                ("DELETE FROM live_sql_parent", .ForeignKeyViolation), ("INSERT INTO live_sql_parent VALUES (2, 0, 'a')", .Constraint),
+                ("INSERT INTO live_sql_parent VALUES (2, NULL, 'a')", .Constraint), ("INSERT INTO live_sql_parent VALUES (2, 2, 'abc')", .Decode),
+                ("SELECT 1 / 0", .Decode), ("SELECT CAST('x' AS int)", .Decode), ("SELECT CAST('x' AS date)", .Decode), ("SELECT CAST(300 AS tinyint)", .Decode),
+                ("SELEC 1", .Usage), ("SELECT FROM", .Syntax { at: 0 }), ("SELECT * FROM nowhere_at_all", .Usage), ("SELECT nope FROM live_sql_parent", .Usage),
+                ("CREATE TABLE live_sql_parent(id int)", .Usage), ("SELECT 1 WHERE 1", .Syntax { at: 0 }), ("SELECT 'a", .Syntax { at: 7 }),
+                ("COMMIT", .Transaction), ("RAISERROR('mine', 16, 1)", .Internal),
+            ]
+            for (text, want) in cases {
+                let got = err_of(try sql.exec(text, []))
+                if got != .Some(want) { assert "$text: ${got}" == "$want" }
+            }
+            assert err_of(try sql"SELECT 1 AS a, 2 AS b".scalar<i64>()) == .Some(.Decode)
+            assert err_of(try sql.query_as<Item>("SELECT 1 AS id, 'a' AS name; SELECT 2 AS id, 'b' AS name", [])) == .Some(.Decode)
+        }
+        let .Some(config) = real("no_such_database") else { return }
+        provide { Open(move config, .{}) } {
+            assert err_of(try sql.scalar<i64>("SELECT 1", [])) == .Some(.Connection)
+            assert Mssql.last_failure() is .Some(f) && std.text.contains(f.text, "no_such_database")
+        }
+    }
+}
+
+@tag("live") test "live: triggers and time limits" {
+    provide { Real } {
+        let .Some(config) = real("") else { return }
+        config.timeout = std.time.millis(300)
+        provide { Open(move config, .{}) } {
+            fresh("live_sql_log")?
+            fresh("live_sql_told")?
+            defer drop_table("live_sql_told")
+            defer drop_table("live_sql_log")
+            sql.exec_script("CREATE TABLE live_sql_log(id int); CREATE TABLE live_sql_told(id int)")?
+            let _ = sql.exec("CREATE TRIGGER live_sql_tell ON live_sql_told AFTER INSERT AS INSERT INTO live_sql_log SELECT id FROM inserted CROSS JOIN (VALUES (1), (2), (3)) x(n)", [])?
+            // Not the three rows of the trigger.
+            assert sql.exec("INSERT INTO live_sql_told VALUES (?)", [sql.int(1)])? == 1 && count("live_sql_log")? == 3
+            let id = sql.Db.begin(.Deferred)?
+            assert err_of(try sql.Db.run(.In(id), .Exec, "WAITFOR DELAY '00:00:05'", [], 0)) == .Some(.Timeout)
+            // The transaction lives on.
+            assert sql.Db.run(.In(id), .Exec, "INSERT INTO live_sql_told VALUES (2)", [], 0)? == .Exec { changes: 1 }
+            sql.Db.commit(id)?
+            assert count("live_sql_told")? == 2
+        }
+    }
+}
+
+priv fn migrated(all: [sql.Migration]) -> Result<u64, sql.Error> needs { sql.Db } { try sql.migrate(all) }
+
+@tag("live") test "live: migrations" {
+    provide { Real } {
+        let .Some(admin) = real("") else { return }
+        let c = mssql.connect(admin)?
+        defer c.close()
+        let _ = c.batch("IF DB_ID('mssql_blood_migrations') IS NOT NULL BEGIN ALTER DATABASE mssql_blood_migrations SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE mssql_blood_migrations END")?
+        let _ = c.batch("CREATE DATABASE mssql_blood_migrations")?
+        defer { let _ = try c.batch("ALTER DATABASE mssql_blood_migrations SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE mssql_blood_migrations") }
+        let .Some(config) = real("mssql_blood_migrations") else { return }
+        provide { Open(move config, .{}) } {
+            let all: Vec<sql.Migration> = [
+                sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(id bigint IDENTITY PRIMARY KEY, body nvarchar(max) NOT NULL); CREATE INDEX i ON notes(id);" },
+                // Larger than an `int`, as when versions are dates, and with letters that no code page has.
+                sql.Migration { version: 20_240_229_131_415, name: "日本", up: "INSERT INTO notes(body) VALUES (N'boot'); CREATE VIEW bodies AS SELECT body FROM notes" },
+            ]
+            assert migrated(all) == .Ok(2) && migrated(all) == .Ok(0)
+            assert sql"SELECT body FROM bodies".scalar<str>()? == "boot"
+            assert sql.column<str>(sql"SELECT name FROM schema_migrations ORDER BY version")? == ["notes", "日本"]
+            // One that fails halfway leaves nothing.
+            let worse = all.clone()
+            worse.push(sql.Migration { version: 20_250_101_000_000, name: "bad", up: "CREATE TABLE half(id int); INSERT INTO nowhere VALUES (1)" })
+            assert migrated(worse) == .Err(.Usage)
+            assert sql"SELECT COUNT(*) FROM sys.tables WHERE name = 'half'".scalar<i64>()? == 0
+            all[0].up = "CREATE TABLE other(id int)"
+            assert migrated(all) == .Err(.MigrationMismatch { version: 1 })
+        }
+    }
+}

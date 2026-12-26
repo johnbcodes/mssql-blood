@@ -384,9 +384,11 @@ priv fn transact(mut s: Session, settings: Settings, r: tds.TransactionRequest) 
             tokens.push(.EnvChange(.CommitTransaction(TRANSACTION)))
             (delay, next is .Some(_))
         }
-        .Rollback { next, .. } => {
-            tokens.push(.EnvChange(.RollbackTransaction(TRANSACTION)))
-            (nanos_of(settings.rollback_delay), next is .Some(_))
+        .Rollback { name, next } => {
+            // Back to a savepoint, the transaction goes on.
+            let whole = !s.record.transactions.contains(.Save(name.clone()))
+            if whole { tokens.push(.EnvChange(.RollbackTransaction(TRANSACTION))) }
+            (nanos_of(settings.rollback_delay), whole && next is .Some(_))
         }
         _ => (0, false),
     }

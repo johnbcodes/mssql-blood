@@ -1,0 +1,174 @@
+/// Values and errors on their way between `sql` and `mssql`.
+namespace mssql_sql
+
+/// Why a call failed. `sql.Error` has no room for the server's words.
+@derive(Eq, Show)
+pub struct Failure {
+    pub error: sql.Error,
+    /// A sentence for people.
+    pub text: str,
+    /// What the server said, if it was the server that refused.
+    pub messages: Vec<tds.ServerMessage> = [],
+}
+
+priv fn usage(why: str) -> Failure { Failure { error: .Usage, text: why.clone() } }
+
+// --- To the server ---
+
+/// `None` for NULL.
+priv fn param_of(name: str, v: sql.Val) -> Option<mssql.Param> fails { Failure } {
+    match v {
+        .Null => .None,
+        .Bool(b) => .Some(.bit(name, b)),
+        .Int(i) => .Some(.bigint(name, i)),
+        .Real(f) => {
+            // For those, this gives NaN.
+            if f - f != 0.0 { fail usage("SQL Server has no infinite numbers and no NaN") }
+            .Some(.float(name, f))
+        }
+        .Text(s) => .Some(.text(name, s)),
+        .Bytes(b) => .Some(.bytes(name, b)),
+        .Ext { .. } => fail usage("SQL Server has no values of another database's own types"),
+    }
+}
+
+// --- From the server ---
+
+/// Days from 0001-01-01 to 1900-01-01, and to 1970-01-01.
+priv const DAY_1900: i64 = 693_595
+priv const DAY_1970: i64 = 719_162
+priv const TICKS_PER_SECOND: u64 = 10_000_000
+priv const TICKS_PER_MINUTE: u64 = 600_000_000
+priv const TICKS_PER_DAY: i64 = 864_000_000_000
+
+priv fn rows_of(columns: [tds.Column], rows: [Vec<tds.Value>]) -> sql.Rows fails { Failure } {
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(rows.len)
+    for row in rows {
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(columns.len)
+        for i in 0..columns.len { vals.push(val_of(row[i], columns[i].info)?) }
+        items.push(sql.Record { vals: move vals })
+    }
+    sql.Rows { columns: [c.name.clone() for c in columns], items: move items }
+}
+
+/// Types that `sql` does not know become text, which the server also takes back as that type.
+priv fn val_of(v: tds.Value, t: tds.TypeInfo) -> sql.Val fails { Failure } {
+    match v {
+        .Null => .Null,
+        .Bit(b) => .Bool(b),
+        .TinyInt(n) => .Int(n.to_i64()),
+        .SmallInt(n) => .Int(n.to_i64()),
+        .Int(n) => .Int(n.to_i64()),
+        .BigInt(n) => .Int(n),
+        .Real(f) => .Real(f.to_f64()),
+        .Float(f) => .Real(f),
+        .Decimal(d) => .Text(d.text()),
+        .SmallMoney(n) => .Text(money(n.to_i64())),
+        .Money(n) => .Text(money(n)),
+        .SmallDateTime { days, minutes } => .Text("${date(DAY_1900 + days.to_i64())}T${clock(minutes.to_u64() * TICKS_PER_MINUTE, 0)}"),
+        .DateTime { days, ticks } => {
+            // In 1/300 s, which SQL Server shows and takes as the nearest millisecond.
+            let ms = (ticks.to_u64() * 10 + 1) / 3
+            .Text("${date(DAY_1900 + days.to_i64())}T${clock(ms * 10_000, 3)}")
+        }
+        .Date(days) => .Text(date(days.to_i64())),
+        .Time(ticks) => .Text(clock(ticks, t.scale)),
+        .DateTime2 { days, ticks } => .Text("${date(days.to_i64())}T${clock(ticks, t.scale)}"),
+        .DateTimeOffset { days, ticks, offset } => .Text(local_time(days, ticks, offset, t.scale)),
+        .Guid(id) => .Text(std.text.show(id)),
+        .Text(s) => .Text(decoded(s)?),
+        .Binary(b) => .Bytes(b.clone()),
+        .Xml(b) => .Text(decoded(.Utf16(b.clone()))?),
+        .Json(b) => .Text(decoded(.Utf8(b.clone()))?),
+        .Vector(x) => .Text(vector(x)),
+        .Variant(x) => { let inner = x.view_of(); val_of(inner[0].value, inner[0].info)? },
+        .Table(_) => fail Failure { error: .Decode, text: "a result cannot hold a table" },
+    }
+}
+
+priv fn decoded(t: tds.Text) -> str fails { Failure } {
+    match move (try t.text()) {
+        .Ok(s) => move s,
+        .Err(_) => fail Failure { error: .Decode, text: "a text value is not valid in its own encoding" },
+    }
+}
+
+priv fn money(n: i64) -> str {
+    tds.Decimal { negative: n < 0, lo: n.unsigned_abs(), precision: 19, scale: 4 }.text()
+}
+
+/// Days from 0001-01-01.
+priv fn date(days: i64) -> str { std.text.show(std.time.civil_from_days(days - DAY_1970)) }
+
+priv fn clock(ticks: u64, scale: u8) -> str {
+    let s = ticks / TICKS_PER_SECOND
+    let out = "${padded(s / 3600, 2)}:${padded(s / 60 % 60, 2)}:${padded(s % 60, 2)}"
+    if scale > 0 { out.push("."); out.push(padded(ticks % TICKS_PER_SECOND, 7)[0..scale.to_u64()]) }
+    out
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    "${std.text.repeat("0", width.saturating_sub(digits.len))}$digits"
+}
+
+/// The server sends UTC, and the zone's distance from it in minutes.
+priv fn local_time(days: u32, ticks: u64, offset: i16, scale: u8) -> str {
+    let all = days.to_i64() * TICKS_PER_DAY + ticks.to_i64() + offset.to_i64() * TICKS_PER_MINUTE.to_i64()
+    let day = all.div_floor(TICKS_PER_DAY)
+    let away = offset.to_i64().unsigned_abs()
+    "${date(day)}T${clock((all - day * TICKS_PER_DAY).to_u64(), scale)}${if offset < 0 { "-" } else { "+" }}${padded(away / 60, 2)}:${padded(away % 60, 2)}"
+}
+
+/// As JSON, which is how the server takes it.
+priv fn vector(v: tds.Vector) -> str {
+    let out = "["
+    for x in v.to_f32s() {
+        if out.len > 1 { out.push(",") }
+        out.push(std.text.show(x))
+    }
+    out.push("]")
+    out
+}
+
+// --- Errors ---
+
+priv fn explain(e: mssql.Error) -> Failure {
+    let error: sql.Error = match e {
+        .Usage(_) => .Usage,
+        .Dns(_) | .Io(_) | .Tls(_) | .Closed | .Lost(_) | .Cancelled => .Connection,
+        .Timeout | .Exhausted => .Timeout,
+        .Protocol(_) | .Busy => .Internal,
+        .Server(all) => {
+            let kind: sql.Error = .Internal
+            // Several errors may come at once, and some only say that the others happened.
+            for m in all { if kind is .Internal { kind = kind_of(m) } }
+            kind
+        }
+    }
+    Failure { error, text: e.text(), messages: if e is .Server(all) { all.clone() } else { [] } }
+}
+
+/// Follows `sql.pg`, so that programs find the same error for the same mistake.
+priv fn kind_of(m: tds.ServerMessage) -> sql.Error {
+    match m.number {
+        2601 | 2627 => .UniqueViolation,
+        // The message is all that tells foreign keys and CHECK apart.
+        547 => if std.text.contains(m.message, "FOREIGN KEY") || std.text.contains(m.message, "REFERENCE") { .ForeignKeyViolation } else { .Constraint },
+        // NULL where none may be, and a row that its view would not show.
+        515 | 550 => .Constraint,
+        // Deadlocks, locks that are taken, and changes that others were faster with.
+        1205 | 1222 | 3960 | 41302 | 41305 | 41325 => .Busy,
+        // Azure SQL has too much to do.
+        10928 | 10929 | 40501 | 49918 | 49919 | 49920 => .Busy,
+        102 | 103 | 105 | 113 | 156 | 319 | 4145 => .Syntax { at: 0 },
+        // Unknown or existing names, missing rights, and the like.
+        109 | 110 | 137 | 201 | 207 | 208 | 213 | 229 | 230 | 262 | 273 | 334 | 544 | 1088 | 1785 | 2714 | 2812 | 3701 | 3704 | 4104 | 4902 | 8144 | 8178 | 10738 => .Usage,
+        // Values that do not fit or convert.
+        220 | 232 | 241 | 242 | 244 | 245 | 248 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169 => .Decode,
+        3902 | 3903 | 3930 | 3931 | 3971 | 3998 | 6401 => .Transaction,
+        // Logins, and databases that cannot be opened.
+        4060 | 18452 | 18456 | 40197 | 40613 => .Connection,
+        _ => if m.severity >= 20 { .Connection } else { .Internal },
+    }
+}

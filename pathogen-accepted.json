@@ -369,6 +369,134 @@
       "key": "e100bad092ddd5005fed2d915724c5b7"
     },
     {
+      "file": "pkg/mssql_sql/convert.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if out.len > 1 { out.push(\",\") }",
+      "after": "if out.len > 2 { out.push(\",\") }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "a4a3cafbc5fee622068a76a325acab67"
+    },
+    {
+      "file": "pkg/mssql_sql/convert.blood",
+      "mutator": "IntegerLiteral",
+      "before": "tds.Decimal { negative: n < 0, lo: n.unsigned_abs(), precision: 19, scale: 4 }.text()",
+      "after": "tds.Decimal { negative: n < 0, lo: n.unsigned_abs(), precision: 20, scale: 4 }.text()",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "fe5b7db936e8cd7ec0c5e6d10658f897"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "ConditionalExpression",
+      "before": ".Row(row) => if !(s.kind is .Exec) { rows.push(move row) },",
+      "after": ".Row(row) => if true { rows.push(move row) },",
+      "reason": "a value that nobody looks at in this case, or rows that are thrown away",
+      "key": "2ebcec7c4bd91de19aee0de57c37ebd6"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "BooleanLiteral",
+      "before": "core.on<()>(.Auto, true) { mut c => (try run_one(mut c, s)).map(|move _out| ()) }?",
+      "after": "core.on<()>(.Auto, false) { mut c => (try run_one(mut c, s)).map(|move _out| ()) }?",
+      "reason": "a value that nobody looks at in this case, or rows that are thrown away",
+      "key": "3a6a530512f7419d6683a2967f3bb0f2"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "BooleanLiteral",
+      "before": "return ((try all.idle.swap_remove(i)).ok(), false)",
+      "after": "return ((try all.idle.swap_remove(i)).ok(), true)",
+      "reason": "a value that nobody looks at in this case, or rows that are thrown away",
+      "key": "9a774b6200a1d22bc095df2f0221f027"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "BooleanLiteral",
+      "before": "let .In(id) = scope_ else { return Session { id: 0, read_only: false, lease: told(try core.connections.acquire())? } }",
+      "after": "let .In(id) = scope_ else { return Session { id: 0, read_only: true, lease: told(try core.connections.acquire())? } }",
+      "reason": "a value that nobody looks at in this case, or rows that are thrown away",
+      "key": "e5fe2baa38dd802ee2b065ba9b2ea0e3"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if left_open { fail no_transaction(\"a statement began another transaction inside, so all was rolled back\") }",
+      "after": "if false { fail no_transaction(\"a statement began another transaction inside, so all was rolled back\") }",
+      "reason": "not noticed here: the mock server cannot nest transactions. The live tests do notice",
+      "key": "06252316b3e724bb3f08ac92f79be7d9"
+    },
+    {
+      "file": "pkg/mssql_sql/pool.blood",
+      "mutator": "StringLiteral",
+      "before": "if left_open { fail no_transaction(\"a statement began another transaction inside, so all was rolled back\") }",
+      "after": "if left_open { fail no_transaction(\"\") }",
+      "reason": "not noticed here: the mock server cannot nest transactions. The live tests do notice",
+      "key": "0c8f378ab6a702152c18025fb097c0df"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let next = if i + 1 < n { bytes[i + 1] } else { 0 }",
+      "after": "let next = if i + 1 < n { bytes[i + 1] } else { 1 }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "0c5ac17621858a20ed9e7a582dac8ceb"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if better.len > 0 { edits.push(Edit { start: tokens[at].start, end: tokens[at].end, text: better }) }",
+      "after": "if better.len > 1 { edits.push(Edit { start: tokens[at].start, end: tokens[at].end, text: better }) }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "6bfd243dad02e37e491db066849d8ebe"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "RangeBound",
+      "before": "for k in at..end { if is_one_of(src, tokens, k, [\"PRIMARY\", \"UNIQUE\"]) { indexed = true } }",
+      "after": "for k in at..=end { if is_one_of(src, tokens, k, [\"PRIMARY\", \"UNIQUE\"]) { indexed = true } }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "7b7ea60f4927436c5c9267e68641b871"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let verb = 0u64",
+      "after": "let verb = 1u64",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "ae2c30e3022236fe2c4e2a83cc3ab72c"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "EqualityOperator",
+      "before": "while start < tokens.len {",
+      "after": "while start <= tokens.len {",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "b3f284d832a65d1580037504d9fdde4a"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if t.depth > 0 || (i > 0 && is_symbol(tokens, i - 1, '.')) { i += 1; continue }",
+      "after": "if t.depth > 0 || (i > 1 && is_symbol(tokens, i - 1, '.')) { i += 1; continue }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "cd8609abf92fc519535668e304c7d198"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if out.len > 0 { out.push(\", \") }",
+      "after": "if out.len > 1 { out.push(\", \") }",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "d6b3f00b6a1689be7c07d96c0826bfb0"
+    },
+    {
+      "file": "pkg/mssql_sql/translate.blood",
+      "mutator": "IntegerLiteral",
+      "before": "} else if rows.len > 0 && is_word(src, tokens, i, \"RETURNING\") {",
+      "after": "} else if rows.len > 1 && is_word(src, tokens, i, \"RETURNING\") {",
+      "reason": "gives the same result, or only another position after text that no server takes",
+      "key": "fb8b09f62010851cb35f2c6c0ba43908"
+    },
+    {
       "file": "pkg/ossl/ossl.blood",
       "mutator": "IntegerLiteral",
       "before": "priv const CHUNK: u64 = 16384",
