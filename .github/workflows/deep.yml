@@ -1,0 +1,118 @@
+name: Fuzzing and mutation testing
+
+# Twice a week, because GitHub deletes caches that nobody used for 7 days, and each run builds on the
+# one before. Not on the hour, when GitHub is busy.
+on:
+  schedule:
+    - cron: "23 4 * * 2,5"
+  workflow_dispatch:
+
+permissions: {}
+
+# Two at once would each lose what the other found.
+concurrency:
+  group: deep
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read # to check out
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+        with:
+          sanitizers: true
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz each target for 15 minutes, 4 at a time
+        run: fuzz/run.sh all 900
+        env:
+          JOBS: 4
+      - name: Shrink the corpus
+        if: ${{ !cancelled() }}
+        run: fuzz/run.sh shrink
+      - name: Save the corpus
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ github.run_attempt }}
+          path: |
+            fuzz/artifacts
+            fuzz/build/*.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  mutation:
+    name: Mutation testing of ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read # to check out
+    strategy:
+      fail-fast: false
+      max-parallel: 2 # leaves runners for everything else
+      matrix:
+        # `max` is how many changes to test in a run. The next run goes on with the rest.
+        include:
+          - { package: tds, config: pathogen.json, out: pathogen-report, max: 600 }
+          - { package: mssql, config: pathogen-mssql.json, out: pathogen-report/mssql, max: 400 }
+          - { package: mssql_mock, config: pathogen-mssql_mock.json, out: pathogen-report/mssql_mock, max: 1000 }
+          - { package: mssql_sql, config: pathogen-mssql_sql.json, out: pathogen-report/mssql_sql, max: 1000 }
+          - { package: ossl, config: pathogen-ossl.json, out: pathogen-report/ossl, max: 1000 }
+    env:
+      BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+        with:
+          sanitizers: true
+      - uses: $/.github/actions/setup-pathogen
+      - name: Restore earlier results
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ matrix.out }}/incremental.json
+            .blood/pathogen
+          key: pathogen-${{ matrix.package }}-${{ github.run_id }}
+          restore-keys: pathogen-${{ matrix.package }}-
+      # Stopped by SIGINT, Pathogen keeps its results. -j 2, because some tests use real sockets and the
+      # real clock, and fail by themselves on a busy machine.
+      - name: Test changes that have no result yet
+        env:
+          CONFIG: ${{ matrix.config }}
+          OUT: ${{ matrix.out }}
+          MAX: ${{ matrix.max }}
+        run: |
+          status=0
+          timeout -s INT -k 5m 150m pathogen --config "$CONFIG" --max-mutants "$MAX" --break 100 -j 2 -q -r text -r markdown || status=$?
+          if [ -e "$OUT/mutation.md" ]; then cat "$OUT/mutation.md" >>"$GITHUB_STEP_SUMMARY"; fi
+          if [ "$status" = 124 ]; then echo "::warning::Out of time. The next run goes on from here; or lower max in deep.yml."; exit 0; fi
+          exit "$status"
+      - name: Save the results
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ matrix.out }}/incremental.json
+            .blood/pathogen
+          key: pathogen-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
