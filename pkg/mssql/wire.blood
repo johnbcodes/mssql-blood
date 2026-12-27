@@ -158,9 +158,15 @@ priv fn wire_send(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u6
 /// the id this returns. Only the last part has `end`, and only the first can ask for a reset.
 priv fn wire_send_part(mut w: Wire, kind: tds.PacketType, body: [u8], packet_size: u64, reset: tds.Reset, first: u8, end: bool, deadline: Option<u64>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    let out = std.bytes.Bytes.new()
-    let next = tds.write_packets(mut out, kind, body, packet_size, reset, first, end)
-    wire_put(mut w, out.view_of(), deadline)?
+    let next = if w.secure {
+        let out = std.bytes.Bytes.new()
+        let next = tds.write_packets(mut out, kind, body, packet_size, reset, first, end)
+        wire_encrypt(mut w, out.view_of())?
+        next
+    } else {
+        tds.write_packets(mut w.tx, kind, body, packet_size, reset, first, end)
+    }
+    wire_send_all(mut w, deadline)?
     next
 }
 
@@ -169,12 +175,13 @@ priv fn wire_withdraw(mut w: Wire, kind: tds.PacketType, id: u8, deadline: Optio
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let out = std.bytes.Bytes.new()
     tds.write_withdrawal(mut out, kind, id)
-    wire_put(mut w, out.view_of(), deadline)?
+    if w.secure { wire_encrypt(mut w, out.view_of())? } else { w.tx.push_bytes(out.view_of()) }
+    wire_send_all(mut w, deadline)?
 }
 
-/// Sends whole packets.
-priv fn wire_put(mut w: Wire, all: [u8], deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    if w.secure && w.tls is .Some(t) {
+/// Queues whole packets, encrypted.
+priv fn wire_encrypt(mut w: Wire, all: [u8]) needs { ossl.Native } fails { Error } {
+    if w.tls is .Some(t) {
         // One write per packet: SQL Server hangs up when a TLS record holds parts of two.
         let at: u64 = 0
         while at < all.len() {
@@ -183,10 +190,7 @@ priv fn wire_put(mut w: Wire, all: [u8], deadline: Option<u64>) needs { std.sys.
             at += len
         }
         t.drain(mut w.tx)
-    } else {
-        w.tx.push_bytes(all)
     }
-    wire_send_all(mut w, deadline)?
 }
 
 /// Runs the TLS handshake: straight on the socket for TDS 8.0, or `wrapped` in PRELOGIN packets.

@@ -335,6 +335,17 @@ test "a bulk copy given up half way" {
                 c.cancel()?
                 assert c.batch("x")?.affected == [7] && kinds(shore) == [.SqlBatch, .SqlBatch]
             }?
+            // Behind TLS, taking it back is as secret as the rest.
+            let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.On) })?
+            within<Error>(shore, veiled([move hi, welcome([])?, table_of([number("n")])?, reply([done(0, 0)])?, reply([failure(4002), done(tds.DONE_ERROR, 0)])?, reply([done(tds.DONE_COUNT, 7)])?])?) {
+                let c = connect(settings(FIRST_PORT, .On))?
+                defer c.close()
+                let _ = c.start_bulk("t", .{})?
+                for i in 0..60000 { c.bulk_row([.Int(i.to_i32())])? }
+                c.cancel()?
+                assert c.is_open() && c.batch("x")?.affected == [7]
+                assert kinds(shore) == [.SqlBatch, .SqlBatch, .BulkLoad, .SqlBatch] && [m.withdrawn for m in heard(shore, 0)] == [false, false, true, false]
+            }
         }
     }
 }
