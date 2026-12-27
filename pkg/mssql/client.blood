@@ -503,6 +503,12 @@ priv fn reset_by(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.
 }
 
 priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    ask_afresh(mut c, deadline)?
+    hear_afresh(mut c, deadline)?
+}
+
+/// Asks for a new session. Nothing else can be sent until `hear_afresh` has read the answer.
+priv fn ask_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     open_request(mut c)?
     // The server goes back to these without a word.
     c.database = c.home.database.clone()
@@ -515,6 +521,10 @@ priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sy
     let body = std.bytes.Bytes.new()
     tds.write_sql_batch(mut body, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", c.headers())
     let _ = wire_send_part(mut c.wire, .SqlBatch, body.view_of(), c.packet_size, .Reset, 1, true, deadline)?
+}
+
+/// Reads the answer to `ask_afresh`.
+priv fn hear_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     let confirmed = false
     while !c.last_packet {
         c.take_packet(deadline)?

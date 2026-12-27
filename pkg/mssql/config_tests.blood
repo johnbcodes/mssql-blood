@@ -38,7 +38,7 @@ test "what the defaults are" {
     assert c.connect_timeout.ns == 15_000_000_000 && c.timeout.ns == 30_000_000_000 && c.reconnects == 1 && c.reconnect_wait.ns == 10_000_000_000
     assert c.packet_size == 8000 && !c.read_only && !c.classification && c.database == "" && c.language == "" && c.workstation == ""
     let p = PoolOptions {}
-    assert p.max_size == 10 && p.min_idle == 0 && p.idle_timeout.ns == 300_000_000_000 && p.max_lifetime.ns == 3_600_000_000_000 && p.wait_timeout.ns == 15_000_000_000
+    assert p.max_size == 10 && p.min_idle == 0 && p.idle_timeout.ns == 300_000_000_000 && p.max_lifetime.ns == 3_600_000_000_000 && p.check_after.ns == 30_000_000_000 && p.wait_timeout.ns == 15_000_000_000
 }
 
 test "characters at the edge of what a token may have" {

@@ -66,12 +66,124 @@ test "a pool uses connections again" {
             for _i in 0..5 { ping(p)? }
             let s = p.stats()
             assert seen(state) == 1 && s.idle == 1 && s.in_use == 0 && s.misses == 1 && s.hits == 4
-            // Once for each time but the first.
-            assert state.with { mut s => s.connections[0].resets } == 4
+            // Once for each time it came back. The next user hears that the last is done.
+            p.with<(), Error>() { mut _c => assert state.with { mut s => s.connections[0].resets } == 5 }?
             // What one user changed does not reach the next.
             p.with<(), Error>() { mut c => c.timeout = std.time.millis(1) }?
             p.with<(), Error>() { mut c => assert c.timeout.ns == std.time.millis(5000).ns }?
         }?
+    }
+}
+
+/// Runs `body` with a pool of one. On each connection the server answers in turn with a count (`x`) or a new
+/// session (`r`), and then not at all.
+@inline priv fn pooling<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, answers: str, check_after: std.time.Duration, body: |Pool| -> () fails E)
+    needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { Error, E } {
+    let all: Vec<Vec<u8>> = [hello()?, welcome([])?]
+    for a in std.bytes.of_str(answers) { all.push(if a == 'x' { reply([done(tds.DONE_COUNT, 7)])? } else { reply([.EnvChange(.ConnectionReset), done(0, 0)])? }) }
+    enter_world(shore, parrot(move all)?)
+    {
+        let p = Pool.open(plain_settings(), .{ max_size: 1, check_after })?
+        defer p.close()
+        body(p)?
+    }
+    let (trouble, open) = std.sync.Shared.with_mutex<World, (Option<str>, (u64, u64))>(shore) { mut w => (w.trouble.clone(), left_open(w)) }
+    assert trouble is .None && open == (0, 0)
+}
+
+/// How many milliseconds a request on a connection of the pool takes.
+priv fn timed(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    let began = time_in(shore)
+    assert p.with<Results, Error>() { mut c => c.batch("x")? }?.affected == [7]
+    (time_in(shore) - began) / 1_000_000
+}
+
+priv fn rest(shore: std.sync.Shared<std.sync.Mutex<World>>, ms: u64) { std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.now += ms * 1_000_000 } }
+
+/// For each connection, what it was asked: `r` for a new session, and `x` for anything else.
+priv fn asked_of(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> {
+    let n = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.lines.len() }
+    let all: Vec<str> = []
+    for i in 0..n {
+        let s = ""
+        for m in heard(shore, i) { s.push(if m.reset == .Reset { "r" } else { "x" }) }
+        all.push(move s)
+    }
+    all
+}
+
+test "a session is new before the next user comes" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            pooling<Error>(shore, "xrxrxr", std.time.seconds(30)) { p =>
+                slow_down(shore, 4)
+                // Giving the connection back takes no time.
+                assert timed(p, shore)? == 4 && asked_of(shore) == ["xr"]
+                rest(shore, 4)
+                assert timed(p, shore)? == 4
+                // Whoever comes too soon waits for the rest.
+                rest(shore, 1)
+                assert timed(p, shore)? == 7 && asked_of(shore) == ["xrxrxr"]
+            }?
+        }
+    }
+}
+
+test "connections that were idle for long have to answer" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            pooling<Error>(shore, "xrxrrxr", std.time.seconds(30)) { p =>
+                let _ = timed(p, shore)?
+                rest(shore, 29_999)
+                let _ = timed(p, shore)?
+                assert asked_of(shore) == ["xrxr"]
+                rest(shore, 30_000)
+                let _ = timed(p, shore)?
+                assert asked_of(shore) == ["xrxrrxr"] && p.stats().invalidated == 0
+            }?
+            // Every time.
+            pooling<Error>(shore, "xrrxr", std.time.nanos(0)) { p =>
+                for _i in 0..2 { let _ = timed(p, shore)? }
+                assert asked_of(shore) == ["xrrxr"]
+            }?
+        }
+    }
+}
+
+test "connections that are lost while idle" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            // The server hung up after its answer, which shows at once.
+            pooling<Error>(shore, "xr", std.time.seconds(30)) { p =>
+                let _ = timed(p, shore)?
+                std.sync.Shared.with_mutex<World, ()>(shore) { mut w => w.lines[0].ended = true }
+                assert timed(p, shore)? == 0 && asked_of(shore) == ["xr", "xr"] && p.stats().invalidated == 1
+            }?
+            // It takes nothing any more, which shows as it comes back. Nobody waits for that.
+            pooling<Error>(shore, "xr", std.time.seconds(30)) { p =>
+                let began = time_in(shore)
+                p.with<(), Error>() { mut c => let _ = c.batch("x")?; narrow(shore, 0) }?
+                assert time_in(shore) == began && p.stats().idle == 0 && p.stats().invalidated == 1 && asked_of(shore) == ["x"]
+            }?
+            // The line went dead without a word.
+            pooling<Error>(shore, "xr", std.time.seconds(30)) { p =>
+                let _ = timed(p, shore)?
+                rest(shore, 30_000)
+                assert timed(p, shore)? == 5000 && asked_of(shore) == ["xrr", "xr"] && p.stats().invalidated == 1
+            }?
+            // Too soon for the pool to notice.
+            pooling<Error>(shore, "xr", std.time.seconds(30)) { p =>
+                let _ = timed(p, shore)?
+                assert (try timed(p, shore)) is .Err(.Timeout) && p.stats().idle == 0
+                assert timed(p, shore)? == 0
+            }?
+        }
     }
 }
 

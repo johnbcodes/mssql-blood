@@ -78,6 +78,8 @@ defer pool.close()
 let r = pool.with<mssql.Results, mssql.Error>() { mut c => c.batch("SELECT name FROM people")? }?
 ```
 
+A connection asks for its new session as it comes back, so the next user seldom has to wait for that. Connections that the server closed meanwhile are replaced. One that is lost without a word, as behind some firewalls, only shows when it does not answer: those that were idle for `PoolOptions.check_after`, 30 seconds by default, have to answer before they are used again. Zero has every connection answer, which takes a round trip each time.
+
 ### Lost connections
 
 If the server hung up between two requests, the next request logs in again and the server restores the session: database, language, `SET` options and isolation level. Prepared statements are prepared again. `Config.reconnects` and `Config.reconnect_wait` say how often to try, and zero turns it off.

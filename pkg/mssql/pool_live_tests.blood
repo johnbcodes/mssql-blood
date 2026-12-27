@@ -81,3 +81,22 @@ priv fn own_table(p: Pool, n: i32) -> tds.Value needs { std.sys.Net, std.sys.Dns
         assert p.stats().invalidated == 2 && p.stats().idle == 1
     }
 }
+
+@tag("live") test "live: a pool clears a session as it comes back" {
+    provide { Real } {
+        let .Some(config) = real(.On) else { return }
+        let .Some(other) = real(.On) else { return }
+        let judge = connect(other)?
+        defer judge.close()
+        let p = Pool.open(move config, .{ max_size: 1 })?
+        defer p.close()
+        let fresh = p.with<Results, Error>() { mut c => c.batch(SESSION_SQL)? }?.sets[0].rows.clone()
+        p.with<(), Error>() { mut c =>
+            let _ = c.batch("USE tempdb; CREATE TABLE #left (n int); EXEC sp_set_session_context N'who', N'me'; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; USE master; EXEC sp_getapplock 'blood_pool', 'Exclusive', 'Session'")?
+        }?
+        // Nobody else has to come first for the lock to go.
+        let got = judge.batch("DECLARE @r int; EXEC @r = sp_getapplock 'blood_pool', 'Exclusive', 'Session', 5000; SELECT @r")?
+        assert one(got) is .Int(r) && r >= 0
+        assert p.with<Results, Error>() { mut c => c.batch(SESSION_SQL)? }?.sets[0].rows == fresh && p.stats().misses == 1
+    }
+}

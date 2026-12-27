@@ -1,7 +1,7 @@
 /// A pool of connections that tasks take turns with.
 namespace mssql
 
-/// How long an idle connection gets to show that it still works.
+/// How long a connection gets for a new session, and to show that it still works.
 priv const RESET_NS: u64 = 5_000_000_000
 /// How soon a task that waits for a connection notices that it was cancelled.
 priv const WAIT_SLICE_NS: u64 = 100_000_000
@@ -16,6 +16,10 @@ pub struct PoolOptions {
     /// Connections are not reused beyond this age, so that a pool finds its way to a new server
     /// after a failover. Zero sets no limit.
     pub max_lifetime: std.time.Duration = std.time.seconds(3600),
+    /// Connections that were idle for at least this long have to answer once more before they are used
+    /// again, which takes a round trip. One that is lost without a word in less time fails the first
+    /// request on it. Zero has every connection answer.
+    pub check_after: std.time.Duration = std.time.seconds(30),
     /// How long `acquire` waits for a connection that others use. Zero waits as long as it takes.
     pub wait_timeout: std.time.Duration = std.time.seconds(15),
 }
@@ -26,16 +30,22 @@ pub struct PoolOptions {
 ///     defer pool.close()
 ///     let names = pool.with<Results, Error>() { mut c => c.batch("SELECT name FROM people")? }?
 ///
-/// Each user finds a fresh session, as `Client.reset` leaves it, on a connection that was working
-/// a moment ago. Nothing runs in the background: idle connections past their time are closed as
-/// others are acquired, or by `evict_expired`.
+/// Each user finds a fresh session, as `Client.reset` leaves it. A connection asks for that as it
+/// comes back, so most of the time the next user does not have to wait for it. One that the server
+/// has closed meanwhile is replaced, and `PoolOptions.check_after` is for those that are lost without
+/// a word. Nothing runs in the background: idle connections past their time are closed as others are
+/// acquired, or by `evict_expired`.
 pub struct Pool {
     priv config: Config,
     priv wait: std.time.Duration,
+    priv check_after_ns: u64,
     /// One for each connection that may be in use.
     priv permits: std.sync.Semaphore,
-    priv places: std.sync.Mutex<pool.Pool<Client>>,
+    priv places: std.sync.Mutex<pool.Pool<Idle>>,
 }
+
+/// A connection that nobody uses. It has asked for a new session, and not read the answer.
+priv linear struct Idle { client: Client, since: u64 }
 
 /// A connection on loan. Give it back with `Pool.release` or `Pool.discard`.
 pub linear struct Lease { pub client: Client, priv ticket: pool.LeaseTicket }
@@ -49,13 +59,13 @@ priv enum Place {
 /// An empty pool. Connections are opened as they are needed.
 pub fn Pool.open(move config: Config, options: PoolOptions) -> Pool fails { Error } {
     check_config(config)?
-    let places: pool.Pool<Client> = try {
-        pool.Pool.new<Client>(pool.Config {
+    let places: pool.Pool<Idle> = try {
+        pool.Pool.new<Idle>(pool.Config {
             max_size: options.max_size, min_idle: options.min_idle,
             idle_ttl_ns: span(options.idle_timeout), max_lifetime_ns: span(options.max_lifetime),
         })?
     } catch { _ => fail .Usage("a pool needs room for at least one connection, and for min_idle") }
-    Pool { config: move config, wait: options.wait_timeout, permits: .new(options.max_size), places: std.sync.Mutex.new(move places) }
+    Pool { config: move config, wait: options.wait_timeout, check_after_ns: span(options.check_after), permits: .new(options.max_size), places: std.sync.Mutex.new(move places) }
 }
 
 priv fn span(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
@@ -108,8 +118,9 @@ pub fn Pool.acquire(p: Pool) -> Lease
     body(mut lease.client)?
 }
 
-/// Puts a connection back for others. It is closed instead if it is broken, in the middle of an
-/// answer or a bulk copy, or in a transaction, which the server then rolls back.
+/// Puts a connection back for others, and has the server clear the session without waiting for that.
+/// It is closed instead if it is broken, in the middle of an answer or a bulk copy, or in a
+/// transaction, which the server then rolls back.
 pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
     let sound = lease.client.phase is .Idle && !lease.client.in_transaction()
     hand_back(p, move lease, sound)
@@ -140,7 +151,12 @@ pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, ossl.Native }
     close_all(rest.into_idle())
 }
 
-priv fn close_all(move all: Vec<Client>) needs { std.sys.Net, std.sys.Poll, ossl.Native } { for c in move all { c.close() } }
+priv fn close_all(move all: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, ossl.Native } { for i in move all { close_idle(move i) } }
+
+priv fn close_idle(move i: Idle) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+    let Idle { client, .. } = move i
+    client.close()
+}
 
 /// Waits for one of the permits.
 priv fn wait_turn(p: Pool) needs { std.sys.Clock } fails { Error } {
@@ -164,14 +180,16 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
     while true {
         let now = std.sys.Clock.now()
         let (found, old) = p.places.with { mut s =>
-            let found: Result<pool.AcquireOutcome<Client>, pool.Error> = try s.acquire(now)
+            let found: Result<pool.AcquireOutcome<Idle>, pool.Error> = try s.acquire(now)
             (move found, s.drain_retired())
         }
         close_all(move old)
         match move found {
             .Ok(.Create { ticket }) => return .Vacant(move ticket),
-            .Ok(.Reused { value: c, ticket }) => {
-                match move (try reset_by(mut c, .Some(now.saturating_add(RESET_NS)))) {
+            .Ok(.Reused { value: idle, ticket }) => {
+                let Idle { client: c, since } = move idle
+                let rested = now.saturating_sub(since)
+                match move (try wake(mut c, rested >= p.check_after_ns, .Some(now.saturating_add(RESET_NS)))) {
                     .Ok(_) => {
                         c.timeout = p.config.timeout
                         c.always_encrypted = !p.config.master_keys.is_empty()
@@ -192,6 +210,12 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
     fail .Exhausted
 }
 
+/// Sees that an idle connection has its new session and still works.
+priv fn wake(mut c: Client, check: bool, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    hear_afresh(mut c, deadline)?
+    if check { reset_by(mut c, deadline)? } else if !wire_is_up(mut c.wire) { fail .Closed }
+}
+
 /// Gives up a place that no connection came to fill.
 priv fn vacate(p: Pool, move ticket: pool.LeaseTicket) {
     p.places.with { mut s => s.discard(move ticket) }
@@ -201,7 +225,9 @@ priv fn vacate(p: Pool, move ticket: pool.LeaseTicket) {
 priv fn hand_back(p: Pool, move lease: Lease, sound: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
     let Lease { client, ticket } = move lease
     let now = std.sys.Clock.now()
-    let refused = p.places.with { mut s => s.release_if_healthy(move ticket, move client, sound, now) }
-    if move refused is .Some(c) { c.close() }
+    // A line that cannot take even this at once is no good, so nobody waits for it.
+    let asked = sound && (try ask_afresh(mut client, .Some(now))) is .Ok(_)
+    let refused = p.places.with { mut s => s.release_if_healthy(move ticket, Idle { client: move client, since: now }, asked, now) }
+    if move refused is .Some(i) { close_idle(move i) }
     p.permits.release(1)
 }
