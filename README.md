@@ -289,7 +289,7 @@ This runs the tests with AddressSanitizer, which on Linux also finds leaks, and 
 
 [crip](https://github.com/drj613/crip) makes calls to the network, the name service, the poller and the clock go wrong: connections are refused or cut, reads and writes come up short, an hour goes missing. `pkg/mssql/fault_tests.blood` has scenes for connecting, sessions, time limits, the pool, bulk copy and TLS. Each runs once undisturbed, then once for every failure that crip knows and for every send that never arrives, and all but the TLS scene also for every two failures in a row. The servers are those of `mssql_mock`, but in memory, and note what they really did. The scenes compare that with what the client said: nothing is done twice, what was reported as done is done, `Error.Lost` means not sent, no answer goes to the wrong request, and nothing is left open.
 
-These are ordinary tests, so `blood test` runs them. After a failure, `only: "..."` in the options of `crip.assault` runs just the attack that the report names. OpenSSL itself is not made to fail.
+These are ordinary tests, so `blood test` runs them. The scene for the pool is shared out over eight tests, because it takes by far the most runs. After a failure, `only: "..."` in the options of `crip.assault` runs just the attack that the report names. OpenSSL itself is not made to fail.
 
 ## TODO
 

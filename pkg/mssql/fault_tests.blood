@@ -347,28 +347,106 @@ priv fn share(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<
     first([move wrong, compare(shore, all)])
 }
 
-// Tens of thousands of runs, which GitHub's machines do not finish in the usual 30 seconds.
-@timeout(ms: 180_000) test "a pool, whatever fails" {
-    let there = workshop()?
-    provide { crip.Plot.Live, ossl.Native } {
-        let shore = world([move there])
-        defer sink(move shore)
-        provide { Sea(shore), Lookout(shore), Hours(shore) } {
-            crip.assault("pool", .{ depth: 2, max_runs: 50_000 }) {
-                start_over(shore)
-                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } {
-                    match move (try Pool.open(attacked_settings(), .{ max_size: 2, wait_timeout: std.time.seconds(0) })) {
-                        .Err(e) => .Some(e.text()),
-                        .Ok(p) => {
-                            let broke = share(p, shore)
-                            // Traps if a lease was not given back.
-                            p.close()
-                            first([move broke, untidy(shore)])
-                        }
-                    }
-                }
-            }.assert_survived()
+/// `crip.assault` with `depth: 2` as one of `PARTS` tests that can run side by side. Each makes all the
+/// runs with one failure, but only goes on to a second after its share of them. Together they try
+/// every two failures that `crip.assault` would.
+priv fn assault_part(name: str, part: u64, options: crip.Options, scene: () -> Option<str>) -> crip.Report needs { crip.Plot } {
+    let shallow = options.clone()
+    shallow.depth = 1
+    let siege = crip.Siege.new(name, options)
+    let singles = 0u64
+    while siege.next() is .Some(plan) {
+        crip.Plot.begin(plan, options.max_calls)
+        let broke = scene()
+        let others = plan.len() == 1 && singles % PARTS != part
+        if plan.len() == 1 { singles += 1 }
+        siege.learn(if others { shallow } else { options }, plan, broke, crip.Plot.calls())
+    }
+    crip.Plot.truce()
+    siege.finish()
+}
+
+priv const PARTS: u64 = 8
+
+priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot, std.test.Asserts } {
+    assault_part("pool", part, .{ depth: 2, max_runs: 50_000 }) {
+        start_over(shore)
+        match move (try Pool.open(attacked_settings(), .{ max_size: 2, wait_timeout: std.time.seconds(0) })) {
+            .Err(e) => .Some(e.text()),
+            .Ok(p) => {
+                let broke = share(p, shore)
+                // Traps if a lease was not given back.
+                p.close()
+                first([move broke, untidy(shore)])
+            }
         }
+    }.assert_survived()
+}
+
+// Over 32,000 runs in all, so they are shared out. Slow machines may still need more than the usual 30
+// seconds for a part. The layers have to be provided in the tests themselves.
+@timeout(ms: 180_000) test "a pool, whatever fails, part 1 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 0) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 2 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 1) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 3 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 2) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 4 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 3) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 5 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 4) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 6 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 5) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 7 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 6) } }
+    }
+}
+
+@timeout(ms: 180_000) test "a pool, whatever fails, part 8 of 8" {
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = world([workshop()?])
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 7) } }
     }
 }
 
