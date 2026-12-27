@@ -249,6 +249,10 @@ test "results are decrypted" {
             c.start_batch("damaged")?
             assert c.next()? is .Some(.Columns(_)) && c.next()? is .Some(.Row(row)) && row[1] == .Int(10)
             assert (try c.next()) is .Err(.Encryption(_)) && c.is_open()
+            let same: Vec<tds.Value> = []
+            c.start_batch("damaged")?
+            assert !c.next_row(mut same)? && c.next()? is .Some(.Columns(_)) && c.next_row(mut same)? && same == [.Int(1), .Int(10)]
+            assert (try c.next_row(mut same)) is .Err(.Encryption(_)) && same.is_empty() && c.is_open()
             // Skipping them needs no key.
             c.start_batch("locked")?
             c.cancel()?

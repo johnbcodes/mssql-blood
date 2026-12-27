@@ -28,10 +28,13 @@ priv struct Home { database: str = "", language: str = "", collation: tds.Collat
 ///     for row in r.sets[0].rows { .. }
 ///
 /// `batch`, `query` and `call` collect the whole answer. `start_batch`, `start_query` and
-/// `start_call` leave it on the wire, for `next` to read piece by piece.
+/// `start_call` leave it on the wire, for `next` to read piece by piece, or `next_row` with less work
+/// for each row.
 pub linear struct Client {
     priv wire: Wire,
     priv tokens: tds.TokenReader,
+    /// What `next_row` found instead of a row. `next` returns it before it reads on.
+    priv held: Option<Item> = .None,
     priv phase: Phase = .Opening,
     /// The packets of the current answer have all arrived.
     priv last_packet: bool = false,
@@ -245,6 +248,7 @@ priv fn Client.interrupt(mut c: Client, half: Option<u8>) needs { std.sys.Net, s
 
 priv fn Client.finish(mut c: Client) {
     c.phase = .Idle
+    c.held = .None
     c.errors = []
     c.failed = false
 }
@@ -301,7 +305,39 @@ priv fn Client.spend(mut c: Client, began: u64) needs { std.sys.Clock } {
 /// asked for. If statements failed, the answer ends with `Server` instead of `None`.
 pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     match c.phase { .Idle => return .None, .Answering => {}, .Loading => fail .Busy, .Opening | .Broken => fail .Closed }
+    if std.mem.replace(mut c.held, .None) is .Some(item) { return .Some(move item) }
     match move (try c.read_item()) { .Ok(item) => move item, .Err(e) => fail c.settle(move e) }
+}
+
+/// Reads the next row into `row`, which can be the same for all of them. This takes less than half of
+/// the work that `next` puts into a row, not counting the network. False if something else comes next,
+/// or nothing; `row` is empty then, and `next` says what it is.
+///
+///     c.start_batch("SELECT id, name FROM people")?
+///     let row: Vec<tds.Value> = []
+///     while true {
+///         while c.next_row(mut row)? { .. }
+///         match c.next()? { .Some(.Columns(columns)) => { .. } .Some(_) => {} .None => break }
+///     }
+///
+/// It fails as `next` does. An answer with failed statements may do so in either of them.
+pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    row.clear()
+    match c.phase { .Idle => return false, .Answering => {}, .Loading => fail .Busy, .Opening | .Broken => fail .Closed }
+    if c.held is .Some(_) { return false }
+    match (try c.read_row(mut row)) { .Ok(found) => found, .Err(e) => { row.clear(); fail c.settle(move e) } }
+}
+
+priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    while !wire(try c.tokens.next_row(mut row))? {
+        if wire(try c.tokens.next())? is .Some(t) {
+            let shown = reveal(mut c, move t)?
+            c.held = absorb(mut c, move shown)?
+            if c.held is .Some(_) { return false }
+        } else if !c.read_on()? { return false }
+    }
+    reveal_row(c, mut row)?
+    true
 }
 
 priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
@@ -310,7 +346,14 @@ priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std
             let shown = reveal(mut c, move t)?
             if absorb(mut c, move shown)? is .Some(item) { return .Some(move item) }
         }
-        if c.last_packet { break }
+        if !c.read_on()? { break }
+    }
+    .None
+}
+
+/// Waits for more of the answer, once all that is here has been read. False if there is no more.
+priv fn Client.read_on(mut c: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    if !c.last_packet {
         let began = std.sys.Clock.now()
         let got: Result<(), Error> = try c.take_packet(c.due(began))
         c.spend(began)
@@ -320,13 +363,14 @@ priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std
             c.phase = .Broken
             fail .Server(std.mem.take(mut c.errors))
         }
+        return true
     }
     wire(try c.tokens.finish())?
     let errors = std.mem.take(mut c.errors)
     let failed = c.failed
     c.finish()
     if failed || !errors.is_empty() { forget_description(mut c); fail .Server(move errors) }
-    .None
+    false
 }
 
 /// Gives up on the rest of an answer, or on a bulk copy, so the connection can be used again. A

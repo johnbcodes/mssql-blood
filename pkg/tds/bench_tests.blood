@@ -76,6 +76,35 @@ priv fn read_answer(bytes: [u8]) -> u64 fails { Error } {
     count
 }
 
+/// The same with a single row that all rows go into in turn.
+priv fn read_answer_reusing(bytes: [u8]) -> u64 fails { Error } {
+    let t = TokenReader.new()
+    let count = 0u64
+    let row: Vec<Value> = []
+    let room = DEFAULT_PACKET_SIZE - HEADER_LEN
+    loop (at: u64 = 0) {
+        if at == bytes.len() { break }
+        let end = std.num.min(at + room, bytes.len())
+        t.push(bytes[at..end])
+        while true {
+            while t.next_row(mut row)? { count += 1 }
+            if t.next()? is .None { break }
+            count += 1
+        }
+        continue(end)
+    }
+    t.finish()?
+    count
+}
+
+priv fn measure_reusing(mut b: std.perf.Bencher, move made: Result<Vec<u8>, Error>) -> u64 fails { Error } {
+    let bytes = made?
+    b.set_bytes_per_iter(bytes.len())
+    let last = 0u64
+    while b.step() { last = read_answer_reusing(bytes)?.black_box() }
+    last
+}
+
 priv fn measure_reading(mut b: std.perf.Bencher, move made: Result<Vec<u8>, Error>) -> u64 fails { Error } {
     let bytes = made?
     b.set_bytes_per_iter(bytes.len())
@@ -103,6 +132,16 @@ pub fn bench_read_numbers(mut b: std.perf.Bencher) -> u64 {
 /// 100 rows of three short texts, which stay as the server sent them.
 pub fn bench_read_text(mut b: std.perf.Bencher) -> u64 {
     sound(try measure_reading(mut b, try whole_answer(text_columns(), text_row)))
+}
+
+/// The rows of `bench_read_numbers`, one after another in the same place.
+pub fn bench_reuse_row_numbers(mut b: std.perf.Bencher) -> u64 {
+    sound(try measure_reusing(mut b, try whole_answer(number_columns(), number_row)))
+}
+
+/// The rows of `bench_read_text`, likewise.
+pub fn bench_reuse_row_text(mut b: std.perf.Bencher) -> u64 {
+    sound(try measure_reusing(mut b, try whole_answer(text_columns(), text_row)))
 }
 
 /// One value of a megabyte, which is cut off 256 times before it is all here.
@@ -242,6 +281,8 @@ test "the benchmarks do the work they say" {
     // The columns, the rows and DONE.
     assert once(bench_read_numbers) == ROWS + 2
     assert once(bench_read_text) == ROWS + 2
+    assert once(bench_reuse_row_numbers) == ROWS + 2
+    assert once(bench_reuse_row_text) == ROWS + 2
     assert once(bench_read_long_value) == 3
     assert once(bench_read_packets) == 1024 * 1024
     assert once(bench_text_utf16) == 31

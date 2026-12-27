@@ -359,3 +359,27 @@ priv const NUMBERS: str = "WITH d AS (SELECT TOP 65536 CAST(ROW_NUMBER() OVER (O
         }
     }
 }
+
+@tag("live") test "live: many rows in the same place" {
+    provide { Real } {
+        for encrypt in [Encrypt.On, Encrypt.Never] {
+            let .Some(config) = real(encrypt) else { return }
+            let c = connect(config)?
+            defer c.close()
+            // Rows of many lengths end up across packets in every way, and those with NULLs come sparse.
+            let sql = "DROP TABLE IF EXISTS #n; SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n INTO #n FROM sys.all_columns a CROSS JOIN sys.all_columns b; SELECT n, REPLICATE(N'é', n % 200) AS s, NULLIF(n % 3, 0) AS a, NULLIF(n % 5, 0) AS b, CAST(NULL AS int) AS c FROM #n ORDER BY n; PRINT 'done'; SELECT 1 AS one"
+            let whole = c.batch(sql)?
+            assert whole.sets.len() == 2 && whole.sets[0].rows.len() == 20000
+            c.start_batch(sql)?
+            let row: Vec<tds.Value> = []
+            let (set, at) = (0u64, 0u64)
+            while true {
+                while c.next_row(mut row)? { assert row == whole.sets[set - 1].rows[at]; at += 1 }
+                let .Some(item) = c.next()? else { break }
+                assert !(item is .Row(_))
+                if item is .Columns(_) { set += 1; at = 0 }
+            }
+            assert set == 2 && at == 1
+        }
+    }
+}

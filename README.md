@@ -38,6 +38,19 @@ ids.add([.Int(7)])?
 let found = c.query("SELECT p.name FROM people p JOIN @ids i ON i.id = p.id", [mssql.Param.table("ids", ids)])?
 ```
 
+### Large results
+
+`query` and its like collect the whole answer. To read rows as they arrive, start the request and take them one by one. `next_row` puts each into the same `Vec`, and `next` returns everything else:
+
+```blood
+c.start_query("SELECT id, name FROM people", [])?
+let row: Vec<tds.Value> = []
+while true {
+    while c.next_row(mut row)? { /* use row[0] and row[1] */ }
+    if c.next()? is .None { break }
+}
+```
+
 ### Named instances
 
 Give the name of the instance in place of a port:

@@ -251,6 +251,63 @@ test "sparse rows of eight, of seventeen and of no columns" {
     assert failure([0xD2, 0]) is .Some(.Protocol(_))
 }
 
+test "rows in the same place, however they arrive" {
+    let columns: Vec<Column> = [Column { info: .int(4) }, Column { info: .nvarchar(20) }, Column { info: .int(4) }]
+    let some: Vec<Vec<Value>> = [[.Int(1), .Text(.from_str("one")), .Null], [.Null, .Null, .Null], [.Null, .Text(.from_str("")), .Int(3)]]
+    let w = TokenWriter.new()
+    w.push(.Columns(columns))?
+    for r in some { w.push(.Row(r.clone()))? }
+    w.push(.Info(ServerMessage { number: 1, message: "still at it" }))?
+    for r in some { w.push_sparse_row(r)? }
+    w.push(.Done(.{}))?
+    let bytes = w.into_vec()
+    for size in 1u64..bytes.len() + 1 {
+        let t = TokenReader.new()
+        let rows: Vec<Vec<Value>> = []
+        let others = 0u64
+        // What is there goes, whatever comes.
+        let row: Vec<Value> = [.Int(9), .Int(9), .Int(9), .Int(9)]
+        loop (at: u64 = 0) {
+            if at == bytes.len() { break }
+            let end = std.num.min(at + size, bytes.len())
+            t.push(bytes[at..end])
+            while true {
+                while t.next_row(mut row)? { rows.push(row.clone()) }
+                assert row.is_empty()
+                let .Some(other) = t.next()? else { break }
+                assert !(other is .Row(_))
+                others += 1
+            }
+            continue(end)
+        }
+        t.finish()?
+        assert others == 3 && rows.len() == 6 && rows[0..3].to_vec() == some && rows[3..6].to_vec() == some
+    }
+}
+
+test "a row that makes no sense, in the same place" {
+    let row: Vec<Value> = []
+    for bad in [[0xD1u8, 1].to_vec(), [0xD2u8, 1].to_vec()] {
+        let t = TokenReader.new()
+        t.push(bad)
+        assert (try t.next_row(mut row)) is .Err(.Protocol(why)) && why == "a row arrived before its columns"
+    }
+    let t = TokenReader.new()
+    t.set_columns([Column { info: .int(4) }])
+    t.push([0xD1, 3, 0, 0, 0])
+    assert (try t.next_row(mut row)) is .Err(.Protocol(_))
+    // `next` and `next_row` take turns as they like.
+    let both = TokenReader.new()
+    both.push(written([.Columns([Column { info: .int(4) }]), .Row([.Int(1)]), .Row([.Int(2)]), .Row([.Int(3)])])?)
+    assert !both.next_row(mut row)? && both.next()? is .Some(.Columns(_))
+    assert both.next_row(mut row)? && row == [.Int(1)] && both.next()? == .Some(.Row([.Int(2)])) && both.next_row(mut row)? && row == [.Int(3)]
+    assert !both.next_row(mut row)? && both.next()? is .None
+    // One byte is enough to tell that it starts no token.
+    both.push(written([.Columns([Column { info: .int(4) }]), .Row([.Int(1)])])?[12..])
+    both.push([0])
+    assert both.next_row(mut row)? && (try both.next()) is .Err(.Unsupported(_))
+}
+
 test "an encrypted return value needs a client that asked" {
     // Nothing says how it is encrypted, so it does not go out as such.
     let plain: Token = .ReturnValue(ReturnValue { flags: COLUMN_ENCRYPTED, info: .int(4), value: .Null })

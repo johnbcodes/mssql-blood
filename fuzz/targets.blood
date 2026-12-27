@@ -31,8 +31,18 @@ fn run_target(which: u64, data: [u8]) needs { ossl.Native } {
 fn token_stream(data: [u8]) -> u64 fails { tds.Error } {
     let r = tds.TokenReader.new()
     r.push(data)
+    // Whoever asks for rows gets the same.
+    let by_row = tds.TokenReader.new()
+    by_row.push(data)
+    let row: Vec<tds.Value> = []
     let n = 0u64
-    while r.next()? is .Some(_) { n += 1 }
+    while r.next()? is .Some(t) {
+        n += 1
+        let found = by_row.next_row(mut row)?
+        assert found == (t is .Row(_))
+        if t is .Row(whole) { assert row.len() == whole.len() } else { assert by_row.next()? is .Some(_) }
+    }
+    assert !by_row.next_row(mut row)? && by_row.next()? is .None
     r.finish()?
     n
 }
@@ -55,7 +65,7 @@ fn tds_client(data: [u8]) needs { ossl.Native } fails { tds.Error, mssql.Error }
         defer c.close()
         match data[0] % 4 {
             // Give up after the first piece.
-            0 => { c.start_batch("SELECT 1")?; let _ = c.next()?; c.cancel()? }
+            0 => { let row: Vec<tds.Value> = []; c.start_batch("SELECT 1")?; let _ = c.next_row(mut row)?; let _ = c.next()?; let _ = c.next_row(mut row)?; c.cancel()? }
             1 => { let _ = c.batch("SELECT 1")? }
             2 => { let _ = c.query("SELECT @p1", [mssql.Param.int("@p1", 1)])? }
             _ => { let _ = c.call("sp_test", [])? }

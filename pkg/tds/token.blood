@@ -257,6 +257,23 @@ pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
     .Some(move token)
 }
 
+/// Reads a row into `row`, which keeps its room, so that rows need none of their own. False if the
+/// next token is not all here yet, or is something else, which `next` then returns; `row` is empty then.
+pub fn TokenReader.next_row(mut t: TokenReader, mut row: Vec<Value>) -> bool fails { Error } {
+    row.clear()
+    if t.pending() < t.need { return false }
+    let r = std.bytes.Reader.new(t.buf.view_range(t.at, t.buf.len()))
+    let kind = get_u8(mut r)?
+    if kind != TOK_ROW && kind != TOK_NBC_ROW { return false }
+    try { fill_row(mut row, mut r, t.columns, kind == TOK_NBC_ROW)? } catch {
+        Error.Incomplete { need } => { row.clear(); t.need = need; return false }
+        _ => ?
+    }
+    t.at += r.pos()
+    t.need = 1
+    true
+}
+
 /// Call when the message has ended: fails `Protocol` if it stopped inside a token.
 pub fn TokenReader.finish(t: TokenReader) fails { Error } {
     if t.pending() > 0 { fail .Protocol("the answer ends inside a token, with ${t.pending()} bytes left") }
@@ -267,24 +284,9 @@ pub fn read_token(mut r: std.bytes.Reader, columns: [Column], agreed: Agreed) ->
     let kind = get_u8(mut r)?
     match kind {
         TOK_COL_METADATA => read_columns(mut r, agreed.encryption)?,
-        TOK_ROW => {
-            if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
+        TOK_ROW | TOK_NBC_ROW => {
             let row = Vec.with_capacity<Value>(columns.len())
-            for i in 0..columns.len() {
-                row.push(.Null)
-                read_into(mut row[i], mut r, columns[i].info)?
-            }
-            .Row(move row)
-        }
-        TOK_NBC_ROW => {
-            if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
-            let nulls = get_bytes(mut r, (columns.len() + 7) / 8)?.to_vec()
-            let row = Vec.with_capacity<Value>(columns.len())
-            for i in 0..columns.len() {
-                let is_null = (nulls[i / 8] >> (i % 8).to_u8()) & 1 == 1
-                row.push(.Null)
-                if !is_null { read_into(mut row[i], mut r, columns[i].info)? }
-            }
+            fill_row(mut row, mut r, columns, kind == TOK_NBC_ROW)?
             .Row(move row)
         }
         TOK_DONE | TOK_DONE_PROC | TOK_DONE_IN_PROC => {
@@ -319,6 +321,27 @@ pub fn read_token(mut r: std.bytes.Reader, columns: [Column], agreed: Agreed) ->
             try { read_short_token(kind, body)? } catch { e => fail sealed(e, "token $kind") }
         }
         _ => fail .Unsupported("token $kind"),
+    }
+}
+
+/// Reads the values of a row into `row`, which is empty. A sparse row starts with a bit for each
+/// column that says whether it is NULL, and leaves those out.
+priv fn fill_row(mut row: Vec<Value>, mut r: std.bytes.Reader, columns: [Column], sparse: bool) fails { Error } {
+    if columns.is_empty() { fail .Protocol("a row arrived before its columns") }
+    // A loop of its own, because most rows are not sparse and a test for each value takes time.
+    if !sparse {
+        for i in 0..columns.len() {
+            row.push(.Null)
+            read_into(mut row[i], mut r, columns[i].info)?
+        }
+        return
+    }
+    let nulls = r.pos()
+    let _ = get_bytes(mut r, (columns.len() + 7) / 8)?
+    for i in 0..columns.len() {
+        row.push(.Null)
+        let is_null = (r.view_of()[nulls + i / 8] >> (i % 8).to_u8()) & 1 == 1
+        if !is_null { read_into(mut row[i], mut r, columns[i].info)? }
     }
 }
 

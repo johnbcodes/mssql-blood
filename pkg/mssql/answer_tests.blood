@@ -41,6 +41,68 @@ test "every piece of an answer" {
     }
 }
 
+test "row by row in the same place" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let note = mssql_mock.error_message(0, 0, "printed")
+            let count = tds.Token.Done(tds.Done { status: tds.DONE_MORE | tds.DONE_COUNT, rows: 2 })
+            // The order is no news to the caller, and does not get between the columns and the rows.
+            let all = [
+                tds.Token.Columns([int_column("n")]), .Order([1]), .Row([.Int(5)]), .Info(note.clone()), .Row([.Int(6)]), move count,
+                .Columns([int_column("m")]), .Row([.Int(7)]), done(tds.DONE_COUNT, 1),
+            ]
+            told<Error>(shore, [reply(all)?, reply(all)?, reply(all)?, reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
+                let row: Vec<tds.Value> = [.Int(1)]
+                // Without an answer there are no rows.
+                assert !c.next_row(mut row)? && row.is_empty()
+                c.start_batch("x")?
+                let items: Vec<Item> = []
+                row.reserve(100)
+                while true {
+                    while c.next_row(mut row)? { items.push(.Row(row.clone())) }
+                    let .Some(item) = c.next()? else { break }
+                    assert !(item is .Row(_))
+                    items.push(move item)
+                }
+                assert row.cap() >= 100
+                c.start_batch("x")?
+                let same: Vec<Item> = []
+                while c.next()? is .Some(item) { same.push(move item) }
+                assert items == same && items.len() == 8 && !c.next_row(mut row)?
+                // What is held back stays until somebody asks for it, or gives up.
+                c.start_batch("x")?
+                assert !c.next_row(mut row)? && !c.next_row(mut row)? && (try c.start_batch("y")) is .Err(.Busy)
+                assert c.next()? is .Some(.Columns(_)) && c.next_row(mut row)? && row == [.Int(5)] && !c.next_row(mut row)? && row.is_empty()
+                c.cancel()?
+                assert !c.next_row(mut row)? && c.next()? is .None && c.batch("y")?.affected == [7]
+            }?
+        }
+    }
+}
+
+test "row by row until something goes wrong" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let bad = tds.Token.Error(mssql_mock.error_message(8134, 16, "divided by zero"))
+            let failed = tds.Token.Done(tds.Done { status: tds.DONE_ERROR })
+            told<Error>(shore, [reply([.Columns([int_column("n")]), .Row([.Int(1)]), move bad, move failed])?, [0x81, 0xFF]]) { mut c =>
+                let row: Vec<tds.Value> = []
+                c.start_batch("x")?
+                assert !c.next_row(mut row)? && c.next()? is .Some(.Columns(_)) && c.next_row(mut row)?
+                assert !c.next_row(mut row)? && c.next()? == .Some(.Done { rows: .None, failed: true })
+                assert (try c.next_row(mut row)) is .Err(.Server(why)) && why[0].number == 8134 && row.is_empty() && c.is_open()
+                // An answer that is no message at all.
+                c.start_batch("x")?
+                assert (try c.next_row(mut row)) is .Err(_) && !c.is_open() && (try c.next_row(mut row)) is .Err(.Closed)
+            }?
+        }
+    }
+}
+
 test "ends of a procedure that say something" {
     let shore = nowhere()
     provide { crip.Plot.Live, ossl.Native } {

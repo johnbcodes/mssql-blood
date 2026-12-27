@@ -33,6 +33,10 @@ priv fn Client.cell_key(mut c: Client, key: tds.ColumnKey) -> CellKey needs { os
     fresh
 }
 
+priv fn reveal_row(c: Client, mut row: Vec<tds.Value>) needs { ossl.Native } fails { Error } {
+    for i in 0..c.sealing.locks.len() { if c.sealing.locks[i] is .Some(l) { row[i] = opened_value(l, row[i])? } }
+}
+
 /// Decrypts what a token holds, and gives encrypted columns the type of their values.
 priv fn reveal(mut c: Client, move t: tds.Token) -> tds.Token needs { ossl.Native } fails { Error } {
     match move t {
@@ -54,7 +58,7 @@ priv fn reveal(mut c: Client, move t: tds.Token) -> tds.Token needs { ossl.Nativ
             .Columns(move columns)
         }
         .Row(row) => {
-            for i in 0..c.sealing.locks.len() { if c.sealing.locks[i] is .Some(l) { row[i] = opened_value(l, row[i])? } }
+            reveal_row(c, mut row)?
             .Row(move row)
         }
         .ReturnValue(v) => {
