@@ -1787,10 +1787,10 @@
     {
       "file": "pkg/tds/value.blood",
       "mutator": "StringLiteral",
-      "before": "try { read_variant(body)? } catch { e => fail sealed(e, \"a sql_variant\") }",
-      "after": "try { read_variant(body)? } catch { e => fail sealed(e, \"\") }",
+      "before": "out = try { read_variant(body)? } catch { e => fail sealed(e, \"a sql_variant\") }",
+      "after": "out = try { read_variant(body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "e30c5be865b49c3c54902e04af87c580"
+      "key": "c873c8d52c71e20cb0a160ece1f2faba"
     },
     {
       "file": "pkg/tds/value.blood",

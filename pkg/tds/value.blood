@@ -205,37 +205,41 @@ priv const CHUNKED_UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFE
 
 /// Reads one value of type `t`, as rows and return values carry it.
 pub fn Value.read(mut r: std.bytes.Reader, t: TypeInfo) -> Value fails { Error } {
+    let v = Value.Null
+    read_into(mut v, mut r, t)?
+    v
+}
+
+/// `Value.read` into a place that holds NULL, such as one in a row. Returned values are copied at
+/// every step on their way there, which takes longer than reading most of them.
+priv fn read_into(mut out: Value, mut r: std.bytes.Reader, t: TypeInfo) fails { Error } {
     match shape_of(t) {
-        .Fixed(n) => read_data(get_bytes(mut r, n.to_u64())?, t)?,
+        .Fixed(n) => store_data(mut out, get_bytes(mut r, n.to_u64())?, t)?,
         .Byte => {
             let n = get_u8(mut r)?.to_u64()
-            if n == 0 { return .Null }
-            read_data(get_bytes(mut r, n)?, t)?
+            if n != 0 { store_data(mut out, get_bytes(mut r, n)?, t)? }
         }
         .Short => {
             let n = get_u16(mut r)?.to_u64()
-            if n == 0xFFFF { return .Null }
-            read_data(get_bytes(mut r, n)?, t)?
+            if n != 0xFFFF { store_data(mut out, get_bytes(mut r, n)?, t)? }
         }
-        .Chunked => {
-            if get_chunks(mut r)? is .Some(bytes) { bytes_value(move bytes, t) } else { .Null }
-        }
+        .Chunked => { if get_chunks(mut r)? is .Some(bytes) { out = bytes_value(move bytes, t) } }
         .TextPointer => {
             let ptr = get_u8(mut r)?.to_u64()
-            if ptr == 0 { return .Null }
+            if ptr == 0 { return }
             // The text pointer, then an 8-byte timestamp.
             let _ = get_bytes(mut r, ptr + 8)?
             let n = get_u32(mut r)?.to_u64()
             if n > MAX_VALUE_LEN { fail .Protocol("a ${t.id} value of $n bytes is over 2 GB") }
-            bytes_value(get_bytes(mut r, n)?.to_vec(), t)
+            out = bytes_value(get_bytes(mut r, n)?.to_vec(), t)
         }
         .Table => fail .Unsupported("a table here"),
         .Variant => {
             let n = get_u32(mut r)?.to_u64()
-            if n == 0 { return .Null }
+            if n == 0 { return }
             if n > MAX_VALUE_LEN { fail .Protocol("a sql_variant of $n bytes is over 2 GB") }
             let body = get_bytes(mut r, n)?
-            try { read_variant(body)? } catch { e => fail sealed(e, "a sql_variant") }
+            out = try { read_variant(body)? } catch { e => fail sealed(e, "a sql_variant") }
         }
     }
 }
@@ -286,36 +290,43 @@ priv fn bad_len(t: TypeInfo, n: u64) -> Error { .Protocol("a ${t.id} value canno
 
 /// Reads a non-NULL value from exactly its own bytes.
 priv fn read_data(d: [u8], t: TypeInfo) -> Value fails { Error } {
+    let v = Value.Null
+    store_data(mut v, d, t)?
+    v
+}
+
+/// `read_data` into a place that holds NULL.
+priv fn store_data(mut out: Value, d: [u8], t: TypeInfo) fails { Error } {
     let n = d.len()
     match t.id {
-        .Null => .Null,
+        .Null => {}
         .Int1 | .Int2 | .Int4 | .Int8 | .IntN => match n {
-            1 => .TinyInt(d[0]),
-            2 => .SmallInt(std.bytes.load_u16_le(d, 0).to_i16()),
-            4 => .Int(std.bytes.load_u32_le(d, 0).to_i32()),
-            8 => .BigInt(std.bytes.load_u64_le(d, 0).to_i64()),
+            1 => out = .TinyInt(d[0]),
+            2 => out = .SmallInt(std.bytes.load_u16_le(d, 0).to_i16()),
+            4 => out = .Int(std.bytes.load_u32_le(d, 0).to_i32()),
+            8 => out = .BigInt(std.bytes.load_u64_le(d, 0).to_i64()),
             _ => fail bad_len(t, n),
         },
-        .Bit | .BitN => { if n != 1 { fail bad_len(t, n) }; .Bit(d[0] != 0) }
+        .Bit | .BitN => { if n != 1 { fail bad_len(t, n) }; out = .Bit(d[0] != 0) }
         .Float4 | .Float8 | .FloatN => match n {
-            4 => .Real(std.f32.from_bits(std.bytes.load_u32_le(d, 0))),
-            8 => .Float(std.f64.from_bits(std.bytes.load_u64_le(d, 0))),
+            4 => out = .Real(std.f32.from_bits(std.bytes.load_u32_le(d, 0))),
+            8 => out = .Float(std.f64.from_bits(std.bytes.load_u64_le(d, 0))),
             _ => fail bad_len(t, n),
         },
         .SmallMoney | .Money | .MoneyN => match n {
-            4 => .SmallMoney(std.bytes.load_u32_le(d, 0).to_i32()),
+            4 => out = .SmallMoney(std.bytes.load_u32_le(d, 0).to_i32()),
             // The high half comes first.
-            8 => .Money(((std.bytes.load_u32_le(d, 0).to_u64() << 32) | std.bytes.load_u32_le(d, 4).to_u64()).to_i64()),
+            8 => out = .Money(((std.bytes.load_u32_le(d, 0).to_u64() << 32) | std.bytes.load_u32_le(d, 4).to_u64()).to_i64()),
             _ => fail bad_len(t, n),
         },
         .SmallDateTime | .DateTime | .DateTimeN => match n {
-            4 => .SmallDateTime { days: std.bytes.load_u16_le(d, 0), minutes: std.bytes.load_u16_le(d, 2) },
-            8 => .DateTime { days: std.bytes.load_u32_le(d, 0).to_i32(), ticks: std.bytes.load_u32_le(d, 4) },
+            4 => out = .SmallDateTime { days: std.bytes.load_u16_le(d, 0), minutes: std.bytes.load_u16_le(d, 2) },
+            8 => out = .DateTime { days: std.bytes.load_u32_le(d, 0).to_i32(), ticks: std.bytes.load_u32_le(d, 4) },
             _ => fail bad_len(t, n),
         },
-        .DateN => { if n != 3 { fail bad_len(t, n) }; .Date(read_days(d)?) }
-        .TimeN | .DateTime2N | .DateTimeOffsetN => read_time(d, t)?,
-        .Guid => { if n != 16 { fail bad_len(t, n) }; .Guid(get_guid(d)) }
+        .DateN => { if n != 3 { fail bad_len(t, n) }; out = .Date(read_days(d)?) }
+        .TimeN | .DateTime2N | .DateTimeOffsetN => out = read_time(d, t)?,
+        .Guid => { if n != 16 { fail bad_len(t, n) }; out = .Guid(get_guid(d)) }
         .DecimalN | .NumericN => {
             if n < 2 || n > 17 { fail bad_len(t, n) }
             let (lo, hi) = (0u64, 0u64)
@@ -323,11 +334,11 @@ priv fn read_data(d: [u8], t: TypeInfo) -> Value fails { Error } {
                 let b = d[i].to_u64()
                 if i <= 8 { lo = lo | (b << ((i - 1) * 8)) } else { hi = hi | (b << ((i - 9) * 8)) }
             }
-            .Decimal(Decimal { negative: d[0] == 0, hi, lo, precision: t.precision, scale: t.scale })
+            out = .Decimal(Decimal { negative: d[0] == 0, hi, lo, precision: t.precision, scale: t.scale })
         }
-        .Vector => read_vector(d, t)?,
+        .Vector => out = read_vector(d, t)?,
         .VarBinary | .Binary | .VarChar | .Char | .NVarChar | .NChar | .Udt | .Xml | .Json | .Text | .NText | .Image =>
-            bytes_value(d.to_vec(), t),
+            out = bytes_value(d.to_vec(), t),
         .Variant => fail .Protocol("a sql_variant cannot hold another"),
         .Table => fail .Unsupported("a table here"),
     }
