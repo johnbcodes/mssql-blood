@@ -1395,10 +1395,10 @@
     {
       "file": "pkg/tds/token.blood",
       "mutator": "ConditionalExpression",
-      "before": "if t.buf.len() < t.need { return .None }",
+      "before": "if t.pending() < t.need { return .None }",
       "after": "if false { return .None }",
       "reason": "only saves time: a token read too early is still incomplete",
-      "key": "e553f44e86009361357f68f07dbfcec3"
+      "key": "a57038b8553c5db5f8c7e50cc1a9afd1"
     },
     {
       "file": "pkg/tds/token.blood",

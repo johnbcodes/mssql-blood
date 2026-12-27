@@ -146,6 +146,30 @@ priv fn failure(wire: [u8]) -> Option<Error> {
     } catch { e => .Some(e) }
 }
 
+/// A RETURNSTATUS token.
+priv fn status(n: u8) -> Vec<u8> { [0x79, n, 0, 0, 0] }
+
+test "bytes that arrive between tokens join those still waiting" {
+    let r = TokenReader.new()
+    let wire = status(1)
+    wire.append_copy(status(2))
+    wire.append_copy(status(3)[0..2].to_vec())
+    r.push(wire)
+    assert r.pending() == 12
+    assert r.next()? == .Some(.ReturnStatus(1)) && r.pending() == 7
+    // One token is still whole, and one is cut off.
+    r.push([0, 0])
+    assert r.pending() == 9
+    assert r.next()? == .Some(.ReturnStatus(2)) && r.pending() == 4
+    assert r.next()? is .None && r.pending() == 4
+    let cut: Result<(), Error> = try r.finish()
+    assert cut is .Err(.Protocol(why)) && why.contains("with 4 bytes left")
+    r.push([0])
+    assert r.next()? == .Some(.ReturnStatus(3)) && r.pending() == 0
+    assert r.next()? is .None
+    r.finish()?
+}
+
 test "malformed tokens are refused" {
     assert failure([0x00]) is .Some(.Unsupported(_))
     // A row before its columns.

@@ -212,16 +212,27 @@ pub struct Agreed {
 /// when the next token is not all here yet. It remembers the columns that rows need.
 pub struct TokenReader {
     priv buf: std.bytes.Bytes,
+    /// Where in `buf` the next token starts. As in `PacketReader`, what is before it goes with the
+    /// next `push`.
+    priv at: u64,
+    /// How many bytes from there on the next token takes at least.
     priv need: u64,
     priv columns: Vec<Column>,
     pub agreed: Agreed,
 }
 
 pub fn TokenReader.new() -> TokenReader {
-    TokenReader { buf: std.bytes.Bytes.new(), need: 1, columns: [], agreed: .{} }
+    TokenReader { buf: std.bytes.Bytes.new(), at: 0, need: 1, columns: [], agreed: .{} }
 }
 
-pub fn TokenReader.push(mut t: TokenReader, bytes: [u8]) { t.buf.push_bytes(bytes) }
+pub fn TokenReader.push(mut t: TokenReader, bytes: [u8]) {
+    t.buf.consume(t.at)
+    t.at = 0
+    t.buf.push_bytes(bytes)
+}
+
+/// Bytes pushed but not yet read.
+fn TokenReader.pending(t: TokenReader) -> u64 { t.buf.len() - t.at }
 
 /// The columns of the current result set.
 pub fn TokenReader.columns(t: TokenReader) -> [Column] { t.columns.view_of() }
@@ -231,14 +242,14 @@ pub fn TokenReader.set_columns(mut t: TokenReader, move columns: Vec<Column>) { 
 
 pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
     // A cut-off token is not tried again until enough bytes for it could be here.
-    if t.buf.len() < t.need { return .None }
-    let r = std.bytes.Reader.new(t.buf.view_of())
+    if t.pending() < t.need { return .None }
+    let r = std.bytes.Reader.new(t.buf.view_range(t.at, t.buf.len()))
     let token = try { read_token(mut r, t.columns, t.agreed)? } catch {
         Error.Incomplete { need } => { t.need = need; return .None }
         _ => ?
     }
     let used = r.pos()
-    t.buf.consume(used)
+    t.at += used
     t.need = 1
     if token is .Columns(cs) { t.columns = cs.clone() }
     if token is .EncryptedColumns { columns, .. } { t.columns = columns.clone() }
@@ -248,7 +259,7 @@ pub fn TokenReader.next(mut t: TokenReader) -> Option<Token> fails { Error } {
 
 /// Call when the message has ended: fails `Protocol` if it stopped inside a token.
 pub fn TokenReader.finish(t: TokenReader) fails { Error } {
-    if t.buf.len() > 0 { fail .Protocol("the answer ends inside a token, with ${t.buf.len()} bytes left") }
+    if t.pending() > 0 { fail .Protocol("the answer ends inside a token, with ${t.pending()} bytes left") }
 }
 
 /// Reads one token. `columns` describes any row.
