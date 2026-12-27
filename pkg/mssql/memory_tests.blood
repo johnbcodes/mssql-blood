@@ -5,6 +5,8 @@ namespace mssql
 /// The port of the first server. The others follow.
 priv const FIRST_PORT: u16 = 1433
 priv const FIRST_FD: u64 = 1000
+/// Sockets that never reach a server have numbers from here.
+priv const FIRST_ADRIFT: u64 = 500_000
 /// UDP sockets have numbers from here.
 priv const FIRST_LETTERBOX: u64 = 1_000_000
 priv const START_NS: u64 = 1_000_000_000
@@ -73,6 +75,20 @@ priv struct Letterbox {
 @derive(Copy)
 priv struct Post { poller: u64, letterbox: u64, token: u64 }
 
+/// An attempt to connect that takes a while.
+priv struct Voyage {
+    fd: u64,
+    /// When the client learns how it went, if ever.
+    due: Option<u64>,
+    /// The error it ends with, if any.
+    failure: Option<i32> = .None,
+    /// The poller that watches it, and the token.
+    watch: Option<(u64, u64)> = .None,
+    /// The client has asked how it went.
+    over: bool = false,
+    closed: bool = false,
+}
+
 /// A poller, with the line it watches.
 @derive(Copy)
 priv struct Watch { line: Option<u64> = .None, reads: bool = false, writes: bool = false, closed: bool = false }
@@ -105,8 +121,11 @@ priv linear struct World {
     /// does not read on while the client has not read what it said.
     window: Option<u64> = .None,
     drain_ns: u64 = 1_000_000,
-    /// What every name stands for. Nobody is at 127.0.0.2, and others do not even answer.
+    /// What every name stands for. Nobody is at 127.0.0.2, there is no way to 127.0.0.3, the system
+    /// gives up on 127.0.0.4 by itself, and others do not even answer.
     addresses: Vec<str> = ["127.0.0.1"],
+    /// How long it takes to connect, or to hear that it failed.
+    distance_ns: u64 = 0,
     /// What Browser does with each question. The last goes for all that follow. Browser is at
     /// 127.0.0.1, and at the other addresses it is as with servers.
     browser: Vec<Word> = [],
@@ -116,8 +135,9 @@ priv linear struct World {
     posts: Vec<Post> = [],
     /// How often the client waited for mail.
     mail_waits: u64 = 0,
-    /// How long each attempt to connect was allowed to take, in nanoseconds.
-    dials: Vec<Option<u64>> = [],
+    /// Where the client tried to connect, and how long after the start.
+    dials: Vec<(str, u64)> = [],
+    voyages: Vec<Voyage> = [],
     now: u64 = START_NS,
     lines: Vec<Line> = [],
     pollers: Vec<Watch> = [],
@@ -173,10 +193,37 @@ priv fn World.wait_for_mail(mut w: World, poller: u64, end: Option<u64>) -> Vec<
     []
 }
 
+/// The attempt to connect that a socket stands for, until the client has asked how it went.
+priv fn World.voyage(w: World, fd: u64) -> Option<u64> {
+    for i in 0..w.voyages.len() { if w.voyages[i].fd == fd && !w.voyages[i].over && !w.voyages[i].closed { return .Some(i) } }
+    .None
+}
+
+/// The attempts to connect that came to something, for a poller that watches some. Otherwise the
+/// clock goes ahead.
+priv fn World.wait_for_ships(mut w: World, poller: u64, end: Option<u64>) -> Vec<u64> {
+    for _look in 0..2 {
+        let ready: Vec<u64> = []
+        let next: Option<u64> = .None
+        for v in w.voyages {
+            let .Some((by, token)) = v.watch else { continue }
+            if by != poller || v.closed { continue }
+            if v.due is .Some(d) && d <= w.now { ready.push(token) }
+            next = sooner(next, v.due)
+        }
+        if !ready.is_empty() { return ready }
+        let .Some(until) = sooner(next, end) else { w.blame("waiting for ever for a connection"); return [] }
+        w.now = std.num.max(w.now, until)
+        if end == .Some(until) && next != .Some(until) { return [] }
+    }
+    []
+}
+
 priv fn World.line(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
     let raw = fd.borrow().raw_fd().to_u64()
     if raw < FIRST_FD || raw - FIRST_FD >= w.lines.len() { w.blame("$what on a socket that was never opened"); return .None }
     if w.lines[raw - FIRST_FD].closed { w.blame("$what on a closed socket"); return .None }
+    if what != "closing" && w.voyage(raw) is .Some(_) { w.blame("$what before the connection is there") }
     .Some(raw - FIRST_FD)
 }
 
@@ -329,6 +376,7 @@ priv fn left_open(w: World) -> (u64, u64) {
     let sockets = 0u64
     for l in w.lines { if !l.closed { sockets += 1 } }
     for l in w.letterboxes { if !l.closed { sockets += 1 } }
+    for v in w.voyages { if v.fd >= FIRST_ADRIFT && !v.closed { sockets += 1 } }
     let pollers = 0u64
     for p in w.pollers { if !p.closed { pollers += 1 } }
     (sockets, pollers)
@@ -355,6 +403,7 @@ priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.N
         w.posts = []
         w.mail_waits = 0
         w.dials = []
+        w.voyages = []
         w.done = []
         w.trouble = .None
     }
@@ -475,27 +524,39 @@ priv fn heard(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<t
 priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.sys.Dns needs { crip.Plot, ossl.Native } {
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.addresses.clone() } }
 
-    fn connect(a: std.sys.SocketAddr, t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        let port: u16 = match a { .V4 { port, .. } | .V6 { port, .. } => port }
-        let here = (try std.sys.SocketAddr.parse_ip("127.0.0.1", port)) is .Ok(home) && a == home
-        let nobody = (try std.sys.SocketAddr.parse_ip("127.0.0.2", port)) is .Ok(home) && a == home
-        let at = std.sync.Shared.with_mutex<World, Option<u64>>(shore) { mut w =>
-            let limit: Option<u64> = if t is .Some(x) { .Some(x.sec.to_u64() * 1_000_000_000 + x.nsec.to_u64()) } else { .None }
-            w.dials.push(limit)
-            if nobody { return .None }
+    fn connect_start(a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let port = a.port()
+        let (here, no_way) = (a.text() == "127.0.0.1:$port", a.text() == "127.0.0.3:$port")
+        let failure: Option<i32> = if a.text() == "127.0.0.2:$port" { .Some(std.os.ECONNREFUSED) } else if a.text() == "127.0.0.4:$port" { .Some(std.os.ETIMEDOUT) } else { .None }
+        let (fd, there) = std.sync.Shared.with_mutex<World, (u64, bool)>(shore) { mut w =>
+            w.dials.push((a.text(), w.now - START_NS))
+            if no_way { return (0, false) }
+            let due: Option<u64> = .Some(w.now + w.distance_ns)
             if !here || port < FIRST_PORT || (port - FIRST_PORT).to_u64() >= w.scripts.len() {
-                w.now += limit ?? 0
-                .None
-            } else {
-                let id = w.lines.len()
-                let veil = if w.veil == .WrappedHandshake { Veil.Greeting } else { w.veil }
-                let tls: Option<ossl.Tls> = if w.tls is .Some(config) { try config.open("") } else { .None }
-                w.lines.push(Line { session: .new(id, w.tls is .Some(_)), server: (port - FIRST_PORT).to_u64(), tls: move tls, veil, room: w.window ?? 0 })
-                .Some(id)
+                let fd = FIRST_ADRIFT + w.voyages.len()
+                w.voyages.push(Voyage { fd, due: if failure is .Some(_) { due } else { .None }, failure })
+                return (fd, false)
             }
+            let fd = FIRST_FD + w.lines.len()
+            let veil = if w.veil == .WrappedHandshake { Veil.Greeting } else { w.veil }
+            let tls: Option<ossl.Tls> = if w.tls is .Some(config) { try config.open("") } else { .None }
+            w.lines.push(Line { session: .new(fd - FIRST_FD, w.tls is .Some(_)), server: (port - FIRST_PORT).to_u64(), tls: move tls, veil, room: w.window ?? 0 })
+            if w.distance_ns > 0 { w.voyages.push(Voyage { fd, due }) }
+            (fd, w.distance_ns == 0)
         }
-        let .Some(id) = at else { fail std.sys.io_of(if nobody { std.os.ECONNREFUSED } else { std.os.ETIMEDOUT }, "") }
-        std.os.from_raw((FIRST_FD + id).to_i32())
+        if no_way { fail std.sys.io_of(std.os.EHOSTUNREACH, "") }
+        let socket = std.os.from_raw(fd.to_i32())
+        if there { .Connected { fd: move socket } } else { .InProgress { fd: move socket } }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let failure = std.sync.Shared.with_mutex<World, Option<i32>>(shore) { mut w =>
+            let .Some(i) = w.voyage(fd.borrow().raw_fd().to_u64()) else { w.blame("finishing a connection that was not begun"); return .None }
+            if !(w.voyages[i].due is .Some(d) && d <= w.now) { w.blame("finishing a connection too early") }
+            if w.voyages[i].watch is .Some(_) { w.blame("finishing a connection that is still watched") }
+            w.voyages[i].over = true
+            w.voyages[i].failure
+        }
+        if failure is .Some(code) { fail std.sys.io_of(code, "") }
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         // The system takes the bytes, but the line breaks before they arrive. crip does not know this.
@@ -564,7 +625,12 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
     }
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if w.letterbox(fd, "closing") is .Some(at) { w.letterboxes[at].closed = true } else if w.line(fd, "closing") is .Some(at) { w.lines[at].closed = true; w.lines[at].pending = [] } }
+        let raw = fd.borrow().raw_fd().to_u64()
+        std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
+            for i in 0..w.voyages.len() { if w.voyages[i].fd == raw { w.voyages[i].closed = true } }
+            if raw >= FIRST_ADRIFT && raw < FIRST_LETTERBOX { return }
+            if w.letterbox(fd, "closing") is .Some(at) { w.letterboxes[at].closed = true } else if w.line(fd, "closing") is .Some(at) { w.lines[at].closed = true; w.lines[at].pending = [] }
+        }
         let _ = std.os.into_raw(move fd)
     }
 
@@ -581,8 +647,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
     fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
-    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail unused() }
-    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unused() }
     fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail unused() }
     fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
@@ -612,16 +677,27 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
             }
             return
         }
-        watch(shore, p, fd, i)
+        let tag = std.sys.test_poll_tag(p)
+        let sails = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>
+            let .Some(at) = w.voyage(fd.to_u64()) else { return false }
+            let .Some(poller) = tag else { w.blame("watching a connection with a closed poller"); return true }
+            if !i.contains(.Writable) { w.blame("a connection is there once it is writable") }
+            w.voyages[at].watch = .Some((poller, t.raw))
+            true
+        }
+        if !sails { watch(shore, p, fd, i) }
     }
     fn modify(mut p: std.sys.Poller, fd: i32, _t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
         watch(shore, p, fd, i)
     }
     fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
         let tag = std.sys.test_poll_tag(p)
-        std.sync.Shared.with_mutex<World, ()>(shore) { mut w => for i in 0..w.posts.len() {
+        std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
+            if w.voyage(fd.to_u64()) is .Some(at) { w.voyages[at].watch = .None }
+            for i in 0..w.posts.len() {
             if tag == .Some(w.posts[i].poller) && w.posts[i].letterbox + FIRST_LETTERBOX == fd.to_u64() { let _ = try w.posts.remove(i); return }
-        } }
+            }
+        }
     }
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, t: Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear()
@@ -636,6 +712,17 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
         }
         if mail is .Some(all) {
             for token in all { out.push(std.sys.PollEvent { token: .{ raw: token }, readable: true, writable: false, hangup: false, error: false }) }
+            return out.len()
+        }
+        let ships = std.sync.Shared.with_mutex<World, Option<Vec<u64>>>(shore) { mut w =>
+            let .Some(id) = tag else { return .None }
+            let some = false
+            for v in w.voyages { if v.watch is .Some((by, _)) && by == id && !v.closed { some = true } }
+            if !some || w.pollers[id].closed { return .None }
+            .Some(w.wait_for_ships(id, if t is .Some(ns) { .Some(w.now.saturating_add(ns)) } else { .None }))
+        }
+        if ships is .Some(all) {
+            for token in all { out.push(std.sys.PollEvent { token: .{ raw: token }, readable: false, writable: true, hangup: false, error: false }) }
             return out.len()
         }
         let ready = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>

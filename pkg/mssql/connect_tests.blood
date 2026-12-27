@@ -67,39 +67,92 @@ test "the versions of the protocol" {
     for v in [0u32, 0x0700_0000, 0x7100_0001, 0x71FF_FFFF, 0x7500_0000, 0x0800_0001, 0x07FF_FFFF, 0xFFFF_FFFF] { assert (try check_version(v)) is .Err(.Protocol(_)) }
 }
 
-test "the addresses share the time" {
+test "each address gets a head start" {
     let shore = nowhere()
     provide { crip.Plot.Live, ossl.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let config = plain_settings()
             config.connect_timeout = std.time.seconds(3)
-            let cases: Vec<(Vec<str>, Vec<u64>, str)> = [
-                (["10.0.0.1", "10.0.0.2", "10.0.0.3"], [1_000_000_001, 1_000_000_000, 1_000_000_000], "timeout"),
-                // Those that refuse at once leave their time to the others.
-                (["127.0.0.2", "10.0.0.1"], [1_500_000_001, 3_000_000_001], "timeout"),
-                (["10.0.0.1", "127.0.0.2"], [1_500_000_001, 1_500_000_000], "refused"),
-                (["", "nonsense"], [], "useless"),
+            // How long it takes to hear from an address, when each was tried, in ms, how it ended and when.
+            let cases: Vec<(u64, Vec<(str, u64)>, str, u64)> = [
+                (0, [("127.0.0.1", 0)], "in", 0),
+                (249, [("127.0.0.1", 0)], "in", 249),
+                (0, [("10.0.0.1", 0), ("10.0.0.2", 250), ("127.0.0.1", 500)], "in", 500),
+                // Who fails gives way at once, whether the others are still at it or not.
+                (0, [("127.0.0.2", 0), ("127.0.0.1", 0)], "in", 0),
+                (100, [("127.0.0.2", 0), ("127.0.0.1", 100)], "in", 200),
+                (0, [("127.0.0.3", 0), ("127.0.0.3", 0), ("127.0.0.1", 0)], "in", 0),
+                (100, [("10.0.0.1", 0), ("127.0.0.2", 250), ("127.0.0.1", 350)], "in", 450),
+                // The first is late, but still in time.
+                (600, [("127.0.0.1", 0), ("10.0.0.1", 250), ("10.0.0.2", 500)], "in", 600),
+                (400, [("127.0.0.2", 0), ("10.0.0.1", 250), ("127.0.0.1", 400)], "in", 800),
+                // Nobody has to wait for more once all have failed.
+                (100, [("127.0.0.2", 0), ("127.0.0.2", 100)], "refused", 200),
+                (100, [("127.0.0.2", 0), ("127.0.0.3", 100)], "no way", 100),
+                (0, [("10.0.0.1", 0), ("10.0.0.2", 250)], "timeout", 3000),
+                // The system may lose patience before we do.
+                (100, [("127.0.0.4", 0), ("127.0.0.1", 100)], "in", 200),
+                (100, [("127.0.0.4", 0)], "timeout", 100),
+                (100, [("10.0.0.1", 0), ("127.0.0.2", 250)], "timeout", 3000),
+                (5000, [("127.0.0.1", 0)], "timeout", 3000),
             ]
-            for (addresses, limits, end) in cases {
-                let w = parrot([])?
-                w.addresses = addresses.clone()
+            for (distance, tries, end, after) in cases {
+                let w = parrot([hello()?, welcome([])?])?
+                w.addresses = [ip.clone() for (ip, _) in tries]
+                w.distance_ns = distance * 1_000_000
                 within<Error>(shore, move w) {
-                    match refusal(config) {
-                        .Some(.Timeout) => assert end == "timeout",
-                        .Some(.Io(e)) => assert end == "refused" && !(e.kind is .TimedOut),
-                        .Some(.Protocol(_)) => assert end == "useless",
-                        _ => assert false,
+                    match move (try connect(config)) {
+                        .Ok(c) => { c.close(); assert end == "in" }
+                        .Err(.Timeout) => assert end == "timeout",
+                        .Err(.Io(e)) => assert end == (if e.kind == std.sys.io_of(std.os.EHOSTUNREACH, "").kind { "no way" } else { "refused" }),
+                        .Err(_) => assert false,
                     }
                 }
-                assert std.sync.Shared.with_mutex<World, Vec<Option<u64>>>(shore) { mut w => w.dials.clone() } == [.Some(n) for n in limits]
+                let (dials, now) = std.sync.Shared.with_mutex<World, (Vec<(str, u64)>, u64)>(shore) { mut w => (w.dials.clone(), w.now) }
+                assert dials == [("$ip:$FIRST_PORT", ms * 1_000_000) for (ip, ms) in tries]
+                assert now == START_NS + after * 1_000_000
             }
-            // The first that answers is good enough, and zero sets no limit.
-            let w = parrot([hello()?, welcome([])?])?
-            w.addresses = ["127.0.0.2", "127.0.0.1", "10.0.0.1"]
+        }
+    }
+}
+
+test "without a limit, a late address still gets its chance" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let config = plain_settings()
             config.connect_timeout = std.time.seconds(0)
+            let w = parrot([hello()?, welcome([])?])?
+            w.addresses = ["10.0.0.1", "127.0.0.1"]
+            w.distance_ns = 3_600_000_000_000
             within<Error>(shore, move w) { connect(config)?.close() }
-            assert std.sync.Shared.with_mutex<World, Vec<Option<u64>>>(shore) { mut w => w.dials.clone() } == [.None, .None]
+            assert time_in(shore) == START_NS + 3_600_250_000_000
+        }
+    }
+}
+
+test "the order of the addresses" {
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        ([], []),
+        (["", "nonsense"], []),
+        (["10.0.0.1", "10.0.0.2"], ["10.0.0.1", "10.0.0.2"]),
+        (["::1", "::2", "::3", "10.0.0.1"], ["::1", "10.0.0.1", "::2", "::3"]),
+        (["10.0.0.1", "nonsense", "::1", "::2", "::3"], ["10.0.0.1", "::1", "::2", "::3"]),
+        (["10.0.0.1", "10.0.0.2", "::1", "::2"], ["10.0.0.1", "::1", "10.0.0.2", "::2"]),
+    ]
+    for (found, sorted) in cases { assert by_turns(found, 1433) == [std.sys.SocketAddr.parse_ip(ip, 1433)? for ip in sorted] }
+}
+
+test "a name without a usable address" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            let w = parrot([])?
+            w.addresses = ["", "nonsense"]
+            within<Error>(shore, move w) { assert refusal(plain_settings()) is .Some(.Protocol(why)) && why == "the server's name has no usable address" }
         }
     }
 }
@@ -222,7 +275,7 @@ test "TLS for the login, for everything, or from the start" {
 }
 
 /// Looks up nothing and connects to nobody once it is cancelled.
-priv fn dial_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+priv fn dial_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) }
     match move (try dial("localhost", FIRST_PORT + 9, .None)) {
         .Ok(fd) => std.sys.Net.close_quiet(move fd),

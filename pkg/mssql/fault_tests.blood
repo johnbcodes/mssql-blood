@@ -82,8 +82,8 @@ priv fn attacked_settings() -> Config {
     config
 }
 
-/// Logs in on a server that sends the client on to another, which does piece 1.
-priv fn follow_a_redirect(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
+/// Logs in on the server that is there, wherever the way leads, and has it do piece 1.
+priv fn arrive(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
     let wrong: Option<str> = .None
     let r: Result<(), Error> = try {
@@ -106,7 +106,23 @@ test "connecting, whatever fails" {
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             crip.assault("connect", .{ depth: 2 }) {
                 start_over(shore)
-                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { follow_a_redirect(shore) }
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { arrive(shore) }
+            }.assert_survived()
+        }
+    }
+}
+
+test "looking for an address that answers, whatever fails" {
+    let there = workshop()?
+    provide { crip.Plot.Live, ossl.Native } {
+        let shore = std.sync.Shared.new_mutex<World>(World {
+            scripts: [move there], addresses: ["10.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.1"], distance_ns: 100_000_000,
+        })
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            crip.assault("look for an address", .{ depth: 2 }) {
+                start_over(shore)
+                provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { arrive(shore) }
             }.assert_survived()
         }
     }

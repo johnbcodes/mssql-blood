@@ -4,6 +4,9 @@ namespace mssql
 /// More hops than this and the servers are sending us in circles.
 priv const MAX_REDIRECTS: u64 = 10
 
+/// How long an address may take to answer before we try the next one as well, as RFC 8305 suggests.
+priv const HEAD_START_NS: u64 = 250_000_000
+
 /// Where a login goes.
 priv struct Target {
     host: str,
@@ -174,24 +177,78 @@ priv fn hand_over(mut c: Client, token: std.Redacted<str>, to: Target, deadline:
     }
 }
 
-/// Tries the host's addresses in turn, sharing the time left between them.
-priv fn dial(host: str, port: u16, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+/// An address that has not answered yet.
+priv linear struct Attempt { fd: std.os.Fd, id: u64 }
+
+/// Connects to whichever of the host's addresses answers first. Each gets a head start over the
+/// next, unless it fails before, so a good first address is the only one that hears from us.
+priv fn dial(host: str, port: u16, deadline: Option<u64>) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
     let found = try { std.sys.Dns.resolve(host)? } catch { e => fail .Dns(e) }
+    let all = by_turns(found, port)
+    let poller = sys(try std.sys.Poll.open())?
+    defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller) }
+    let trying = Vec.new_linear<Attempt>()
+    defer Vec.drain_with(move trying) { move a => { let Attempt { fd, .. } = move a; std.sys.Net.close_quiet(move fd) } }
     let last = Error.Protocol("the server's name has no usable address")
-    for i in 0..found.len() {
-        let Ok(addr) = (try std.sys.SocketAddr.parse_ip(found[i], port)) else { continue }
+    let next = 0u64
+    let next_at = std.sys.Clock.now()
+    while next < all.len() || trying.len_linear() > 0 {
         if std.tasks.scope_cancelled() { fail .Cancelled }
-        let limit = left_until(deadline)?.map() { move ns =>
-            let share = ns / (found.len() - i) + 1
-            std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
+        let left = left_until(deadline)?
+        let now = std.sys.Clock.now()
+        if next < all.len() && now >= next_at {
+            let id = next
+            next += 1
+            match move (try std.sys.Net.connect_start(all[id])) {
+                .Ok(.Connected { fd }) => return move fd,
+                .Ok(.InProgress { fd }) => {
+                    next_at = now.saturating_add(HEAD_START_NS)
+                    errdefer std.sys.Net.close_quiet(move fd)
+                    sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: id }, interest_in(WRITES)))?
+                    trying.push_linear(Attempt { fd: move fd, id })
+                }
+                .Err(e) => last = unreached(move e),
+            }
+            continue
         }
-        match move (try std.sys.Net.connect(addr, limit)) {
-            .Ok(fd) => return move fd,
-            .Err(e) => last = if e.kind is .TimedOut { .Timeout } else { .Io(move e) },
+        let patience = if next < all.len() { sooner(left, .Some(next_at - now)) } else { left }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = sys(try std.sys.Poll.wait(mut poller, mut events, patience))?
+        for ev in events {
+            for i in 0..trying.len_linear() {
+                if trying[i].id != ev.token.raw { continue }
+                sys(try std.sys.Poll.deregister_fd(mut poller, trying[i].fd.borrow()))?
+                let Ok(Attempt { fd, .. }) = (try trying.swap_remove(i)) else { break }
+                match move (try std.sys.Net.connect_finish(fd)) {
+                    .Ok(_) => return move fd,
+                    .Err(e) => { std.sys.Net.close_quiet(move fd); last = unreached(move e); next_at = now }
+                }
+                break
+            }
         }
     }
     fail move last
 }
+
+/// The addresses in the order to try them. That is how the system sorted them, except that IPv4 and
+/// IPv6 take turns, since often all of one kind are out of reach.
+priv fn by_turns(found: Vec<str>, port: u16) -> Vec<std.sys.SocketAddr> {
+    let kind: Vec<std.sys.SocketAddr> = []
+    let other: Vec<std.sys.SocketAddr> = []
+    for ip in found {
+        let Ok(a) = (try std.sys.SocketAddr.parse_ip(ip, port)) else { continue }
+        if kind.is_empty() || a.is_v4() == kind[0].is_v4() { kind.push(a) } else { other.push(a) }
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(kind.len(), other.len()) {
+        if i < kind.len() { out.push(kind[i]) }
+        if i < other.len() { out.push(other[i]) }
+    }
+    out
+}
+
+priv fn unreached(move e: std.sys.IoError) -> Error { if e.kind is .TimedOut { .Timeout } else { .Io(move e) } }
 
 priv fn prepare_tls(config: Config, host: str) -> Option<ossl.Tls> needs { ossl.Native } fails { Error } {
     if config.encrypt is .Never { return .None }
@@ -208,7 +265,6 @@ priv fn open_wire(config: Config, to: Target, deadline: Option<u64>) -> Wire
     errdefer { if move session is .Some(t) { t.close() } }
     let fd = dial(to.host, to.port, deadline)?
     errdefer std.sys.Net.close_quiet(move fd)
-    sys(try std.sys.Net.set_nonblocking(fd, true))?
     let poller = sys(try std.sys.Poll.open())?
     errdefer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller) }
     sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?

@@ -65,6 +65,22 @@
       "key": "4868a8a275aa429cea84d7a0e5213bcd"
     },
     {
+      "file": "pkg/mssql/connect.blood",
+      "mutator": "RangeBound",
+      "before": "for i in 0..trying.len_linear() {",
+      "after": "for i in 0..=trying.len_linear() {",
+      "reason": "the loop always ends before the last round, or does nothing in it",
+      "key": "4eb553950186917a73bdd07876afcb34"
+    },
+    {
+      "file": "pkg/mssql/connect.blood",
+      "mutator": "RangeBound",
+      "before": "for i in 0..std.num.max(kind.len(), other.len()) {",
+      "after": "for i in 0..=std.num.max(kind.len(), other.len()) {",
+      "reason": "the loop always ends before the last round, or does nothing in it",
+      "key": "7e35d3441e70504055fbab6e21b162ef"
+    },
+    {
       "file": "pkg/mssql/instance.blood",
       "mutator": "IntegerLiteral",
       "before": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?",

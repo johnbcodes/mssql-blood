@@ -209,7 +209,7 @@ blood test
 ```
 
 - `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
-- Connecting to `localhost` takes about 2 seconds longer if the server listens only on IPv4, because Windows tries IPv6 first. Use `127.0.0.1` for such a server.
+- Connecting to `localhost` takes about a quarter of a second longer if the server listens only on IPv4, because Windows tries IPv6 first and is slow to say that nobody listens there. Use `127.0.0.1` for such a server.
 - `ossl.Trust.System`, the default, means the certificate store of Windows. Windows fetches some trusted roots only when they are first needed, which OpenSSL does not ask it to do, so a valid certificate from a less common authority may be refused.
 
 ### Continuous integration

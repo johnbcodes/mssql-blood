@@ -28,7 +28,7 @@ layer Server(script: std.sync.Shared<std.sync.Mutex<Script>>): Peer, std.sys.Net
 
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] }
 
-    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         // Every connection meets the same server, also after a redirect.
         std.sync.Shared.with_mutex<Script, ()>(script) { mut s =>
             s.used = 0
@@ -36,7 +36,7 @@ layer Server(script: std.sync.Shared<std.sync.Mutex<Script>>): Peer, std.sys.Net
             s.arrived.clear()
             s.sent.clear()
         }
-        std.os.from_raw(1000)
+        .Connected { fd: std.os.from_raw(1000) }
     }
     fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Script, u64>(script) { mut s =>
@@ -77,7 +77,7 @@ layer Server(script: std.sync.Shared<std.sync.Mutex<Script>>): Peer, std.sys.Net
     fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
     fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
     fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
-    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail nothing_yet() }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail nothing_yet() }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail nothing_yet() }
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail nothing_yet() }
     fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail nothing_yet() }

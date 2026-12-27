@@ -12,7 +12,7 @@ bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.
 priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
 
 priv fn settings(port: u16, encrypt: Encrypt) -> Config {
-    // Not "localhost": Windows tries ::1 first, where nobody listens, and takes 2 seconds to give up.
+    // Not "localhost": Windows tries ::1 first, where nobody listens, and does not say so at once.
     Config { host: "127.0.0.1", port, user: "sa", password: std.Redacted.new("pässword"), encrypt, trust: .Pem(std.bytes.of_str(CERT)), timeout: std.time.millis(5000) }
 }
 
@@ -46,6 +46,26 @@ priv fn converse(security: mssql_mock.Security, encrypt: Encrypt) -> Option<str>
 test "a client talks in the clear" { provide { Machine } { assert converse(.Plain, .Never)? is .None } }
 test "a client talks through TLS inside PRELOGIN" { provide { Machine } { assert converse(.Tls(identity()), .On)? == .Some("TLSv1.2") } }
 test "a client talks TDS 8.0" { provide { Machine } { assert converse(.Strict(identity()), .Strict)? == .Some("TLSv1.3") } }
+
+test "an address where nobody listens costs little time" {
+    provide { Machine } {
+        let state = std.sync.Mutex.new(mssql_mock.State.from_script(mssql_mock.Script.new()?))
+        defer let_go(move state)
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let config = settings(mssql_mock.port_of(state)?, .Never)
+            config.host = "both.test"
+            provide { std.sys.Dns.Memory } {
+                std.sys.DnsTable.set("both.test", ["::1", "127.0.0.1"])
+                let began = std.sys.Clock.now()
+                connect(config)?.close()
+                // Windows takes 2 seconds to say that nobody listens at ::1.
+                assert std.sys.Clock.now() - began < 1_500_000_000
+            }
+        }
+    }
+}
 
 /// Runs `body` with a client of a plain mock.
 @inline priv fn with_client<E>(move script: mssql_mock.Script, body: |mut Client, std.sync.Mutex<mssql_mock.State>| -> () fails E)
