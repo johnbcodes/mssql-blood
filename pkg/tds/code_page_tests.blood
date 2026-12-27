@@ -158,9 +158,9 @@ test "each page keeps to its own table" {
 test "how the pages divide their bytes" {
     // Without pairs, every byte has a meaning. With them, no character is both a byte and a pair.
     for i in 512u64..SINGLES.len() { assert SINGLES[i] != 0 }
-    for i in 0u64..512 {
-        let c = SINGLES[i].to_u64()
-        if c != 0 { assert PAIR_CODES[PAIR_BLOCK[i / 128 * 256 + (c >> 8)].to_u64() * 256 + (c & 255)] == 0 }
+    for i in 0u64..SINGLES.len() {
+        let c = SINGLES[i].to_u32()
+        if c != 0 { assert encode_page(std.text.from_scalar(c), pages()[i / 128])? == [(0x80 + i % 128).to_u8()] }
     }
 }
 

@@ -157,6 +157,20 @@ priv fn measure_text(mut b: std.perf.Bencher, t: Text) -> u64 {
     last
 }
 
+/// `str` to Windows-1251, where most characters are not ASCII.
+pub fn bench_encode_code_page(mut b: std.perf.Bencher) -> u64 {
+    let text = "Привет мир, как дела сегодня?!"
+    b.set_bytes_per_iter(text.len())
+    let last = 0u64
+    while b.step() {
+        match (try Text.encode(text, .{ sort_id: 105 })) {
+            .Ok(t) => last = t.bytes().len().black_box(),
+            .Err(_) => { assert false }
+        }
+    }
+    last
+}
+
 /// A call with eleven parameters.
 pub fn bench_write_call(mut b: std.perf.Bencher) -> u64 {
     let params: Vec<Parameter> = []
@@ -232,6 +246,7 @@ test "the benchmarks do the work they say" {
     assert once(bench_read_packets) == 1024 * 1024
     assert once(bench_text_utf16) == 31
     assert once(bench_text_code_page) == 31
+    assert once(bench_encode_code_page) == 30
     assert once(bench_write_call) > 100
     assert once(bench_write_bulk_rows) > ROWS * 100
     // 257 headers.

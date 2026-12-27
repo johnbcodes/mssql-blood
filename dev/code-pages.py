@@ -98,6 +98,7 @@ def main():
                     if chosen[char] != code:
                         passed_over.append((at << 16) | code)
         assert len([n for n in meaning if n > 255]) == sum(c != 0 for c in doubles[-LEADS * TRAILS :]), number
+    blocks.update((at // 128, char >> 8) for at, char in enumerate(singles) if char)
     ranges = []
     for code in passed_over:
         if ranges and ranges[-1][1] + 1 == code:
@@ -118,8 +119,8 @@ priv const PACKED_PAIRS: str = "{pack(doubles)}"
 priv const PASSED_OVER: [(u32, u32); {len(ranges)}] = [
 {listed}]
 
-/// How many different high bytes the characters of the double-byte pages have, all pages together.
-priv const PAIR_BLOCKS: u64 = {len(blocks)}
+/// How many different high bytes the characters of each page have, all pages together.
+priv const BLOCKS: u64 = {len(blocks)}
 ''')
 
 

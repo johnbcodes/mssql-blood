@@ -826,35 +826,11 @@
     },
     {
       "file": "pkg/tds/code_page.blood",
-      "mutator": "ConditionalExpression",
-      "before": "if code == 0 {",
-      "after": "if true {",
-      "reason": "no character is both a byte and a pair of one page, as a test checks",
-      "key": "2037b6a6a3e910db433221acd9f00db9"
-    },
-    {
-      "file": "pkg/tds/code_page.blood",
-      "mutator": "IntegerLiteral",
-      "before": "if c == 0 { continue }",
-      "after": "if c == 1 { continue }",
-      "reason": "encode_page never looks up U+0000, which is ASCII",
-      "key": "20b9f1efaa81f0518696035a36fb838d"
-    },
-    {
-      "file": "pkg/tds/code_page.blood",
       "mutator": "EqualityOperator",
       "before": "if c == 0 && index < 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
       "after": "if c == 0 && index <= 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
       "reason": "pages without pairs give every byte a meaning, as a test checks",
       "key": "7503bf032ac2b070bfb1180063a69aaa"
-    },
-    {
-      "file": "pkg/tds/code_page.blood",
-      "mutator": "ConditionalExpression",
-      "before": "if c == 0 { continue }",
-      "after": "if false { continue }",
-      "reason": "encode_page never looks up U+0000, which is ASCII",
-      "key": "553274f1ca52412889652ea0ef72beac"
     },
     {
       "file": "pkg/tds/code_page.blood",
@@ -867,10 +843,10 @@
     {
       "file": "pkg/tds/code_page.blood",
       "mutator": "EqualityOperator",
-      "before": "if c <= 0xFFFF {",
-      "after": "if c < 0xFFFF {",
+      "before": "let code = if c <= 0xFFFF { CODES[CODE_BLOCK[index * 256 + (c >> 8)].to_u64() * 256 + (c & 255)].to_u64() } else { 0 }",
+      "after": "let code = if c < 0xFFFF { CODES[CODE_BLOCK[index * 256 + (c >> 8)].to_u64() * 256 + (c & 255)].to_u64() } else { 0 }",
       "reason": "no page has U+FFFF",
-      "key": "abc91635066419e3dcfd184943310a09"
+      "key": "2af89ae73432d04419b9b1fa4f0d62ad"
     },
     {
       "file": "pkg/tds/code_page.blood",

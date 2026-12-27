@@ -66,14 +66,25 @@ priv const SINGLES: [u16; 2048] = unpack_singles()
 /// What pairs mean on each double-byte page.
 priv const PAIRS: [u16; 96264] = unpack_pairs()
 
-/// The way back for the double-byte pages: `block` has, for each page and high byte of a
-/// character, the number of the 256 entries of `pairs` that hold its pairs. Block 0 is empty.
-priv struct Reverse { block: [u16; 1024], pairs: [u16; 124416] }
+/// The way back: `block` has, for each page and high byte of a character, the number of the 256
+/// entries of `codes` that hold its bytes or pairs. Block 0 is empty.
+priv struct Reverse { block: [u16; 4096], codes: [u16; 141824], blocks: u64 }
+
+/// Notes that a page writes the character `c` as `code`, and in no other way.
+priv fn Reverse.put(mut r: Reverse, page: u64, c: u64, code: u64) {
+    let at = page * 256 + (c >> 8)
+    if r.block[at] == 0 {
+        r.blocks += 1
+        r.block[at] = r.blocks.to_u16()
+    }
+    let entry = r.block[at].to_u64() * 256 + (c & 255)
+    assert r.codes[entry] == 0
+    r.codes[entry] = code.to_u16()
+}
 
 @budget(max_steps: 60000000)
-priv fn reverse_pairs() -> Reverse {
-    let out = Reverse { block: [0; 1024], pairs: [0; 124416] }
-    let blocks: u64 = 0
+priv fn reverse() -> Reverse {
+    let out = Reverse { block: [0; 4096], codes: [0; 141824], blocks: 0 }
     let skip: u64 = 0
     for i in 0..PAIRS.len() {
         let c = PAIRS[i].to_u64()
@@ -84,20 +95,19 @@ priv fn reverse_pairs() -> Reverse {
         let key = (page << 16) | pair
         while skip < PASSED_OVER.len() && PASSED_OVER[skip].1.to_u64() < key { skip += 1 }
         if skip < PASSED_OVER.len() && PASSED_OVER[skip].0.to_u64() <= key { continue }
-        let at = page * 256 + (c >> 8)
-        if out.block[at] == 0 {
-            blocks += 1
-            out.block[at] = blocks.to_u16()
-        }
-        out.pairs[out.block[at].to_u64() * 256 + (c & 255)] = pair.to_u16()
+        out.put(page, c, pair)
     }
-    assert blocks == PAIR_BLOCKS
+    for i in 0..SINGLES.len() {
+        let c = SINGLES[i].to_u64()
+        if c != 0 { out.put(i / 128, c, 0x80 + i % 128) }
+    }
+    assert out.blocks == BLOCKS
     out
 }
 
-priv const REVERSE: Reverse = reverse_pairs()
-priv const PAIR_BLOCK: [u16; 1024] = REVERSE.block
-priv const PAIR_CODES: [u16; 124416] = REVERSE.pairs
+priv const REVERSE: Reverse = reverse()
+priv const CODE_BLOCK: [u16; 4096] = REVERSE.block
+priv const CODES: [u16; 141824] = REVERSE.codes
 
 /// Where a page is in the tables. The first four have pairs.
 priv fn page_index(page: u16) -> Option<u64> {
@@ -181,13 +191,7 @@ priv fn encode_page(s: str, page: u16) -> Vec<u8> fails { Error } {
     for scalar: u32 in s.chars() {
         let c = scalar.to_u64()
         if c < 0x80 { out.push(c.to_u8()); continue }
-        let code: u64 = 0
-        if c <= 0xFFFF {
-            if index < 4 { code = PAIR_CODES[PAIR_BLOCK[index * 256 + (c >> 8)].to_u64() * 256 + (c & 255)].to_u64() }
-            if code == 0 {
-                for b in 0..128 { if SINGLES[index * 128 + b].to_u64() == c { code = 0x80 + b; break } }
-            }
-        }
+        let code = if c <= 0xFFFF { CODES[CODE_BLOCK[index * 256 + (c >> 8)].to_u64() * 256 + (c & 255)].to_u64() } else { 0 }
         if code == 0 { fail .Unsupported("the character \"${std.text.from_scalar(scalar)}\" in code page $page") }
         if code > 0xFF { out.push((code >> 8).to_u8()) }
         out.push((code & 0xFF).to_u8())

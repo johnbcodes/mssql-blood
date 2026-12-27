@@ -25,5 +25,5 @@ priv const PASSED_OVER: [(u32, u32); 14] = [
     (0x3F9FA, 0x3F9FD),
 ]
 
-/// How many different high bytes the characters of the double-byte pages have, all pages together.
-priv const PAIR_BLOCKS: u64 = 485
+/// How many different high bytes the characters of each page have, all pages together.
+priv const BLOCKS: u64 = 553
