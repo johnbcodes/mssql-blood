@@ -8,24 +8,24 @@ Lock {
       commit: "6229600355a13311dd50e619bf30e9d9867ef7ae"
       hash: "blake3:e93d02cf79b0eddb2a5473c1f3166fb597aa6c46d0481bb16abdebff2232cfd8"
       test_only: true
-      caps: [.Fs]
+      caps: [.Clock, .Fs, .Net]
     }
     LockedDep {
       name: "pool"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:e38b6d11e0d7f5500e24d2acd42c2920424e56ad9aec06226acffa4286958c1d"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:9ce12f36af4f3d80dd37431fd7c5f24d68ae0c55bf3a2cff37c7d1f805b652e0"
       path: "pkg/pool"
     }
     LockedDep {
       name: "sql"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:4629c754a6534ac50d9d9d8a9594e36ab065b7bf7fc43f170ddf542333f7a7a1"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:66e201234911c1ae2f3455c628c02e4b4d70c86ef8803deec1b83829155a67a0"
       path: "pkg/sql"
       caps: [.Clock]
     }

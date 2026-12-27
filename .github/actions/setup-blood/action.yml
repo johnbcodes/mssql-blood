@@ -5,7 +5,7 @@ description: Installs the version of Blood named in SHA256SUMS.txt, if the downl
 inputs:
   installer-commit:
     description: The commit of anomalyco/blood to take the installer from
-    default: f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+    default: 427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
   sanitizers:
     description: Whether to install what Clang 18 needs for sanitizers and fuzzing, on Linux. The job sets BLOOD_CC.
     default: "false"
