@@ -49,6 +49,23 @@ test "requests that the system takes in pieces" {
     }
 }
 
+priv fn vain_reads(shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 { std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.vain_reads } }
+
+test "nobody reads before there can be an answer" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, ossl.Native } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            told<Error>(shore, [slow_answer()?, slow_answer()?]) { mut c =>
+                slow_down(shore, 4)
+                // The first of the 3 packets is waited for. After that more may be here already, so the client
+                // looks before it waits.
+                for i in 1u64..3 { assert c.batch("x")?.affected == [1, 2, 3] && vain_reads(shore) == 2 * i }
+            }?
+        }
+    }
+}
+
 test "a server that talks before it listens" {
     let shore = nowhere()
     provide { crip.Plot.Live, ossl.Native } {

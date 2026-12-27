@@ -133,6 +133,8 @@ priv linear struct World {
     questions: Vec<Vec<u8>> = [],
     letterboxes: Vec<Letterbox> = [],
     posts: Vec<Post> = [],
+    /// How often the client read from a line when there was nothing.
+    vain_reads: u64 = 0,
     /// How often the client waited for mail.
     mail_waits: u64 = 0,
     /// Where the client tried to connect, and how long after the start.
@@ -614,7 +616,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
             w.serve(at)
             w.land(at)
             let n = std.num.min(max, w.lines[at].out.len())
-            if n == 0 && !w.lines[at].ended { return .None }
+            if n == 0 && !w.lines[at].ended { w.vain_reads += 1; return .None }
             let part = w.lines[at].out.view_range(0, n).to_vec()
             w.lines[at].out.consume(n)
             .Some(move part)
@@ -733,7 +735,7 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
             for _look in 0..2 {
                 w.serve(at)
                 w.land(at)
-                if w.lines[at].ended || (reads && w.lines[at].out.len() > 0) || (writes && (w.window is .None || w.lines[at].room > 0)) { return true }
+                if w.lines[at].ended || (reads && (w.lines[at].snaps || w.lines[at].out.len() > 0)) || (writes && (w.window is .None || w.lines[at].room > 0)) { return true }
                 let next: Option<u64> = if reads { w.lines[at].session.due() } else { .None }
                 if reads && !w.lines[at].coming.is_empty() { next = .Some(w.lines[at].coming_at) }
                 if writes && (w.patient || w.lines[at].out.len() == 0) {

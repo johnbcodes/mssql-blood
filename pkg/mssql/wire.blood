@@ -22,6 +22,8 @@ priv linear struct Wire {
     packets: tds.PacketReader,
     /// The server has said that nothing follows.
     ended: bool = false,
+    /// Something was sent, and nothing was read since. The answer takes the server a moment.
+    asked: bool = false,
 }
 
 priv fn wire_close(move w: Wire) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
@@ -78,6 +80,7 @@ priv fn wire_flush(mut w: Wire) needs { std.sys.Net } fails { Error } {
 
 /// Appends what has arrived to `raw`. False if that is nothing yet.
 priv fn wire_receive(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    w.asked = false
     if w.ended { fail .Closed }
     let n = try { std.sys.Net.recv_upto(w.fd, mut w.raw, READ_CHUNK)? } catch {
         std.sys.IoError { kind, path } => { if kind is .WouldBlock { return false }; fail .Io(.{ kind, path: path.clone() }) }
@@ -107,6 +110,9 @@ priv fn wire_next(mut w: Wire, deadline: Option<u64>) -> tds.Packet
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     while true {
         if wire(try w.packets.next())? is .Some(p) { return move p }
+        // Reading right after a request finds nothing, and then has to wait anyway. Behind TLS, the server
+        // may have ended the talk without hanging up, and then there is nothing to wait for.
+        if w.asked && !w.ended { wire_wait(mut w, READS, deadline)? }
         if wire_receive(mut w)? { wire_decode(mut w)? } else { wire_wait(mut w, READS, deadline)? }
     }
     fail .Closed
@@ -142,7 +148,7 @@ priv fn wire_message(mut w: Wire, deadline: Option<u64>) -> Vec<u8>
 priv fn wire_send_all(mut w: Wire, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     while true {
         wire_flush(mut w)?
-        if w.tx.len() == 0 { return }
+        if w.tx.len() == 0 { w.asked = true; return }
         let room = w.packets.pending() < READ_AHEAD
         wire_wait(mut w, if room { READS | WRITES } else { WRITES }, deadline)?
         if room && wire_receive(mut w)? { wire_decode(mut w)? }
