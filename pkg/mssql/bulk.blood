@@ -213,11 +213,27 @@ priv fn put_values(mut out: std.bytes.Bytes, row: [tds.Value], columns: [tds.Col
         let at = if from.is_empty() { i } else { from[i] }
         let info = columns[i].info
         let done: Result<(), tds.Error> = try {
-            if converted(row[at], info)? is .Some(v) { tds.write_bulk_value(mut out, v, info)? } else { tds.write_bulk_value(mut out, row[at], info)? }
+            if stays(row[at], info) { tds.write_bulk_value(mut out, row[at], info)? }
+            else if converted(row[at], info)? is .Some(v) { tds.write_bulk_value(mut out, v, info)? } else { tds.write_bulk_value(mut out, row[at], info)? }
         }
         if done is .Err(e) { return .Some("column \"${columns[i].name}\": ${wire_text(e)}") }
     }
     .None
+}
+
+/// Whether the value is of a common kind that `converted` leaves as it is. This takes much less time
+/// than asking that. False says nothing.
+priv fn stays(v: tds.Value, t: tds.TypeInfo) -> bool {
+    match v {
+        .Null | .Bit(_) | .Float(_) | .Date(_) | .Time(_) | .DateTime2 { .. } | .Guid(_) | .Binary(_) => true,
+        .TinyInt(_) => t.id is .IntN && t.len == 1,
+        .SmallInt(_) => t.id is .IntN && t.len == 2,
+        .Int(_) => t.id is .IntN && t.len == 4,
+        .BigInt(_) => t.id is .IntN && t.len == 8,
+        .Text(.Utf16(_)) => t.id is .NVarChar | .NChar,
+        .Text(.CodePage { collation, .. }) => t.id is .VarChar | .Char && collation == t.collation,
+        _ => false,
+    }
 }
 
 /// The value as a column of type `t` takes it, or `None` if it can stay as it is.

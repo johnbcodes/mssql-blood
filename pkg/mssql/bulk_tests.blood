@@ -338,3 +338,26 @@ test "a bulk copy given up half way" {
         }
     }
 }
+
+test "values that stay as they are" {
+    let latin = tds.Collation.latin1()
+    let values: Vec<tds.Value> = [
+        .Null, .Bit(true), .TinyInt(1), .SmallInt(1), .Int(1), .BigInt(1), .Real(1.0), .Float(1.0), .Decimal(tds.Decimal { lo: 1, precision: 5, scale: 0 }),
+        .Date(1), .Time(1), .DateTime2 { days: 1, ticks: 1 }, .Guid(std.Uuid.nil()), .Binary([1]),
+        .Text(.from_str("a")), .Text(.Utf8([0x61])), .Text(.CodePage { bytes: [0x61], collation: latin }), .Xml([0x61, 0]), .Json([0x61]),
+    ]
+    let types: Vec<tds.TypeInfo> = [
+        .bit(), .int(1), .int(2), .int(4), .int(8), .float(4), .float(8), .decimal(5, 0), .decimal(9, 2), .nvarchar(5), .nvarchar_max(),
+        tds.TypeInfo { id: .NChar, len: 10 }, .varchar(5, latin), .varchar(5, .{ info: 0x0411 }), tds.TypeInfo { id: .Char, len: 5, collation: latin },
+        .varbinary(5), .time(.DateN, 0), .time(.DateTime2N, 7),
+    ]
+    for v in values { for t in types { if stays(v, t) { assert converted(v, t)? is .None } } }
+    // Each of these has just one type that suits it.
+    for (v, own) in [(tds.Value.TinyInt(1), 1u32), (.SmallInt(1), 2), (.Int(1), 4), (.BigInt(1), 8)] {
+        for size in [1u32, 2, 4, 8] { assert stays(v, .int(size)) == (size == own) }
+        assert !stays(v, .decimal(9, 0))
+    }
+    assert stays(.Null, .int(4)) && stays(.Text(.from_str("a")), .nvarchar(5)) && !stays(.Text(.from_str("a")), .varchar(5, latin))
+    let narrow = tds.Value.Text(.CodePage { bytes: [0x61], collation: latin })
+    assert stays(narrow, .varchar(5, latin)) && !stays(narrow, .varchar(5, .{ info: 0x0411 })) && !stays(narrow, .nvarchar(5))
+}

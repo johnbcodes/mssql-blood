@@ -309,8 +309,8 @@ pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.P
     match move (try c.read_item()) { .Ok(item) => move item, .Err(e) => fail c.settle(move e) }
 }
 
-/// Reads the next row into `row`, which can be the same for all of them. This takes less than half of
-/// the work that `next` puts into a row, not counting the network. False if something else comes next,
+/// Reads the next row into `row`, which can be the same for all of them. This takes about 60% of
+/// the time that `next` needs for a row, not counting the network. False if something else comes next,
 /// or nothing; `row` is empty then, and `next` says what it is.
 ///
 ///     c.start_batch("SELECT id, name FROM people")?
@@ -328,7 +328,9 @@ pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { s
     match (try c.read_row(mut row)) { .Ok(found) => found, .Err(e) => { row.clear(); fail c.settle(move e) } }
 }
 
-priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+/// Reads a row, or false and puts what else there is into `held`. Without the hint, having two callers
+/// costs `next_row` 5% more instructions.
+@inline(always) priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
     while !wire(try c.tokens.next_row(mut row))? {
         if wire(try c.tokens.next())? is .Some(t) {
             let shown = reveal(mut c, move t)?
@@ -341,14 +343,10 @@ priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { 
 }
 
 priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
-    while true {
-        while wire(try c.tokens.next())? is .Some(t) {
-            let shown = reveal(mut c, move t)?
-            if absorb(mut c, move shown)? is .Some(item) { return .Some(move item) }
-        }
-        if !c.read_on()? { break }
-    }
-    .None
+    // Straight into its own `Vec`: on the way through a `Token`, a row would be copied at every step.
+    let row = Vec.with_capacity<tds.Value>(c.tokens.columns().len())
+    if c.read_row(mut row)? { return .Some(.Row(move row)) }
+    std.mem.replace(mut c.held, .None)
 }
 
 /// Waits for more of the answer, once all that is here has been read. False if there is no more.
