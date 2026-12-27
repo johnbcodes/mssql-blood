@@ -70,6 +70,9 @@ priv const PAIRS: [u16; 96264] = unpack_pairs()
 /// entries of `codes` that hold its bytes or pairs. Block 0 is empty.
 priv struct Reverse { block: [u16; 4096], codes: [u16; 141824], blocks: u64 }
 
+// The compiler builds this table again for every mutant here, which takes minutes in all.
+// pathogen disable: the compiler checks the table as it builds it, and tests write every character
+
 /// Notes that a page writes the character `c` as `code`, and in no other way.
 priv fn Reverse.put(mut r: Reverse, page: u64, c: u64, code: u64) {
     let at = page * 256 + (c >> 8)
@@ -104,6 +107,7 @@ priv fn reverse() -> Reverse {
     assert out.blocks == BLOCKS
     out
 }
+// pathogen restore
 
 priv const REVERSE: Reverse = reverse()
 priv const CODE_BLOCK: [u16; 4096] = REVERSE.block
