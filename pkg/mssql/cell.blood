@@ -20,40 +20,11 @@ priv fn derived(root: [u8], purpose: str) -> [u8; 32] {
     std.crypto.hmac_sha256(root, salt.bytes())
 }
 
-/// The tag covers the version, too, and ends with the version's length.
-priv fn CellKey.tag(k: CellKey, body: [u8]) -> [u8; 32] {
-    let m = std.crypto.HmacSha256.new(k.mac)
-    m.update([CELL_VERSION])
-    m.update(body)
-    m.update([1u8])
-    m.finish()
-}
-
-priv fn seal_bytes(k: CellKey, plain: [u8], randomized: bool) -> Vec<u8> needs { ossl.Native } fails { Error } {
-    let iv = if randomized { crypto(try ossl.random(ossl.AES_BLOCK_LEN))? }
-        else { std.crypto.hmac_sha256(k.iv, plain)[0..ossl.AES_BLOCK_LEN].to_vec() }
-    let body = iv.clone()
-    let hidden = crypto(try ossl.aes_encrypt(k.cipher, iv, plain))?
-    body.push_bytes(hidden)
-    let tag = k.tag(body)
-    let out: Vec<u8> = [CELL_VERSION]
-    out.push_bytes(tag)
-    out.push_bytes(body)
-    out
-}
-
-priv fn open_bytes(k: CellKey, sealed: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
-    if sealed.len() < CELL_HEADER_LEN + ossl.AES_BLOCK_LEN { fail .Encryption("an encrypted value of ${sealed.len()} bytes is too short") }
-    if sealed[0] != CELL_VERSION { fail .Encryption("an encrypted value has the unknown version ${sealed[0]}") }
-    let body = sealed[1 + TAG_LEN..]
-    let tag = k.tag(body)
-    if !std.crypto.ct_eq(tag, sealed[1..1 + TAG_LEN]) { fail .Encryption("an encrypted value was changed, or has another key") }
-    crypto(try ossl.aes_decrypt(k.cipher, body[0..ossl.AES_BLOCK_LEN], body[ossl.AES_BLOCK_LEN..]))?
-}
-
 /// All it takes to encrypt and decrypt one column or parameter.
 priv struct Lock {
     key: CellKey,
+    /// Has `key.mac` in it already, which takes as long as the tag of a short value.
+    mac: std.crypto.HmacSha256,
     randomized: bool,
     /// The type of the values, and that of the encrypted bytes.
     info: tds.TypeInfo,
@@ -67,21 +38,52 @@ priv fn lock_of(key: CellKey, how: tds.Cipher, sealed: tds.TypeInfo) -> Lock fai
     }
     if how.normal_form != tds.NORMAL_FORM { fail .Encryption("version ${how.normal_form} of the rules for encrypted values is not supported") }
     if how.kind != tds.DETERMINISTIC && how.kind != tds.RANDOMIZED { fail .Encryption("encryption type ${how.kind} is not supported") }
-    Lock { key, randomized: how.kind == tds.RANDOMIZED, info: how.info.clone(), sealed: sealed.clone() }
+    Lock { key, mac: .new(key.mac), randomized: how.kind == tds.RANDOMIZED, info: how.info.clone(), sealed: sealed.clone() }
+}
+
+/// The tag covers the version, too, and ends with the version's length.
+priv fn Lock.tag(l: Lock, body: [u8]) -> [u8; 32] {
+    let m = l.mac.fork()
+    m.update([CELL_VERSION])
+    m.update(body)
+    m.update([1u8])
+    m.finish()
+}
+
+priv fn seal_with(l: Lock, plain: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    let iv = if l.randomized { crypto(try ossl.random(ossl.AES_BLOCK_LEN))? }
+        else { std.crypto.hmac_sha256(l.key.iv, plain)[0..ossl.AES_BLOCK_LEN].to_vec() }
+    let body = iv.clone()
+    let hidden = crypto(try ossl.aes_encrypt(l.key.cipher, iv, plain))?
+    body.push_bytes(hidden)
+    let tag = l.tag(body)
+    let out: Vec<u8> = [CELL_VERSION]
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out
+}
+
+priv fn open_with(l: Lock, sealed: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } {
+    if sealed.len() < CELL_HEADER_LEN + ossl.AES_BLOCK_LEN { fail .Encryption("an encrypted value of ${sealed.len()} bytes is too short") }
+    if sealed[0] != CELL_VERSION { fail .Encryption("an encrypted value has the unknown version ${sealed[0]}") }
+    let body = sealed[1 + TAG_LEN..]
+    let tag = l.tag(body)
+    if !std.crypto.ct_eq(tag, sealed[1..1 + TAG_LEN]) { fail .Encryption("an encrypted value was changed, or has another key") }
+    crypto(try ossl.aes_decrypt(l.key.cipher, body[0..ossl.AES_BLOCK_LEN], body[ossl.AES_BLOCK_LEN..]))?
 }
 
 /// Fails with `Usage` if the type cannot hold the value.
 priv fn sealed_value(l: Lock, v: tds.Value) -> tds.Value needs { ossl.Native } fails { Error } {
     if v is .Null { return .Null }
     let plain = asked(try v.normal(l.info))?
-    .Binary(seal_bytes(l.key, plain, l.randomized)?)
+    .Binary(seal_with(l, plain)?)
 }
 
 priv fn opened_value(l: Lock, v: tds.Value) -> tds.Value needs { ossl.Native } fails { Error } {
     match v {
         .Null => .Null,
         .Binary(b) => {
-            let plain = open_bytes(l.key, b)?
+            let plain = open_with(l, b)?
             wire(try tds.Value.from_normal(plain, l.info))?
         }
         _ => fail .Protocol("an encrypted value is not binary"),

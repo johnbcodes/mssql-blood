@@ -392,6 +392,17 @@ int bossl_rsa_verify(const unsigned char *pem, size_t pem_len, const unsigned ch
     return r;
 }
 
+/* Looked up once, since that takes OpenSSL longer than encrypting a short value. It lasts as long as the
+   program. */
+static CRYPTO_ONCE aes_once = CRYPTO_ONCE_STATIC_INIT;
+static EVP_CIPHER *aes_found;
+static void find_aes(void) { aes_found = EVP_CIPHER_fetch(NULL, "AES-256-CBC", NULL); }
+
+/* Without the memory for that, OpenSSL looks it up each time. */
+static const EVP_CIPHER *aes_256_cbc(void) {
+    return CRYPTO_THREAD_run_once(&aes_once, find_aes) == 1 && aes_found ? aes_found : EVP_aes_256_cbc();
+}
+
 /* AES-256 in CBC mode with PKCS #7 padding. `out` needs room for 16 bytes more than there are in `d`. */
 int bossl_aes_cbc(int encrypt, const unsigned char *key, size_t key_len, const unsigned char *iv, size_t iv_len,
                   const unsigned char *d, size_t n, unsigned char *out, size_t out_len) {
@@ -399,7 +410,7 @@ int bossl_aes_cbc(int encrypt, const unsigned char *key, size_t key_len, const u
     if (key_len != 32 || iv_len != 16 || n > INT_MAX - 16 || out_len < n + 16) return FAILED;
     ERR_clear_error();
     EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
-    int ok = x && EVP_CipherInit_ex(x, EVP_aes_256_cbc(), NULL, key, iv, encrypt) == 1 &&
+    int ok = x && EVP_CipherInit_ex(x, aes_256_cbc(), NULL, key, iv, encrypt) == 1 &&
              EVP_CipherUpdate(x, out, &first, d, (int)n) == 1 && EVP_CipherFinal_ex(x, out + first, &last) == 1;
     EVP_CIPHER_CTX_free(x);
     ERR_clear_error();

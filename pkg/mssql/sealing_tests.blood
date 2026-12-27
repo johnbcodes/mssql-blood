@@ -17,6 +17,11 @@ priv fn hex_of(s: str) -> Vec<u8> fails { std.Malformed } {
     out
 }
 
+/// Encrypts and decrypts bytes as they are, without a column.
+priv fn lock_with(k: CellKey, randomized: bool) -> Lock { Lock { key: k, mac: .new(k.mac), randomized, info: .varbinary_max(), sealed: .varbinary_max() } }
+priv fn seal_bytes(k: CellKey, plain: [u8], randomized: bool) -> Vec<u8> needs { ossl.Native } fails { Error } { seal_with(lock_with(k, randomized), plain)? }
+priv fn open_bytes(k: CellKey, sealed: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } { open_with(lock_with(k, false), sealed)? }
+
 /// 1, 2, 3 and so on up to 32.
 priv fn root() -> Vec<u8> { [i.to_u8() for i in 1u64..33] }
 
