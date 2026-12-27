@@ -238,6 +238,18 @@ int bossl_feed(void *p, const unsigned char *d, size_t n) {
     return fits(n) && BIO_write(c->in, d, (int)n) == (int)n ? 1 : FAILED;
 }
 
+static int at_most_int(size_t n) { return fits(n) ? (int)n : INT_MAX; }
+
+/* How many bytes `bossl_drain` has. */
+int bossl_to_drain(void *p) { return at_most_int(BIO_ctrl_pending(((Conn *)p)->out)); }
+
+/* About how many bytes `bossl_read` has. It is too much by what TLS adds to the data, and too little if
+   OpenSSL already holds the first part of a record. */
+int bossl_to_read(void *p) {
+    Conn *c = p;
+    return at_most_int((size_t)SSL_pending(c->ssl) + BIO_ctrl_pending(c->in));
+}
+
 /* Records to send to the peer. */
 int bossl_drain(void *p, unsigned char *d, size_t n) {
     int r = BIO_read(((Conn *)p)->out, d, fits(n) ? (int)n : INT_MAX);

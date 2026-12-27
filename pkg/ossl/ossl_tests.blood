@@ -305,7 +305,7 @@ test "either side can ask for new keys" {
 test "data of every size, in pieces of every size" {
     provide { Native } {
         paired<Error>(Limits {}) { c, s =>
-            // Together with TLS's own bytes, some of these fill what `drain` takes at a time, and one more.
+            // Around the most that fits into one record.
             for size in 16350..16390 {
                 let data: Vec<u8> = [(i % 251).to_u8() for i in 0..size]
                 s.write(data)?
@@ -326,6 +326,44 @@ test "data of every size, in pieces of every size" {
                 step = step * 2 % 1021
             }
             assert got.view_of() == long
+        }?
+    }
+}
+
+test "what a buffer has already stays" {
+    provide { Native } {
+        paired<Error>(Limits {}) { c, s =>
+            let got = std.bytes.Bytes.new()
+            got.push_str("old ")
+            // Nothing to read, and nothing to send.
+            assert c.read(mut got)?
+            c.drain(mut got)
+            assert got.view_of() == std.bytes.of_str("old ")
+            s.write(std.bytes.of_str("new"))?
+            let wire = std.bytes.Bytes.new()
+            wire.push_str("before")
+            s.drain(mut wire)
+            assert wire.view_of()[0..6] == std.bytes.of_str("before") && wire.len() > 9
+            c.feed(wire.view_of()[6..])?
+            assert c.read(mut got)? && got.view_of() == std.bytes.of_str("old new")
+            // Data, and then the end.
+            s.write(std.bytes.of_str("er"))?
+            s.shutdown()
+            wire.clear()
+            s.drain(mut wire)
+            c.feed(wire.view_of())?
+            assert !c.read(mut got)? && got.view_of() == std.bytes.of_str("old newer")
+            // Data, and then something that is not TLS.
+            c.write(std.bytes.of_str("!"))?
+            wire.clear()
+            c.drain(mut wire)
+            wire.push_bytes([0x17, 3, 3, 0, 32])
+            for _i in 0..32 { wire.push_byte(0) }
+            s.feed(wire.view_of())?
+            got.clear()
+            got.push_str("old")
+            assert (try s.read(mut got)) is .Err(e) && e.message != ""
+            assert got.view_of() == std.bytes.of_str("old!")
         }?
     }
 }

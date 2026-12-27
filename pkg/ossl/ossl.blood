@@ -11,8 +11,10 @@ pub shareable extern service ossl.Native {
     priv fn open(c: std.ffi.MutPtr<u8>, @ptr host: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bossl_open"
     priv fn free(c: std.ffi.MutPtr<u8>) = "bossl_free"
     priv fn feed(c: std.ffi.MutPtr<u8>, d: [u8]) -> i32 = "bossl_feed"
+    priv fn to_drain(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_to_drain"
     priv fn drain(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_drain"
     priv fn handshake(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_handshake"
+    priv fn to_read(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_to_read"
     priv fn read(c: std.ffi.MutPtr<u8>, mut d: [u8]) -> i32 = "bossl_read"
     priv fn write(c: std.ffi.MutPtr<u8>, d: [u8]) -> i32 = "bossl_write"
     priv fn rekey(c: std.ffi.MutPtr<u8>) -> i32 = "bossl_rekey"
@@ -62,7 +64,6 @@ pub linear struct Config { priv raw: std.ffi.MutPtr<u8> }
 /// borrow. Two tasks cannot share one, since it is linear.
 pub linear struct Tls { priv raw: std.ffi.MutPtr<u8> }
 
-priv const CHUNK: u64 = 16384
 priv const FAILED: i32 = -1
 priv const CLOSED: i32 = -2
 
@@ -151,12 +152,11 @@ pub fn Tls.feed(t: Tls, records: [u8]) needs { Native } fails { Error } {
 /// Appends the records waiting to go to the peer. Call it after every other operation, failed
 /// ones too, since those leave an alert.
 pub fn Tls.drain(t: Tls, mut out: std.bytes.Bytes) needs { Native } {
-    let buf = std.bytes.Bytes.zeroed(CHUNK)
-    loop () {
-        let n = Native.drain(t.raw, mut buf.slice_mut(0, CHUNK))
-        if n <= 0 { break }
-        out.push_bytes(buf.view_range(0, n.to_u64()))
-        continue()
+    loop (at: u64 = out.len()) {
+        out.resize(at + Native.to_drain(t.raw).to_u64(), 0)
+        if out.len() == at { break }
+        let n = Native.drain(t.raw, mut out.slice_mut(at, out.len()))
+        continue(at + n.to_u64())
     }
 }
 
@@ -171,14 +171,14 @@ pub fn Tls.handshake(t: Tls) -> bool needs { Native } fails { Error } {
 
 /// Appends the data decrypted so far. False once the peer has ended the connection properly.
 pub fn Tls.read(t: Tls, mut out: std.bytes.Bytes) -> bool needs { Native } fails { Error } {
-    let buf = std.bytes.Bytes.zeroed(CHUNK)
-    loop () {
-        let n = Native.read(t.raw, mut buf.slice_mut(0, CHUNK))
+    loop (at: u64 = out.len()) {
+        // One byte more, since OpenSSL needs room even to say that there is nothing left.
+        if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 0) }
+        let n = Native.read(t.raw, mut out.slice_mut(at, out.len()))
+        if n > 0 { continue(at + n.to_u64()) }
+        out.truncate(at)
         if n == FAILED { fail failure(t) }
-        if n == CLOSED { break false }
-        if n == 0 { break true }
-        out.push_bytes(buf.view_range(0, n.to_u64()))
-        continue()
+        break n != CLOSED
     }
 }
 
