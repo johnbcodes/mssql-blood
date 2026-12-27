@@ -13,8 +13,8 @@ Package {
     ]
     test_deps: [
         Dep { name: "mssql_mock", allow_ffi: true }
-        // Blood asks for `.Fs` because of crip's attacks on files, which no test here uses.
-        Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.7.0" }, caps: [.Fs] }
+        // Its rivals call the real clock and network. Blood asks for `.Fs` because of its attacks on files, which no test here uses.
+        Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.7.0" }, caps: [.Clock, .Fs, .Net] }
     ]
     batches: [
         Batch { name: "mssql", include: ["pkg/mssql/*.blood"], exclude: ["pkg/mssql/*_tests.blood"] }
