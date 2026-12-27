@@ -355,7 +355,8 @@ test "values that stay as they are" {
     // Each of these has just one type that suits it.
     for (v, own) in [(tds.Value.TinyInt(1), 1u32), (.SmallInt(1), 2), (.Int(1), 4), (.BigInt(1), 8)] {
         for size in [1u32, 2, 4, 8] { assert stays(v, .int(size)) == (size == own) }
-        assert !stays(v, .decimal(9, 0))
+        // The same length, but another type.
+        assert !stays(v, .decimal(9, 0)) && !stays(v, tds.TypeInfo { id: .FloatN, len: own })
     }
     assert stays(.Null, .int(4)) && stays(.Text(.from_str("a")), .nvarchar(5)) && !stays(.Text(.from_str("a")), .varchar(5, latin))
     let narrow = tds.Value.Text(.CodePage { bytes: [0x61], collation: latin })

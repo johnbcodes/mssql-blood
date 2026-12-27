@@ -34,6 +34,14 @@
     },
     {
       "file": "pkg/mssql/bulk.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if stays(row[at], info) { tds.write_bulk_value(mut out, row[at], info)? }",
+      "after": "if false { tds.write_bulk_value(mut out, row[at], info)? }",
+      "reason": "only saves time: converted leaves these values as they are",
+      "key": "12c9ce8bdc242ad74b98463fd96855ff"
+    },
+    {
+      "file": "pkg/mssql/bulk.blood",
       "mutator": "StringLiteral",
       "before": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"\" }",
       "after": "let name = if answer.rows[0][next] is .Text(t) { wire(try t.text())? } else { \"pathogen was here\" }",
