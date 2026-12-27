@@ -1,0 +1,119 @@
+/// The program: runs the benchmarks and compares them with earlier runs.
+namespace bench
+
+priv const USAGE: str = "Measures the SQL Server client without a network.
+
+Usage: blood run bench.main --release -- [OPTIONS] [NAME...]
+
+  NAME              Run only the benchmarks whose name contains this
+      --save FILE     Keep the results
+      --compare FILE  Show the change since those results
+      --list          Name the benchmarks
+"
+
+/// One line of a saved file.
+@derive(std.Json)
+struct Saved { name: str, ns: f64, instructions: Option<f64>, allocations: f64, copies: f64, heap: f64, calls: Calls }
+
+@derive(Show)
+struct Misuse { why: str }
+
+struct Options { save: str = "", compare: str = "", list: bool = false, names: Vec<str> = [] }
+
+priv fn parse(args: [str]) -> Options fails { Misuse } {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--save" || a == "--compare" {
+            if i + 1 >= args.len() { fail Misuse { why: "$a needs a file" } }
+            if a == "--save" { o.save = args[i + 1].clone() } else { o.compare = args[i + 1].clone() }
+            i += 1
+        }
+        else if a == "--list" { o.list = true }
+        else if std.text.starts_with(a, "-") { fail Misuse { why: "unknown option $a" } }
+        else { o.names.push(a.clone()) }
+        i += 1
+    }
+    o
+}
+
+priv fn wants(o: Options, name: str) -> bool {
+    for n in o.names { if std.text.contains(name, n) { return true } }
+    o.names.is_empty()
+}
+
+/// Measures one benchmark.
+fn measured(which: u64, move b: std.perf.Bencher) -> (Saved, u64) needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+    let hw = std.perf.HwCounters.open()
+    defer hw.close()
+    let r = Run { b: move b }
+    let sum = run_target(which, mut r, hw)?
+    let report = r.b.finish()
+    let s = report.stats
+    let instructions: Option<f64> = if report.hw is .Some(h) { h.instr_per_iter } else { .None }
+    (Saved { name: NAMES[which], ns: s.median_ns_per_iter, instructions, allocations: s.allocs_per_iter, copies: s.buffer_copies_per_iter, heap: s.heap_bytes_per_iter, calls: r.calls }, sum)
+}
+
+/// Rounded, and at the right of `width` columns.
+priv fn cell(x: f64, width: u64) -> str { right("${(x + 0.5).to_u64()}", width) }
+priv fn right(s: str, width: u64) -> str { if s.len >= width { s.clone() } else { "${std.text.repeat(" ", width - s.len)}$s" } }
+priv fn left(s: str, width: u64) -> str { if s.len >= width { s.clone() } else { "$s${std.text.repeat(" ", width - s.len)}" } }
+
+/// Such as `-12.5%`.
+priv fn change(old: f64, new: f64) -> str {
+    if old == new { return "=" }
+    if old <= 0.0 { return "new" }
+    let tenths = ((new - old).abs() / old * 1000.0 + 0.5).to_u64()
+    if tenths == 0 { return "=" }
+    "${if new < old { "-" } else { "+" }}${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn heading() -> str { "${left("benchmark", 16)}${right("ns", 12)}${right("instructions", 14)}${right("allocs", 9)}${right("copies", 9)}${right("heap bytes", 12)}${right("sends", 7)}${right("reads", 7)}${right("waits", 7)}\n" }
+
+priv fn line(s: Saved) -> str {
+    let instructions = if s.instructions is .Some(n) { cell(n, 14) } else { right("-", 14) }
+    "${left(s.name, 16)}${cell(s.ns, 12)}$instructions${cell(s.allocations, 9)}${cell(s.copies, 9)}${cell(s.heap, 12)}${cell(s.calls.sends.to_f64(), 7)}${cell(s.calls.reads.to_f64(), 7)}${cell(s.calls.waits.to_f64(), 7)}\n"
+}
+
+priv fn difference(old: Saved, new: Saved) -> str {
+    let instructions = if old.instructions is .Some(a) && new.instructions is .Some(b) { change(a, b) } else { "-" }
+    "${left("", 16)}${right(change(old.ns, new.ns), 12)}${right(instructions, 14)}${right(change(old.allocations, new.allocations), 9)}${right(change(old.copies, new.copies), 9)}${right(change(old.heap, new.heap), 12)}${right(change(old.calls.sends.to_f64(), new.calls.sends.to_f64()), 7)}${right(change(old.calls.reads.to_f64(), new.calls.reads.to_f64()), 7)}${right(change(old.calls.waits.to_f64(), new.calls.waits.to_f64()), 7)}\n"
+}
+
+priv fn start(args: [str]) needs { std.sys.Fs, std.sys.Stdio, ossl.Native } fails { Misuse, std.sys.IoError, std.json.Bad, std.Malformed, tds.Error, mssql.Error, ossl.Error } {
+    let o = parse(args)?
+    let picked: Vec<u64> = [i for i in 0..NAMES.len() if wants(o, NAMES[i])]
+    if picked.is_empty() { fail Misuse { why: "no benchmark has such a name; --list shows them all" } }
+    if o.list {
+        for i in picked { std.sys.Stdio.write_out(std.bytes.of_str("${NAMES[i]}\n"))? }
+        return
+    }
+    let before: Vec<Saved> = []
+    if o.compare.len > 0 {
+        for l in std.text.lines(std.sys.Fs.read_text(o.compare)?) { if l.len > 0 { before.push(std.json.decode<Saved>(l)?) } }
+    }
+    let kept = ""
+    std.sys.Stdio.write_out(std.bytes.of_str(heading()))?
+    for i in picked {
+        let (s, _) = measured(i, std.perf.Bencher.new(NAMES[i]))?
+        std.sys.Stdio.write_out(std.bytes.of_str(line(s)))?
+        for old in before { if old.name == s.name { std.sys.Stdio.write_out(std.bytes.of_str(difference(old, s)))? } }
+        kept.push(std.json.encode<Saved>(s))
+        kept.push("\n")
+    }
+    if o.save.len > 0 { std.sys.Fs.write(o.save, std.bytes.of_str(kept))? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { ossl.Native } {
+        try { start(std.os.args())?; 0 } catch {
+            Misuse { why } => { std.sys.Stdio.eprintln("error: $why\n\n$USAGE"); 2 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $kind $path"); 1 }
+            std.json.Bad { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("error: that file was not made with --save"); 1 }
+            ossl.Error { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) | tds.Error.Incomplete { .. } => { std.sys.Stdio.eprintln("error: the server's answers are broken"); 1 }
+            e => { std.sys.Stdio.eprintln("error: ${e.text()}"); 1 }
+        }
+    }
+}

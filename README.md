@@ -22,6 +22,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/ossl` | TLS and cryptography through OpenSSL: the system's version 3 on Linux, Homebrew's 3 or 4 on macOS, version 3 linked in on Windows |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
 | `fuzz` | Fuzz targets for libFuzzer |
+| `bench` | Benchmarks of the client |
 
 ```blood
 let c = mssql.connect(mssql.Config { host: "db.example.com", user: "app", password: std.Redacted.new(move secret) })?
@@ -257,7 +258,17 @@ blood bench pkg/tds --hw --compare before    # after it; exits 2 if it takes mor
 blood bench pkg/tds -k read_text             # only some
 ```
 
-Compare only runs from the same machine and version of Blood. Times vary by a few percent from run to run, instructions hardly at all.
+`bench` measures the client itself, from its methods to the calls to the system: requests, the pool, logins, rows, long values, bulk copy, table-valued parameters, TLS and Always Encrypted. The server is in memory and only repeats answers made before. It is a program, because `blood bench` runs nothing that needs OpenSSL.
+
+```sh
+blood run bench.main --release -- --save before.jsonl       # before a change
+blood run bench.main --release -- --compare before.jsonl    # after it; shows the difference, but does not judge it
+blood run bench.main --release -- rows tls                  # only those with one of these in their names
+```
+
+The last three columns count the calls to the system in one pass. Behind TLS, about half of the encryption is the server's.
+
+Compare only runs from the same machine and version of Blood. Times vary by a few percent, those of `bench` by up to 10, from run to run, instructions hardly at all.
 
 ### Mutation testing
 

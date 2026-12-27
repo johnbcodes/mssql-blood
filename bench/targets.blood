@@ -1,0 +1,243 @@
+/// The benchmarks. Each returns what one pass came to, which has to be the same every time.
+namespace bench
+
+const ROWS: u64 = 1000
+const MEGABYTE: u64 = 1024 * 1024
+
+const NAMES: [str; 16] = [
+    "request", "query", "query_tls", "prepared", "pool", "connect",
+    "rows_batch", "rows_next", "rows_next_row", "rows_tls", "long_value", "long_value_tls",
+    "long_param", "bulk_copy", "table_param", "sealed_rows",
+]
+
+/// One benchmark's measurements.
+struct Run {
+    b: std.perf.Bencher,
+    /// The calls to the system in a pass of its own, after the others.
+    calls: Calls = .{},
+}
+
+/// Runs the benchmark with this place in `NAMES`.
+fn run_target(which: u64, mut r: Run, hw: std.perf.HwCounters) -> u64 needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+    let name = NAMES[which]
+    let settings = mssql.Config { host: "localhost", user: "sa", password: std.Redacted.new("secret"), encrypt: .Never }
+    let secure = std.text.ends_with(name, "_tls")
+    if secure {
+        settings.encrypt = .Strict
+        settings.trust = .Pem(std.bytes.of_str(CERT))
+    }
+    if name == "sealed_rows" { settings.master_keys = [master()] }
+    let first = opening(name == "sealed_rows")?
+    for a in rehearsal(name)? { first.push(a.clone()) }
+    let round = answers(name)?
+    let identity = ossl.Identity.Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) }
+    let setup: Option<ossl.Config> = if secure { .Some(ossl.Config.server(identity, .{ alpn: [tds.TDS_8_ALPN] })?) } else { .None }
+    let server = std.sync.Shared.new_mutex<Prompter>(Prompter { first: move first, round: move round, setup: move setup })
+    defer dismiss(move server)
+    provide { Stage(server), Patience(server), std.sys.Clock.Fixed } { play(name, mut r, hw, server, settings)? }
+}
+
+/// What the server says before the part that is measured, once the client is in.
+priv fn rehearsal(name: str) -> Vec<Vec<u8>> fails { tds.Error } {
+    match name {
+        "prepared" => [reply([.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(1) }), .Done(tds.Done {})])?],
+        // A new connection needs no reset.
+        "pool" => [reply([counted(7)])?],
+        "table_param" => [reply([.Columns(writable_columns()), counted(0)])?],
+        _ => [],
+    }
+}
+
+/// What the server says each time.
+priv fn answers(name: str) -> Vec<Vec<u8>> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+    match name {
+        "request" | "long_param" => [reply([counted(7)])?],
+        "query" | "query_tls" | "prepared" => [customers(1)?],
+        "pool" => [reply([.EnvChange(.ConnectionReset), .Done(tds.Done {})])?, reply([counted(7)])?],
+        "connect" => [],
+        "long_value" | "long_value_tls" => {
+            let photo = tds.Column { name: "photo", info: .varbinary_max() }
+            [reply([.Columns([move photo]), .Row([.Binary(Vec.filled(MEGABYTE, 7u8))]), counted(1)])?]
+        }
+        "bulk_copy" => [reply([.Columns(writable_columns()), counted(0)])?, reply([.Done(tds.Done {})])?, reply([counted(ROWS)])?],
+        "table_param" => [reply([counted(ROWS)])?],
+        "sealed_rows" => [patients()?],
+        _ => [customers(ROWS)?],
+    }
+}
+
+/// Runs `one` again and again.
+priv fn repeat<E>(mut r: Run, hw: std.perf.HwCounters, server: std.sync.Shared<std.sync.Mutex<Prompter>>, one: || -> u64 fails E) -> u64 fails E {
+    let last = 0u64
+    while r.b.step_hw(hw) { last = one()?.black_box() }
+    let _ = calls_since(server)
+    let _ = one()?
+    r.calls = calls_since(server)
+    last
+}
+
+/// The client's part.
+priv fn play(name: str, mut r: Run, hw: std.perf.HwCounters, server: std.sync.Shared<std.sync.Mutex<Prompter>>, settings: mssql.Config) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
+    // A login without TLS, and hanging up.
+    if name == "connect" {
+        return repeat<mssql.Error>(mut r, hw, server) {
+            let c = mssql.connect(settings)?
+            let version = c.server_version.major.to_u64()
+            c.close()
+            version
+        }?
+    }
+    // `request` on a connection from a pool, which resets the session first.
+    if name == "pool" {
+        let all = mssql.Pool.open(settings.clone(), .{})?
+        defer all.close()
+        let _ = pooled(all)?
+        return repeat<mssql.Error>(mut r, hw, server) { pooled(all)? }?
+    }
+    let c = mssql.connect(settings)?
+    defer c.close()
+    match name {
+        // The least that a request can cost.
+        "request" => repeat<mssql.Error>(mut r, hw, server) { c.batch("UPDATE t SET n = 1")?.affected[0] }?,
+        // Three parameters and one row.
+        "query" | "query_tls" => repeat<mssql.Error>(mut r, hw, server) { rows_in(c.query(ONE_CUSTOMER, who())?) }?,
+        // The same with a statement that the server keeps ready.
+        "prepared" => {
+            let p = c.prepare(ONE_CUSTOMER, who())?
+            repeat<mssql.Error>(mut r, hw, server) { rows_in(c.run(p, who())?) }?
+        }
+        // 1000 rows, all at once.
+        "rows_batch" => repeat<mssql.Error>(mut r, hw, server) { rows_in(c.batch("SELECT * FROM customers")?) }?,
+        // The same rows one by one, each in a `Vec` of its own.
+        "rows_next" => repeat<mssql.Error>(mut r, hw, server) {
+            c.start_batch("SELECT * FROM customers")?
+            let n = 0u64
+            while c.next()? is .Some(item) { if item is .Row(_) { n += 1 } }
+            n
+        }?,
+        // The same rows one by one, all in the same `Vec`.
+        "rows_next_row" | "rows_tls" | "sealed_rows" => repeat<mssql.Error>(mut r, hw, server) { c.start_batch("SELECT * FROM customers")?; count_rows(mut c)? }?,
+        // A value of a megabyte.
+        "long_value" | "long_value_tls" => {
+            r.b.set_bytes_per_iter(MEGABYTE)
+            repeat<mssql.Error>(mut r, hw, server) { length_in(c.batch("SELECT photo FROM customers")?) }?
+        }
+        // A parameter of a megabyte.
+        "long_param" => {
+            r.b.set_bytes_per_iter(MEGABYTE)
+            let params = [mssql.Param.bytes("photo", Vec.filled(MEGABYTE, 7u8))]
+            repeat<mssql.Error>(mut r, hw, server) { c.query("UPDATE customers SET photo = @photo", params)?.affected[0] }?
+        }
+        // 1000 rows, with the question about the table that comes before them.
+        "bulk_copy" => {
+            let rows = [customer(i) for i in 0..ROWS]
+            repeat<mssql.Error>(mut r, hw, server) { c.bulk_copy("customers", .{}, rows)? }?
+        }
+        // A table of 1000 rows, filled anew each time.
+        _ => {
+            let rows = [customer(i) for i in 0..ROWS]
+            let t = c.table("dbo.customer_list", [])?
+            repeat<mssql.Error>(mut r, hw, server) {
+                t.clear()
+                for row in rows { t.add(row)? }
+                c.query("INSERT INTO customers SELECT * FROM @t", [mssql.Param.table("t", t)])?.affected[0]
+            }?
+        }
+    }
+}
+
+priv fn pooled(all: mssql.Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
+    all.with<u64, mssql.Error>() { mut c => c.batch("UPDATE t SET n = 1")?.affected[0] }?
+}
+
+priv const ONE_CUSTOMER: str = "SELECT id, name, city, balance, since, active FROM customers WHERE id = @id AND name = @name AND active = @active"
+
+priv fn who() -> Vec<mssql.Param> { [mssql.Param.int("id", 7), mssql.Param.text("name", "Customer number 7"), mssql.Param.bit("active", true)] }
+
+priv fn length_in(r: mssql.Results) -> u64 { if rows_in(r) == 1 && r.sets[0].rows[0][0] is .Binary(d) { d.len() } else { 0 } }
+
+priv fn customer_columns() -> Vec<tds.Column> { [
+    tds.Column { name: "id", info: .int(4) },
+    tds.Column { name: "name", info: .nvarchar(50) },
+    tds.Column { name: "city", info: .nvarchar(100) },
+    tds.Column { name: "balance", info: .decimal(18, 4) },
+    tds.Column { name: "since", info: .time(.DateTime2N, 7) },
+    tds.Column { name: "active", info: .bit() },
+] }
+
+/// The same, as a table that takes values describes them.
+priv fn writable_columns() -> Vec<tds.Column> {
+    let all = customer_columns()
+    for i in 0..all.len() { all[i].flags = 0x0009 }
+    all
+}
+
+priv fn customer(i: u64) -> Vec<tds.Value> { [
+    .Int(i.to_i32()), .Text(.from_str("Customer number $i")), if i % 4 == 0 { .Null } else { .Text(.from_str("Saint-Rémy-de-Provence")) },
+    .Decimal(tds.Decimal { lo: i * 12_345, precision: 18, scale: 4 }), .DateTime2 { days: 738_000 + i.to_u32(), ticks: i * 36_000_000 }, .Bit(i % 2 == 0),
+] }
+
+priv fn customers(n: u64) -> Vec<u8> fails { tds.Error } {
+    let all: Vec<tds.Token> = [.Columns(customer_columns())]
+    for i in 0..n { all.push(.Row(customer(i))) }
+    all.push(counted(n))
+    reply(all)?
+}
+
+priv fn rows_in(r: mssql.Results) -> u64 { if r.sets.is_empty() { 0 } else { r.sets[0].rows.len() } }
+
+/// Reads an answer with a single `Vec` for all of its rows.
+priv fn count_rows(mut c: mssql.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
+    let row: Vec<tds.Value> = []
+    let n = 0u64
+    while true {
+        while c.next_row(mut row)? { n += 1 }
+        if c.next()? is .None { break }
+    }
+    n
+}
+
+priv fn master() -> mssql.MasterKey { mssql.MasterKey { path: MASTER_PATH, pem: std.Redacted.new(MASTER_PEM.clone()) } }
+
+/// 1000 rows with an encrypted number and an encrypted name.
+priv fn patients() -> Vec<u8> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+    let wrapped = master().new_column_key()?
+    // The key follows a version, two lengths and the path.
+    let from = 5 + std.bytes.load_u16_le(wrapped, 1).to_u64()
+    let root = ossl.rsa_unwrap(std.bytes.of_str(MASTER_PEM), wrapped[from..from + std.bytes.load_u16_le(wrapped, 3).to_u64()])?
+    let id = tds.KeyId { database: 5, id: 1, version: 1, stamp: 77 }
+    let key = tds.ColumnKey { id, wrapped: [tds.WrappedKey { data: move wrapped, store: "MSSQL_CERTIFICATE_STORE", path: MASTER_PATH }] }
+    let (number, name) = (tds.TypeInfo.int(4), tds.TypeInfo.nvarchar(50))
+    let all: Vec<tds.Token> = [.EncryptedColumns { keys: [move key], columns: [
+        tds.Column { name: "id", info: number.clone() },
+        tds.Column { name: "ssn", info: .varbinary(65), encryption: .Some(tds.Cipher { info: number.clone(), kind: tds.RANDOMIZED, key: id }) },
+        tds.Column { name: "name", info: .varbinary(200), encryption: .Some(tds.Cipher { info: name.clone(), kind: tds.RANDOMIZED, key: id }) },
+    ] }]
+    for i in 0..ROWS {
+        let ssn = sealed(root, tds.Value.normal(.Int(i.to_i32()), number)?)?
+        let who = sealed(root, tds.Value.normal(.Text(.from_str("Customer number $i")), name)?)?
+        all.push(.Row([.Int(i.to_i32()), .Binary(move ssn), .Binary(move who)]))
+    }
+    all.push(counted(ROWS))
+    answer(all, true)?
+}
+
+/// A value as Always Encrypted stores it.
+priv fn sealed(root: [u8], plain: [u8]) -> Vec<u8> needs { ossl.Native } fails { ossl.Error } {
+    let iv = ossl.random(ossl.AES_BLOCK_LEN)?
+    let body = iv.clone()
+    body.push_bytes(ossl.aes_encrypt(derived(root, "encryption"), iv, plain)?)
+    let covered: Vec<u8> = [1]
+    covered.push_bytes(body)
+    covered.push(1)
+    let out: Vec<u8> = [1]
+    out.push_bytes(std.crypto.hmac_sha256(derived(root, "MAC"), covered))
+    out.push_bytes(body)
+    out
+}
+
+priv fn derived(root: [u8], purpose: str) -> [u8; 32] {
+    let salt = tds.Text.from_str("Microsoft SQL Server cell $purpose key with encryption algorithm:AEAD_AES_256_CBC_HMAC_SHA256 and key length:256")
+    std.crypto.hmac_sha256(root, salt.bytes())
+}

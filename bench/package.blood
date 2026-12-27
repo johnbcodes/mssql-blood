@@ -1,0 +1,19 @@
+/// `bench`: measures the client from its methods to the calls to the system. A program, because
+/// `blood bench` runs nothing that needs OpenSSL. `blood run bench.main --release`.
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    caps: [.Env, .Fs, .Stdio]
+    // No C of its own. Its server in memory uses OpenSSL too, and Blood wants this for that.
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "tds" }
+        Dep { name: "mssql", allow_ffi: true }
+        Dep { name: "ossl", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "bench", include: ["bench/*.blood"], exclude: ["bench/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["bench/*_tests.blood"] }
+    ]
+}

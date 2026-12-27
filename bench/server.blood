@@ -1,0 +1,189 @@
+/// A server in memory that knows its answers by heart. It does next to nothing itself, so nearly all
+/// of what is measured is the client's work. Behind TLS, about half of the encryption is the server's.
+namespace bench
+
+linear struct Prompter {
+    /// Raw answers to the first messages on every connection, packet headers included.
+    first: Vec<Vec<u8>>,
+    /// The answers to all others, over and over.
+    round: Vec<Vec<u8>>,
+    /// Makes the server speak TDS 8.0.
+    setup: Option<ossl.Config> = .None,
+    tls: Option<ossl.Tls> = .None,
+    shaken: bool = false,
+    /// Messages that have ended, on this connection.
+    heard: u64 = 0,
+    /// On its way to the client.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// An answer takes a moment, so the client has to wait for it once, as it would for a real one.
+    thinking: bool = false,
+    calls: Calls = .{},
+}
+
+/// How often the client called the system.
+@derive(Copy, Eq, Show, std.Json)
+struct Calls { sends: u64 = 0, reads: u64 = 0, waits: u64 = 0 }
+
+/// Takes in whole packets.
+priv fn Prompter.hear(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
+    let at = 0u64
+    while at + tds.HEADER_LEN <= bytes.len() {
+        if bytes[at + 1] & tds.STATUS_END != 0 {
+            let k = p.heard
+            p.heard += 1
+            p.thinking = true
+            let answer: [u8] = if k < p.first.len() { p.first[k] } else { p.round[(k - p.first.len()) % p.round.len()] }
+            if p.tls is .Some(t) {
+                // A record for each packet, as SQL Server does it.
+                let from = 0u64
+                while from < answer.len() {
+                    let end = from + ((answer[from + 2].to_u64() << 8) | answer[from + 3].to_u64())
+                    assert (try t.write(answer[from..end])) is .Ok(_)
+                    from = end
+                }
+                t.drain(mut p.out)
+            } else { p.out.push_bytes(answer) }
+        }
+        at += std.num.max((bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64(), tds.HEADER_LEN)
+    }
+}
+
+/// Takes in TLS records.
+priv fn Prompter.unveil(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
+    let plain = std.bytes.Bytes.new()
+    let done: Result<(), ossl.Error> = try {
+        if p.tls is .Some(t) {
+            t.feed(bytes)?
+            if !p.shaken {
+                p.shaken = t.handshake()?
+                t.drain(mut p.out)
+            }
+            if p.shaken { let _ = t.read(mut plain)? }
+        }
+    }
+    assert done is .Ok(_)
+    p.hear(plain.view_of())
+}
+
+fn dismiss(move s: std.sync.Shared<std.sync.Mutex<Prompter>>) needs { ossl.Native } {
+    std.sync.Shared.release_mutex_with<Prompter>(move s) { move p =>
+        let Prompter { setup, tls, .. } = move p
+        if move tls is .Some(t) { t.close() }
+        if move setup is .Some(c) { c.close() }
+    }
+}
+
+/// The calls since this was last asked.
+fn calls_since(s: std.sync.Shared<std.sync.Mutex<Prompter>>) -> Calls {
+    std.sync.Shared.with_mutex<Prompter, Calls>(s) { mut p => std.mem.replace(mut p.calls, .{}) }
+}
+
+priv fn nothing_yet() -> std.sys.IoError { std.sys.io_of(std.os.EAGAIN, "") }
+priv fn unused() -> std.sys.IoError { std.sys.io_of(std.os.EINVAL, "the client does not use this") }
+
+layer Stage(server: std.sync.Shared<std.sync.Mutex<Prompter>>): std.sys.Net, std.sys.Dns needs { ossl.Native } {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Prompter, ()>(server) { mut p =>
+            p.heard = 0
+            p.out.clear()
+            p.shaken = false
+            let fresh: Option<ossl.Tls> = if p.setup is .Some(c) { try c.open("") } else { .None }
+            if std.mem.replace(mut p.tls, move fresh) is .Some(old) { old.close() }
+        }
+        .Connected { fd: std.os.from_raw(1000) }
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Prompter, u64>(server) { mut p =>
+            let new = tx.view_of()[from..]
+            p.calls.sends += 1
+            if p.setup is .Some(_) { p.unveil(new) } else { p.hear(new) }
+            new.len()
+        }
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sync.Shared.with_mutex<Prompter, u64>(server) { mut p =>
+            p.calls.reads += 1
+            if p.thinking { return 0 }
+            let n = std.num.min(max, p.out.len())
+            into.push_bytes(p.out.view_range(0, n))
+            p.out.consume(n)
+            n
+        }
+        if n == 0 { fail nothing_yet() }
+        n
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+
+    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unused() }
+    fn send(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _f: std.sys.NativeFileFd, _o: u64, _n: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
+}
+
+/// Waits until the server has thought.
+layer Patience(server: std.sync.Shared<std.sync.Mutex<Prompter>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _t: std.sys.Token, _i: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _t: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Prompter, ()>(server) { mut p =>
+            // Otherwise the client would wait for ever.
+            assert p.thinking
+            p.thinking = false
+            p.calls.waits += 1
+        }
+        out.clear()
+        out.push(std.sys.PollEvent { token: .{ raw: 0 }, readable: true, writable: true, hangup: false, error: false })
+        1
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+/// `body` as a server's message.
+fn framed(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    tds.write_message(mut out, .TabularResult, body, tds.DEFAULT_PACKET_SIZE, .Keep)
+    out.into_vec()
+}
+
+/// A server's whole answer, to a client that agreed to Always Encrypted if `encryption`.
+fn answer(all: [tds.Token], encryption: bool) -> Vec<u8> fails { tds.Error } {
+    let w = tds.TokenWriter.new()
+    w.agreed.encryption = encryption
+    for t in all { w.push(t)? }
+    framed(w.into_vec())
+}
+
+fn reply(all: [tds.Token]) -> Vec<u8> fails { tds.Error } { answer(all, false)? }
+
+/// The end of a statement that changed or found so many rows.
+fn counted(rows: u64) -> tds.Token { .Done(tds.Done { status: tds.DONE_COUNT, rows }) }
+
+/// The first two answers, which let the client in.
+fn opening(encryption: bool) -> Vec<Vec<u8>> fails { tds.Error } {
+    let hello = std.bytes.Bytes.new()
+    tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(.NotSupported) }.write(mut hello)?
+    // Like SQL Server, it can restore sessions. So the client looks before each request whether it is still there.
+    let features: Vec<tds.Feature> = [tds.Feature.recoverable([])?]
+    if encryption { features.push(tds.Feature { id: tds.FEATURE_COLUMN_ENCRYPTION, data: [1] }) }
+    let welcome = reply([
+        .EnvChange(.Database { new: "master", old: "" }), .EnvChange(.Collation { new: .Some(tds.Collation.latin1()), old: .None }),
+        .LoginAck(tds.LoginAck { tds_version: tds.TDS_7_4, major: 17 }), .FeatureExtAck(move features), .Done(tds.Done {}),
+    ])?
+    [framed(hello.view_of()), move welcome]
+}
