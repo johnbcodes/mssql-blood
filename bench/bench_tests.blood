@@ -15,7 +15,7 @@ test "the benchmarks do the work they say" {
             }
             assert sum == expected
             // Everything else fits into what the system takes at once.
-            let requests: u64 = match s.name { "pool" | "connect" => 2, "bulk_copy" => 3, _ => 1 }
+            let requests: u64 = match s.name { "pool" | "connect" => 2, "bulk_copy" | "sealed_bulk" => 3, _ => 1 }
             assert s.calls.sends == requests && s.calls.waits == requests
         }
     }

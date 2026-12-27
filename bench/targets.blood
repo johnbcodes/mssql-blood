@@ -4,10 +4,10 @@ namespace bench
 const ROWS: u64 = 1000
 const MEGABYTE: u64 = 1024 * 1024
 
-const NAMES: [str; 16] = [
+const NAMES: [str; 17] = [
     "request", "query", "query_tls", "prepared", "pool", "connect",
     "rows_batch", "rows_next", "rows_next_row", "rows_tls", "long_value", "long_value_tls",
-    "long_param", "bulk_copy", "table_param", "sealed_rows",
+    "long_param", "bulk_copy", "table_param", "sealed_rows", "sealed_bulk",
 ]
 
 /// One benchmark's measurements.
@@ -26,8 +26,9 @@ fn run_target(which: u64, mut r: Run, hw: std.perf.HwCounters) -> u64 needs { os
         settings.encrypt = .Strict
         settings.trust = .Pem(std.bytes.of_str(CERT))
     }
-    if name == "sealed_rows" { settings.master_keys = [master()] }
-    let first = opening(name == "sealed_rows")?
+    let encryption = std.text.starts_with(name, "sealed_")
+    if encryption { settings.master_keys = [master()] }
+    let first = opening(encryption)?
     for a in rehearsal(name)? { first.push(a.clone()) }
     let round = answers(name)?
     let identity = ossl.Identity.Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) }
@@ -62,6 +63,10 @@ priv fn answers(name: str) -> Vec<Vec<u8>> needs { ossl.Native } fails { tds.Err
         "bulk_copy" => [reply([.Columns(writable_columns()), counted(0)])?, reply([.Done(tds.Done {})])?, reply([counted(ROWS)])?],
         "table_param" => [reply([counted(ROWS)])?],
         "sealed_rows" => [patients()?],
+        "sealed_bulk" => {
+            let (_, columns) = patient_columns()?
+            [answer([move columns, counted(0)], true)?, reply([.Done(tds.Done {})])?, reply([counted(ROWS)])?]
+        }
         _ => [customers(ROWS)?],
     }
 }
@@ -134,6 +139,11 @@ priv fn play(name: str, mut r: Run, hw: std.perf.HwCounters, server: std.sync.Sh
             let rows = [customer(i) for i in 0..ROWS]
             repeat<mssql.Error>(mut r, hw, server) { c.bulk_copy("customers", .{}, rows)? }?
         }
+        // 1000 rows with an encrypted number and an encrypted name.
+        "sealed_bulk" => {
+            let rows = [patient(i) for i in 0..ROWS]
+            repeat<mssql.Error>(mut r, hw, server) { c.bulk_copy("patients", .{}, rows)? }?
+        }
         // A table of 1000 rows, filled anew each time.
         _ => {
             let rows = [customer(i) for i in 0..ROWS]
@@ -200,24 +210,31 @@ priv fn count_rows(mut c: mssql.Client) -> u64 needs { std.sys.Net, std.sys.Poll
 
 priv fn master() -> mssql.MasterKey { mssql.MasterKey { path: MASTER_PATH, pem: std.Redacted.new(MASTER_PEM.clone()) } }
 
-/// 1000 rows with an encrypted number and an encrypted name.
-priv fn patients() -> Vec<u8> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+/// A new column encryption key, and what the server says about columns that it encrypts: a number, and
+/// then an encrypted number and an encrypted name.
+priv fn patient_columns() -> (Vec<u8>, tds.Token) needs { ossl.Native } fails { mssql.Error, ossl.Error } {
     let wrapped = master().new_column_key()?
     // The key follows a version, two lengths and the path.
     let from = 5 + std.bytes.load_u16_le(wrapped, 1).to_u64()
     let root = ossl.rsa_unwrap(std.bytes.of_str(MASTER_PEM), wrapped[from..from + std.bytes.load_u16_le(wrapped, 3).to_u64()])?
     let id = tds.KeyId { database: 5, id: 1, version: 1, stamp: 77 }
     let key = tds.ColumnKey { id, wrapped: [tds.WrappedKey { data: move wrapped, store: "MSSQL_CERTIFICATE_STORE", path: MASTER_PATH }] }
-    let (number, name) = (tds.TypeInfo.int(4), tds.TypeInfo.nvarchar(50))
-    let all: Vec<tds.Token> = [.EncryptedColumns { keys: [move key], columns: [
-        tds.Column { name: "id", info: number.clone() },
-        tds.Column { name: "ssn", info: .varbinary(65), encryption: .Some(tds.Cipher { info: number.clone(), kind: tds.RANDOMIZED, key: id }) },
-        tds.Column { name: "name", info: .varbinary(200), encryption: .Some(tds.Cipher { info: name.clone(), kind: tds.RANDOMIZED, key: id }) },
-    ] }]
+    (move root, .EncryptedColumns { keys: [move key], columns: [
+        tds.Column { name: "id", info: .int(4), flags: 0x0009 },
+        tds.Column { name: "ssn", info: .varbinary(65), flags: 0x0009, encryption: .Some(tds.Cipher { info: .int(4), kind: tds.RANDOMIZED, key: id }) },
+        tds.Column { name: "name", info: .varbinary(200), flags: 0x0009, encryption: .Some(tds.Cipher { info: .nvarchar(50), kind: tds.RANDOMIZED, key: id }) },
+    ] })
+}
+
+priv fn patient(i: u64) -> Vec<tds.Value> { [.Int(i.to_i32()), .Int(i.to_i32()), .Text(.from_str("Customer number $i"))] }
+
+/// 1000 of them, encrypted.
+priv fn patients() -> Vec<u8> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+    let (root, columns) = patient_columns()?
+    let all: Vec<tds.Token> = [move columns]
     for i in 0..ROWS {
-        let ssn = sealed(root, tds.Value.normal(.Int(i.to_i32()), number)?)?
-        let who = sealed(root, tds.Value.normal(.Text(.from_str("Customer number $i")), name)?)?
-        all.push(.Row([.Int(i.to_i32()), .Binary(move ssn), .Binary(move who)]))
+        let p = patient(i)
+        all.push(.Row([p[0].clone(), .Binary(sealed(root, p[1].normal(.int(4))?)?), .Binary(sealed(root, p[2].normal(.nvarchar(50))?)?)]))
     }
     all.push(counted(ROWS))
     answer(all, true)?
