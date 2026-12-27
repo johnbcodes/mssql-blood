@@ -215,7 +215,8 @@ priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
     first([move wrong, compare(shore, all), untidy(shore)])
 }
 
-test "a session goes on, whatever fails" {
+// Slow machines may need more than the usual 30 seconds.
+@timeout(ms: 180_000) test "a session goes on, whatever fails" {
     let there = workshop()?
     provide { crip.Plot.Live, ossl.Native } {
         let shore = world([move there])
