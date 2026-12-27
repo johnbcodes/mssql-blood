@@ -144,27 +144,34 @@ pub fn Collation.code_page(c: Collation) -> Option<u16> {
 /// Reads text in a code page. Bytes that mean nothing fail, or become U+FFFD if `lossy`.
 priv fn decode_page(bytes: [u8], page: u16, lossy: bool) -> str fails { Error } {
     let .Some(index) = page_index(page) else { fail .Unsupported("code page $page") }
-    let out = ""
-    let i: u64 = 0
+    // ASCII means the same on every page, and much text has little else, so runs of it are copied whole.
+    let plain = std.bytes.find_non_ascii(bytes, 0, bytes.len())
+    if plain == bytes.len() { return std.text.from_utf8_lossy(bytes) }
+    // Room for a few characters that take more bytes in UTF-8.
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    out.push_bytes(bytes[0..plain])
+    let i = plain
     while i < bytes.len() {
         let b = bytes[i].to_u64()
-        let c = b
-        let used: u64 = 1
-        if b >= 0x80 {
-            c = SINGLES[index * 128 + b - 0x80].to_u64()
-            if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {
-                c = PAIRS[index * PAIRS_PER_PAGE + (b - FIRST_LEAD) * TRAILS + bytes[i + 1].to_u64() - FIRST_TRAIL].to_u64()
-                used = 2
-            }
-            if c == 0 {
-                if !lossy { fail .Protocol("a text value is not valid in code page $page") }
-                c = 0xFFFD
-            }
+        if b < 0x80 {
+            let end = std.bytes.find_non_ascii(bytes, i, bytes.len())
+            out.push_bytes(bytes[i..end])
+            i = end
+            continue
         }
-        std.text.push_scalar(mut out, c.to_u32())
-        i += used
+        let c = SINGLES[index * 128 + b - 0x80].to_u64()
+        i += 1
+        if c == 0 && index < 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {
+            c = PAIRS[index * PAIRS_PER_PAGE + (b - FIRST_LEAD) * TRAILS + bytes[i].to_u64() - FIRST_TRAIL].to_u64()
+            i += 1
+        }
+        if c == 0 {
+            if !lossy { fail .Protocol("a text value is not valid in code page $page") }
+            c = 0xFFFD
+        }
+        let _ = out.push_scalar(c.to_u32())
     }
-    out
+    out.into_str_lossy()
 }
 
 /// Writes text in a code page. Characters it lacks fail.

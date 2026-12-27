@@ -75,6 +75,23 @@ test "any bytes can be read in any code page" (seed: u64, mut t: std.Tape) {
     }
 }
 
+test "text reads the same whole and in pieces" (seed: u64, mut t: std.Tape) {
+    // ASCII is copied a run at a time, so put runs of any length between other characters.
+    let pieces: Vec<(u16, Vec<str>)> = [
+        (1252, ["é", "€", "ß"]), (1251, ["П", "я"]), (932, ["日", "ｱ", "ソ"]), (936, ["中", "€"]), (950, ["功", "十"]),
+    ]
+    for (page, others) in pieces {
+        let want = ""
+        let bytes: Vec<u8> = []
+        for _i in 0..t.pick(8) {
+            let piece = if t.pick(2) == 0 { others[t.pick(others.len())].clone() } else { "a\\@~ 0".repeat(t.pick(8)) }
+            bytes.append_copy(encode_page(piece, page)?)
+            want.push(piece)
+        }
+        assert decode_page(bytes, page, false)? == want && decode_page(bytes, page, true)? == want
+    }
+}
+
 test "the code page of every sort id" {
     let known: Vec<(u16, Vec<u8>)> = [
         (437, [30, 31, 32, 33, 34]), (850, [40, 41, 42, 43, 44, 49, 55, 56, 57, 58, 59, 60, 61]),

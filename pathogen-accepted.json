@@ -827,10 +827,10 @@
     {
       "file": "pkg/tds/code_page.blood",
       "mutator": "EqualityOperator",
-      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
-      "after": "if c == 0 && index <= 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "before": "if c == 0 && index < 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
+      "after": "if c == 0 && index <= 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
       "reason": "pages without pairs give every byte a meaning, as a test checks",
-      "key": "2fe9df10f505096a47a943046d06763e"
+      "key": "7503bf032ac2b070bfb1180063a69aaa"
     },
     {
       "file": "pkg/tds/code_page.blood",
@@ -843,10 +843,10 @@
     {
       "file": "pkg/tds/code_page.blood",
       "mutator": "LogicalOperand",
-      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
-      "after": "if c == 0 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "before": "if c == 0 && index < 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
+      "after": "if c == 0 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
       "reason": "pages without pairs give every byte a meaning, as a test checks",
-      "key": "74a591b67a70dcf98d4f8b548ef2c577"
+      "key": "ca50ead5b5f80be669be71e630ef8f8a"
     },
     {
       "file": "pkg/tds/code_page.blood",
@@ -859,10 +859,26 @@
     {
       "file": "pkg/tds/code_page.blood",
       "mutator": "IntegerLiteral",
-      "before": "if c == 0 && index < 4 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
-      "after": "if c == 0 && index < 5 && i + 1 < bytes.len() && bytes[i + 1].to_u64() >= FIRST_TRAIL && bytes[i + 1] != 0xFF {",
+      "before": "if c == 0 && index < 4 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
+      "after": "if c == 0 && index < 5 && i < bytes.len() && bytes[i].to_u64() >= FIRST_TRAIL && bytes[i] != 0xFF {",
       "reason": "pages without pairs give every byte a meaning, as a test checks",
-      "key": "b0ff99163212bb8b5bc03bcf8483d3ca"
+      "key": "ef40a5b125c6c88f15e5a040d3203d84"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if plain == bytes.len() { return std.text.from_utf8_lossy(bytes) }",
+      "after": "if false { return std.text.from_utf8_lossy(bytes) }",
+      "reason": "only saves time: otherwise all of the text is copied as one run",
+      "key": "36ad001c815a8b3b915c63e7f2fc4481"
+    },
+    {
+      "file": "pkg/tds/code_page.blood",
+      "mutator": "IntegerLiteral",
+      "before": "let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)",
+      "after": "let out = std.bytes.Bytes.with_capacity(bytes.len() + 17)",
+      "reason": "changes only how much room the text gets at first",
+      "key": "f05d705eafc1a4fbdf32ee5964d09b66"
     },
     {
       "file": "pkg/tds/login.blood",
