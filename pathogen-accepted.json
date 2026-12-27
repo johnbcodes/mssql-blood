@@ -118,7 +118,7 @@
       "before": "note_state(mut c.recovery, tds.SessionState { sequence: 0, recoverable: true, states: recovery.first.clone() })",
       "after": "note_state(mut c.recovery, tds.SessionState { sequence: 1, recoverable: true, states: recovery.first.clone() })",
       "reason": "nobody looks at this number: the precision of a value to convert, and the sequence of a session's first states",
-      "key": "02ebf2c1170643fe46a8f572f6c05a33"
+      "key": "e2f63ddd214cee6bcee6fa5a978be9e7"
     },
     {
       "file": "pkg/mssql/recovery.blood",
@@ -126,7 +126,7 @@
       "before": "if why.len > 0 { fresh.close(); fail .Lost(why) }",
       "after": "if why.len > 1 { fresh.close(); fail .Lost(why) }",
       "reason": "the value in between never occurs, or comes out the same",
-      "key": "2d2f4c4b7813251b1b088f50bd335c48"
+      "key": "29a8e67dff7151005c3246626083e112"
     },
     {
       "file": "pkg/mssql/recovery.blood",
