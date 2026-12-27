@@ -2,6 +2,17 @@ This is a Blood workspace (`workspace.blood` lists member packages).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+## Commit messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<type>(<scope>): <description>`, for example `perf(tds): read tokens without moving the rest`.
+
+- Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`.
+- Scope: the package the change is in (a directory name under `pkg/`). Leave it out if the change isn't specific to one package.
+- Description: imperative mood, starting in lower case, with no full stop at the end.
+- Mark a breaking change with `!` before the colon, and explain it in a `BREAKING CHANGE:` footer.
+
+Older commits don't follow this format. Don't copy their style, and don't rewrite commits on `main` to match.
+
 ## Merging pull requests
 
 Commits are signed, and `main` keeps a linear history. Merge only when asked to, and only once the checks have passed.
