@@ -131,6 +131,21 @@ test "a packet size outside what TDS allows is brought into range" {
     assert packet_lengths(4089, DEFAULT_PACKET_SIZE)? == [4096, 9]
 }
 
+test "bytes that arrive between packets join those still waiting" {
+    let p = PacketReader.new()
+    p.push([0x01, 0, 0, 9, 0, 0, 1, 0, 7, 0x01, 0, 0, 10, 0, 0, 2, 0, 8, 9, 0x01, 1])
+    assert p.pending() == 21
+    assert p.next()? is .Some(a) && a.payload == [7] && p.pending() == 12
+    // One packet is still whole, and one is cut off.
+    p.push([0, 9, 0, 0])
+    assert p.pending() == 16
+    assert p.next()? is .Some(b) && b.payload == [8, 9] && b.header.packet_id == 2 && p.pending() == 6
+    assert p.next()? is .None && p.pending() == 6
+    p.push([3, 0, 5])
+    assert p.next()? is .Some(c) && c.payload == [5] && c.header.packet_id == 3 && p.pending() == 0
+    assert p.next()? is .None
+}
+
 test "a reader is idle only between messages" {
     let m = MessageReader.new(10)
     assert m.is_idle()

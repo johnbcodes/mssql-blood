@@ -128,23 +128,32 @@ pub fn write_packets(
 pub struct Packet { pub header: Header, pub payload: Vec<u8> }
 
 /// Cuts a byte stream into packets. Push whatever arrives, then call `next` until it is empty.
-pub struct PacketReader { priv buf: std.bytes.Bytes }
+pub struct PacketReader {
+    priv buf: std.bytes.Bytes,
+    /// Where in `buf` the next packet starts. What is before it was returned, and goes with the next
+    /// `push`: dropping it after each packet would move all the packets behind it every time.
+    priv at: u64,
+}
 
-pub fn PacketReader.new() -> PacketReader { PacketReader { buf: std.bytes.Bytes.new() } }
+pub fn PacketReader.new() -> PacketReader { PacketReader { buf: std.bytes.Bytes.new(), at: 0 } }
 
-pub fn PacketReader.push(mut p: PacketReader, bytes: [u8]) { p.buf.push_bytes(bytes) }
+pub fn PacketReader.push(mut p: PacketReader, bytes: [u8]) {
+    p.buf.consume(p.at)
+    p.at = 0
+    p.buf.push_bytes(bytes)
+}
 
 /// Bytes pushed but not yet returned.
-pub fn PacketReader.pending(p: PacketReader) -> u64 { p.buf.len() }
+pub fn PacketReader.pending(p: PacketReader) -> u64 { p.buf.len() - p.at }
 
 pub fn PacketReader.next(mut p: PacketReader) -> Option<Packet> fails { Error } {
-    if p.buf.len() < HEADER_LEN { return .None }
-    let r = std.bytes.Reader.new(p.buf.view_of())
+    if p.pending() < HEADER_LEN { return .None }
+    let r = std.bytes.Reader.new(p.buf.view_range(p.at, p.buf.len()))
     let header = Header.read(mut r)?
     let total = header.len.to_u64()
-    if p.buf.len() < total { return .None }
-    let payload = p.buf.view_range(HEADER_LEN, total).to_vec()
-    p.buf.consume(total)
+    if p.pending() < total { return .None }
+    let payload = p.buf.view_range(p.at + HEADER_LEN, p.at + total).to_vec()
+    p.at += total
     .Some(Packet { header, payload })
 }
 
