@@ -1,0 +1,239 @@
+/// Benchmarks for the parts of the wire format that every row and parameter goes through:
+/// `blood bench pkg/tds`. Answers arrive in packets of the default size, as they do for the client.
+/// Each returns what one pass came to, because `--compare` wants the same from any number of them.
+namespace tds
+
+priv const ROWS: u64 = 100
+
+priv fn number_columns() -> Vec<Column> {
+    let of: Vec<TypeInfo> = [.int(4), .int(8), .int(2), .bit(), .float(8), .decimal(18, 4), .time(.DateTime2N, 7), .time(.DateN, 0)]
+    [Column { name: "n", info: t.clone() } for t in of]
+}
+
+priv fn number_row(i: u64) -> Vec<Value> {
+    [
+        .Int(i.to_i32()), .BigInt(i.to_i64() * 1_000_003), .SmallInt((i % 1000).to_i16()), .Bit(i % 2 == 0), .Float(i.to_f64() * 0.25),
+        .Decimal(Decimal { negative: i % 3 == 0, lo: i * 12_345, precision: 18, scale: 4 }),
+        .DateTime2 { days: 738_000 + i.to_u32(), ticks: i * 36_000_000 }, if i % 4 == 0 { .Null } else { .Date(738_000 + i.to_u32()) },
+    ]
+}
+
+priv fn text_columns() -> Vec<Column> {
+    [
+        Column { name: "name", info: .nvarchar(50) },
+        Column { name: "city", info: .nvarchar(100) },
+        Column { name: "code", info: .varchar(20, .latin1()) },
+    ]
+}
+
+priv fn text_row(i: u64) -> Vec<Value> {
+    [
+        .Text(.from_str("Customer number $i")), .Text(.from_str("Saint-Rémy-de-Provence, no. $i")),
+        .Text(.CodePage { bytes: std.bytes.of_str("CODE-$i"), collation: .latin1() }),
+    ]
+}
+
+/// A whole answer: the columns, `ROWS` rows and what ends them.
+priv fn whole_answer(move columns: Vec<Column>, row: fn(u64) -> Vec<Value>) -> Vec<u8> fails { Error } {
+    let w = TokenWriter.new()
+    w.push(.Columns(move columns))?
+    for i in 0..ROWS { w.push(.Row(row(i)))? }
+    w.push(.Done(Done { status: DONE_COUNT, rows: ROWS }))?
+    w.into_vec()
+}
+
+/// One row with one `nvarchar(max)` value of a megabyte, in chunks of 4000 bytes.
+priv fn long_answer() -> Vec<u8> fails { Error } {
+    let w = TokenWriter.new()
+    w.push(.Columns([Column { name: "note", info: .nvarchar_max() }]))?
+    let row = std.bytes.Bytes.new()
+    row.push_byte(TOK_ROW)
+    row.push_u64_le(CHUNKED_UNKNOWN)
+    let chunk = Text.from_str("0123456789".repeat(200))
+    for _i in 0..262 {
+        row.push_u32_le(4000)
+        row.push_bytes(chunk.bytes())
+    }
+    row.push_u32_le(0)
+    w.push_raw(row.view_of())
+    w.push(.Done(Done { status: DONE_COUNT, rows: 1 }))?
+    w.into_vec()
+}
+
+/// Reads an answer as the client does, a packet's payload at a time. Returns how many tokens it had.
+priv fn read_answer(bytes: [u8]) -> u64 fails { Error } {
+    let t = TokenReader.new()
+    let count = 0u64
+    let room = DEFAULT_PACKET_SIZE - HEADER_LEN
+    loop (at: u64 = 0) {
+        if at == bytes.len() { break }
+        let end = std.num.min(at + room, bytes.len())
+        t.push(bytes[at..end])
+        while t.next()? is .Some(_) { count += 1 }
+        continue(end)
+    }
+    t.finish()?
+    count
+}
+
+priv fn measure_reading(mut b: std.perf.Bencher, move made: Result<Vec<u8>, Error>) -> u64 fails { Error } {
+    let bytes = made?
+    b.set_bytes_per_iter(bytes.len())
+    let last = 0u64
+    while b.step() { last = read_answer(bytes)?.black_box() }
+    last
+}
+
+/// A benchmark may not fail, so a broken one traps.
+priv fn sound(r: Result<u64, Error>) -> u64 {
+    match r {
+        .Ok(n) => n,
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+/// 100 rows of eight numbers and dates.
+pub fn bench_read_numbers(mut b: std.perf.Bencher) -> u64 {
+    sound(try measure_reading(mut b, try whole_answer(number_columns(), number_row)))
+}
+
+/// 100 rows of three short texts, which stay as the server sent them.
+pub fn bench_read_text(mut b: std.perf.Bencher) -> u64 {
+    sound(try measure_reading(mut b, try whole_answer(text_columns(), text_row)))
+}
+
+/// One value of a megabyte, which is cut off 256 times before it is all here.
+pub fn bench_read_long_value(mut b: std.perf.Bencher) -> u64 {
+    sound(try measure_reading(mut b, try long_answer()))
+}
+
+/// Packets of the default size, which arrive 64 KiB at a time.
+pub fn bench_read_packets(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.Bytes.new()
+    write_message(mut wire, .TabularResult, Vec.filled(1024 * 1024, 7u8), DEFAULT_PACKET_SIZE, .Keep)
+    b.set_bytes_per_iter(wire.len())
+    let last = 0u64
+    while b.step() { last = sound(try read_packets(wire.view_of())).black_box() }
+    last
+}
+
+priv fn read_packets(wire: [u8]) -> u64 fails { Error } {
+    let p = PacketReader.new()
+    let sum = 0u64
+    loop (at: u64 = 0) {
+        if at == wire.len() { break }
+        let end = std.num.min(at + 65536, wire.len())
+        p.push(wire[at..end])
+        while p.next()? is .Some(packet) { sum += packet.payload.len() }
+        continue(end)
+    }
+    sum
+}
+
+/// UTF-16 to `str`, for text as in `bench_read_text`.
+pub fn bench_text_utf16(mut b: std.perf.Bencher) -> u64 {
+    measure_text(mut b, .from_str("Saint-Rémy-de-Provence, no. 42"))
+}
+
+/// Windows-1252 to `str`.
+pub fn bench_text_code_page(mut b: std.perf.Bencher) -> u64 {
+    let bytes = std.bytes.of_str("Saint-R?my-de-Provence, no. 42")
+    bytes[7] = 0xE9
+    measure_text(mut b, .CodePage { bytes: move bytes, collation: .latin1() })
+}
+
+priv fn measure_text(mut b: std.perf.Bencher, t: Text) -> u64 {
+    b.set_bytes_per_iter(t.bytes().len())
+    let last = 0u64
+    while b.step() {
+        match (try t.text()) {
+            .Ok(s) => last = s.len().black_box(),
+            .Err(_) => { assert false }
+        }
+    }
+    last
+}
+
+/// A call with eleven parameters.
+pub fn bench_write_call(mut b: std.perf.Bencher) -> u64 {
+    let params: Vec<Parameter> = []
+    let columns = number_columns()
+    let numbers = number_row(7)
+    for i in 0..columns.len() { params.push(Parameter { name: "@n$i", info: columns[i].info.clone(), value: numbers[i].clone() }) }
+    let more = text_columns()
+    let texts = text_row(7)
+    for i in 0..more.len() { params.push(Parameter { name: "@t$i", info: more[i].info.clone(), value: texts[i].clone() }) }
+    let calls: Vec<RpcCall> = [RpcCall { procedure: .Name("dbo.add_customer"), params: move params }]
+    let out = std.bytes.Bytes.new()
+    let last = 0u64
+    while b.step() {
+        out.clear()
+        if (try write_rpc(mut out, calls, .{})) is .Err(_) { assert false }
+        last = out.len().black_box()
+    }
+    last
+}
+
+/// 100 rows of a bulk load, with the columns of both kinds of row.
+pub fn bench_write_bulk_rows(mut b: std.perf.Bencher) -> u64 {
+    let columns = number_columns()
+    for c in text_columns() { columns.push(c.clone()) }
+    let rows: Vec<Vec<Value>> = []
+    for i in 0..ROWS {
+        let row = number_row(i)
+        for v in text_row(i) { row.push(v.clone()) }
+        rows.push(move row)
+    }
+    let out = std.bytes.Bytes.new()
+    let last = 0u64
+    while b.step() {
+        out.clear()
+        last = sound(try write_bulk(mut out, columns, rows)).black_box()
+    }
+    last
+}
+
+priv fn write_bulk(mut out: std.bytes.Bytes, columns: [Column], rows: [Vec<Value>]) -> u64 fails { Error } {
+    for r in 0..rows.len() {
+        start_bulk_row(mut out)
+        for i in 0..columns.len() { write_bulk_value(mut out, rows[r][i], columns[i].info)? }
+    }
+    out.len()
+}
+
+/// A megabyte cut into packets of the default size.
+pub fn bench_write_packets(mut b: std.perf.Bencher) -> u64 {
+    let body = Vec.filled(1024 * 1024, 7u8)
+    b.set_bytes_per_iter(body.len())
+    let out = std.bytes.Bytes.new()
+    let last = 0u64
+    while b.step() {
+        out.clear()
+        write_message(mut out, .BulkLoad, body, DEFAULT_PACKET_SIZE, .Keep)
+        last = out.len().black_box()
+    }
+    last
+}
+
+/// One pass of a benchmark, without looking at the clock's answer.
+priv fn once(run: fn(mut std.perf.Bencher) -> u64) -> u64 {
+    let b = std.perf.Bencher.with_config("once", .{ warmup_batches: 0, samples: 1, fixed_batch_iters: .Some(1) })
+    run(mut b)
+}
+
+test "the benchmarks do the work they say" {
+    // The columns, the rows and DONE.
+    assert once(bench_read_numbers) == ROWS + 2
+    assert once(bench_read_text) == ROWS + 2
+    assert once(bench_read_long_value) == 3
+    assert once(bench_read_packets) == 1024 * 1024
+    assert once(bench_text_utf16) == 31
+    assert once(bench_text_code_page) == 31
+    assert once(bench_write_call) > 100
+    assert once(bench_write_bulk_rows) > ROWS * 100
+    // 257 headers.
+    assert once(bench_write_packets) == 1024 * 1024 + 257 * HEADER_LEN
+}

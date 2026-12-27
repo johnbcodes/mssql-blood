@@ -234,6 +234,18 @@ The targets follow those of mssql-rs and start from its seeds, which are the unc
 
 This needs libFuzzer, which comes with Clang. On Debian and Ubuntu it is in a package of its own, such as `libclang-rt-21-dev` for Clang 21. Apple's Clang does not have it: on macOS, run `brew install llvm` and set `CC=$(brew --prefix llvm)/bin/clang`.
 
+### Benchmarks
+
+`pkg/tds/bench_tests.blood` measures how fast rows, long values, text, calls, bulk loads and packets are read and written, without a network.
+
+```sh
+blood bench pkg/tds --hw --save before       # before a change; --hw counts instructions, on Linux only
+blood bench pkg/tds --hw --compare before    # after it; exits 2 if it takes more instructions, memory or copies
+blood bench pkg/tds -k read_text             # only some
+```
+
+Compare only runs from the same machine and version of Blood. Times vary by a few percent from run to run, instructions hardly at all.
+
 ### Mutation testing
 
 [Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql` and `pkg/ossl`, each with a settings file of its own.
