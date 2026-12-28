@@ -34,7 +34,7 @@ priv fn script() -> mssql_mock.Script fails { tds.Error } {
 }
 
 @inline priv fn with_pool<E>(options: mssql.PoolOptions, body: |std.sync.Mutex<mssql_mock.State>, Pool| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, mssql.Error, E } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, mssql.Error, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.from_script(script()?))
     defer let_go(move state)
     scope {

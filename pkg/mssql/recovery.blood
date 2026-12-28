@@ -30,7 +30,7 @@ priv fn note_state(mut r: Recovery, s: tds.SessionState) {
 /// Whether the server can give another connection all that this session has.
 priv fn Recovery.is_possible(r: Recovery) -> bool {
     if r.never { return false }
-    for id in r.changed.keys_view() { if r.changed.get_cloned(id) is .Some(s) && !s.recoverable { return false } }
+    for id in r.changed.keys_view() { if r.changed.get_view(id) is .Some(s) && !s.recoverable { return false } }
     true
 }
 

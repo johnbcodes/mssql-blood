@@ -76,8 +76,8 @@ priv fn no_transaction(why: str) -> Failure { Failure { error: .Transaction, tex
 priv struct Statement { kind: sql.BatchKind, text: str, params: Vec<mssql.Param> }
 
 priv fn statement(kind: sql.BatchKind, text: str, values: [sql.Val]) -> Statement fails { Failure } {
-    let (text, params) = translate(text, values)?
-    Statement { kind, text: move text, params: move params }
+    let (translated, params) = translate(text, values)?
+    Statement { kind, text: move translated, params: move params }
 }
 
 /// The server remembers plans by the statement's text, so `sql`'s statement ids are not needed.
@@ -90,7 +90,7 @@ priv fn run_one(mut c: mssql.Client, s: Statement) -> sql.BatchOut
     let (sets, changes) = (0u64, 0u64)
     while told(try c.next())? is .Some(item) {
         match move item {
-            .Columns(all) => { sets += 1; for c in move all { columns.push(move c) } }
+            .Columns(all) => { sets += 1; for column in move all { columns.push(move column) } }
             .Row(row) => if !(s.kind is .Exec) { rows.push(move row) },
             // Those of triggers come before the statement's own.
             .Done { rows: counted, .. } => if counted is .Some(n) { changes = n },

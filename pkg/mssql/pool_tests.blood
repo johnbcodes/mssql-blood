@@ -301,7 +301,7 @@ test "a pool lets go of old connections" {
 
 test "a pool asks for a token for each new connection" {
     provide { Machine } {
-        with_mock<Error>(.Plain) { state, port =>
+        with_mock<Error>(.Plain) { _state, port =>
             let p = Pool.open(token_settings(port, .Never, .None), .{ max_size: 1, wait_timeout: std.time.millis(50) })?
             defer p.close()
             for _i in 0..2 {
