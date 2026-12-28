@@ -326,11 +326,13 @@ test "a cancelled task stops waiting" {
             let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
             defer mock.cancel()
             let port = mssql_mock.port_of(state)?
-            let work = fork { if ask_slowly(port) is .Some(.Cancelled) { let _ = stopped.fetch_add(1, .Relaxed) } }
-            assert comes_true() { state.with { mut s => s.connections.len() == 1 && s.connections[0].requests.len() == 1 } }
-            work.cancel()
-            // While the mock is still there, since the request would end with that, too.
-            assert comes_true() { stopped.load(.Relaxed) == 1 }
+            // Cancelling a task cancels its whole scope, and the request would end without the mock, too.
+            scope {
+                let work = fork { if ask_slowly(port) is .Some(.Cancelled) { let _ = stopped.fetch_add(1, .Relaxed) } }
+                assert comes_true() { state.with { mut s => s.connections.len() == 1 && s.connections[0].requests.len() == 1 } }
+                work.cancel()
+            }
+            assert stopped.load(.Relaxed) == 1
         }
     }
 }
