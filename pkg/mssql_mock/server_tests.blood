@@ -234,6 +234,16 @@ priv fn next_answer(fd: std.os.Fd) -> tds.Instance needs { std.sys.Net } fails {
     tds.Instance.read(data.view_of())?
 }
 
+/// Waits until Browser was asked `n` times. False if that never happens.
+priv fn was_asked(state: std.sync.Mutex<State>, n: u64) -> bool needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while state.with({ mut s => s.lookups.len() }) < n {
+        if std.sys.Clock.now() - began >= 5_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
 test "a mock plays Browser for itself alone" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
         let state = std.sync.Mutex.new(State.new()?)
@@ -249,7 +259,7 @@ test "a mock plays Browser for itself alone" {
             std.sys.Net.send(fd, "what?")?
             inquire(fd, "OTHER")?
             // An answer to either would have the old name, and come before that to the last question.
-            while state.with({ mut s => s.lookups.len() }) < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+            assert was_asked(state, 2)
             state.with { mut s => s.script.settings.instance = "NEW" }
             inquire(fd, "NEW")?
             assert next_answer(fd)?.name == "NEW"

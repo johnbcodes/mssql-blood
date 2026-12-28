@@ -11,6 +11,32 @@ bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.
 
 priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
 
+/// Waits for what another task does, which can take a while on a busy machine. False if it never comes.
+@inline priv fn comes_true(check: || -> bool) -> bool needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while !check() {
+        if std.sys.Clock.now() - began >= 5_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+/// Counts how often somebody looks at the clock under it, and how often they sleep.
+priv layer Watched(seen: std.sync.Shared<std.sync.Mutex<(u64, u64)>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<(u64, u64), ()>(seen) { mut n => n.0 += 1 }
+        std.sys.Clock.now()
+    }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex<(u64, u64), ()>(seen) { mut n => n.1 += 1 }
+        std.sys.Clock.sleep(d)
+    }
+}
+
+priv fn looks_and_naps(seen: std.sync.Shared<std.sync.Mutex<(u64, u64)>>) -> (u64, u64) { std.sync.Shared.with_mutex<(u64, u64), (u64, u64)>(seen) { mut n => n } }
+
 priv fn settings(port: u16, encrypt: Encrypt) -> Config {
     // Not "localhost": Windows tries ::1 first, where nobody listens, and does not say so at once.
     Config { host: "127.0.0.1", port, user: "sa", password: std.Redacted.new("pässword"), encrypt, trust: .Pem(std.bytes.of_str(CERT)), timeout: std.time.millis(5000) }
@@ -295,24 +321,30 @@ test "a cancelled task stops waiting" {
     let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
     defer let_go(move state)
     provide { Machine } {
+        let stopped = std.sync.Atomic.new(0u64)
         scope {
             let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
             defer mock.cancel()
             let port = mssql_mock.port_of(state)?
-            let began = std.sys.Clock.now()
-            let work = fork { ask_slowly(port) }
-            std.sys.Clock.sleep(std.time.millis(200))
+            let work = fork { if ask_slowly(port) is .Some(.Cancelled) { let _ = stopped.fetch_add(1, .Relaxed) } }
+            assert comes_true() { state.with { mut s => s.connections.len() == 1 && s.connections[0].requests.len() == 1 } }
             work.cancel()
-            assert std.sys.Clock.now() - began < 5_000_000_000
+            // While the mock is still there, since the request would end with that, too.
+            assert comes_true() { stopped.load(.Relaxed) == 1 }
         }
     }
 }
 
-priv fn ask_slowly(port: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+/// Why the request failed.
+priv fn ask_slowly(port: u16) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
     let config = settings(port, .Never)
     config.timeout = std.time.nanos(0)
     match move (try connect(config)) {
-        .Ok(c) => { let _: Result<Results, Error> = try c.batch("slow"); c.close() }
-        .Err(_) => {}
+        .Ok(c) => {
+            let r: Result<Results, Error> = try c.batch("slow")
+            c.close()
+            match move r { .Ok(_) => .None, .Err(e) => .Some(move e) }
+        }
+        .Err(e) => .Some(move e),
     }
 }

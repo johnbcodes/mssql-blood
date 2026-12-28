@@ -182,31 +182,50 @@ priv fn restoring_state() -> std.sync.Mutex<mssql_mock.State> fails { tds.Error 
     std.sync.Mutex.new(move s)
 }
 
+priv fn refuse_from(state: std.sync.Shared<std.sync.Mutex<mssql_mock.State>>, number: Option<u32>) { std.sync.Shared.with(state) { s => refuse(s, number) } }
+
+priv fn seen_in(state: std.sync.Shared<std.sync.Mutex<mssql_mock.State>>) -> u64 { std.sync.Shared.with(state) { s => seen(s) } }
+
+/// Has the mock let clients in again once the clock under it reaches `at`. With one that only moves
+/// when somebody sleeps, that is always between the same two tries.
+priv layer Thaw(at: u64, state: std.sync.Shared<std.sync.Mutex<mssql_mock.State>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        if std.sys.Clock.now() >= at { refuse_from(state, .None) }
+    }
+}
+
 test "a server that comes back late" {
     provide { Machine } {
-        let state = restoring_state()?
-        defer let_go(move state)
+        let state = std.sync.Shared.new(restoring_state()?)
+        defer std.sync.Shared.release_with(move state) { move s => let_go(move s) }
         scope {
-            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            // `port_of` says if this fails.
+            let mock = fork { std.sync.Shared.with(state) { s => let _ = try mssql_mock.serve(.localhost(0), .Plain, s) } }
             defer mock.cancel()
-            let config = settings(mssql_mock.port_of(state)?, .Never)
+            let port = std.sync.Shared.with(state) { s => try mssql_mock.port_of(s) }
+            let config = settings(port?, .Never)
             config.reconnects = 3
             config.reconnect_wait = std.time.millis(200)
             let c = connect(config)?
             defer c.close()
             // Busy at first.
-            refuse(state, .Some(40613))
+            refuse_from(state, .Some(40613))
             lose(mut c)?
-            let began = std.sys.Clock.now()
-            let later = fork { std.sys.Clock.sleep(std.time.millis(300)); refuse(state, .None) }
-            defer later.cancel()
-            let _ = c.batch("SELECT 1")?
-            let took = std.sys.Clock.now() - began
-            assert seen(state) == 4 && took >= 400_000_000 && took < 3_000_000_000
+            provide { std.sys.Clock.Test, Thaw(300_000_000, state) } {
+                let _ = c.batch("SELECT 1")?
+                assert seen_in(state) == 4 && std.sys.Clock.now() == 400_000_000
+            }
             // Busy for good.
-            refuse(state, .Some(40613))
+            refuse_from(state, .Some(40613))
             lose(mut c)?
-            assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "40613") && seen(state) == 7
+            provide { std.sys.Clock.Test } {
+                assert (try c.batch("SELECT 1")) is .Err(.Lost(why)) && std.text.contains(why, "40613") && seen_in(state) == 7
+                assert std.sys.Clock.now() == 400_000_000
+            }
         }
         with_session<Error>(3) { mut c, state =>
             // Waiting does not help here.
@@ -256,6 +275,8 @@ test "a cancelled task stops waiting for a server to come back" {
         let state = restoring_state()?
         defer let_go(move state)
         let good = std.sync.Atomic.new(0u64)
+        let clock = std.sync.Shared.new_mutex<(u64, u64)>((0, 0))
+        defer { let _ = std.sync.Shared.release_mutex<(u64, u64)>(move clock) }
         scope {
             let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
             defer mock.cancel()
@@ -269,13 +290,12 @@ test "a cancelled task stops waiting for a server to come back" {
                 defer c.close()
                 lose(mut c)?
                 refuse(state, .Some(40613))
-                if (try c.batch("SELECT 1")) is .Err(.Cancelled) && !c.is_open() { let _ = good.fetch_add(1, .Relaxed) }
+                provide { Watched(clock) } { if (try c.batch("SELECT 1")) is .Err(.Cancelled) && !c.is_open() { let _ = good.fetch_add(1, .Relaxed) } }
             }
-            while seen(state) < 2 { std.sys.Clock.sleep(std.time.millis(10)) }
-            std.sys.Clock.sleep(std.time.millis(100))
-            let began = std.sys.Clock.now()
+            // It only sleeps between two tries.
+            assert comes_true() { looks_and_naps(clock).1 >= 1 }
             work.cancel()
-            while good.load(.Relaxed) == 0 && std.sys.Clock.now() - began < 3_000_000_000 { std.sys.Clock.sleep(std.time.millis(10)) }
+            assert comes_true() { good.load(.Relaxed) == 1 }
         }
         assert good.load(.Relaxed) == 1 && seen(state) == 2
     }

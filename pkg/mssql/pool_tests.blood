@@ -279,22 +279,30 @@ test "a login that fails leaves its place free" {
 test "a pool lets go of old connections" {
     provide { Machine } {
         with_mock<Error>(.Plain) { state, port =>
-            let p = pool_for(port, .{ idle_timeout: std.time.millis(20) })?
-            defer p.close()
-            ping(p)?
-            std.sys.Clock.sleep(std.time.millis(40))
-            assert p.evict_expired() == 1 && p.evict_expired() == 0
-            ping(p)?
-            std.sys.Clock.sleep(std.time.millis(40))
-            ping(p)?
-            assert seen(state) == 3 && p.stats().evicted_idle == 2
-            // The age counts from the login, not from the last use.
-            let q = pool_for(port, .{ max_lifetime: std.time.millis(20) })?
-            defer q.close()
-            ping(q)?
-            std.sys.Clock.sleep(std.time.millis(40))
-            ping(q)?
-            assert seen(state) == 5
+            // For the pool only, since the mock runs in real time.
+            provide { std.sys.Clock.Test } {
+                let p = pool_for(port, .{ idle_timeout: std.time.seconds(20) })?
+                defer p.close()
+                ping(p)?
+                std.sys.Clock.Test.advance(std.time.seconds(19))
+                assert p.evict_expired() == 0
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                assert p.evict_expired() == 1 && p.evict_expired() == 0
+                ping(p)?
+                std.sys.Clock.Test.advance(std.time.seconds(21))
+                ping(p)?
+                assert seen(state) == 3 && p.stats().evicted_idle == 2
+                // The age counts from the login, not from the last use.
+                let q = pool_for(port, .{ max_lifetime: std.time.seconds(20) })?
+                defer q.close()
+                ping(q)?
+                std.sys.Clock.Test.advance(std.time.seconds(19))
+                ping(q)?
+                assert seen(state) == 4
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                ping(q)?
+                assert seen(state) == 5
+            }
         }?
     }
 }
@@ -354,7 +362,8 @@ test "a cancelled task gives up on a connection that does not answer" {
             let began = std.sys.Clock.now()
             scope {
                 let work = fork { let _ = try ping(p) }
-                std.sys.Clock.sleep(std.time.millis(100))
+                assert comes_true() { p.stats().in_use == 1 }
+                began = std.sys.Clock.now()
                 work.cancel()
             }
             assert std.sys.Clock.now() - began < 3_000_000_000
@@ -439,9 +448,12 @@ test "whoever waits takes one turn" {
             .Err(_) => assert false,
             .Ok(p) => {
                 assert p.permits.try_acquire(2)
+                let clock = std.sync.Shared.new_mutex<(u64, u64)>((0, 0))
+                defer { let _ = std.sync.Shared.release_mutex<(u64, u64)>(move clock) }
                 scope {
-                    let waiting = fork { wait_turn(p)? }
-                    std.sys.Clock.sleep(std.time.millis(30))
+                    let waiting = fork { provide { Watched(clock) } { wait_turn(p)? } }
+                    // The first look sets the end. The second comes after it found no permit.
+                    assert comes_true() { looks_and_naps(clock).0 >= 2 }
                     p.permits.release(2)
                     assert waiting.join() is .Ok(_)
                 }

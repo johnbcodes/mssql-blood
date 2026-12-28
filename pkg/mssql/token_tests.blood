@@ -173,9 +173,12 @@ test "a slow token runs out of time" {
     provide { Machine } {
         with_mock<Error>(.Plain) { _state, port =>
             let config = token_settings(port, .Never, .None)
-            config.connect_timeout = std.time.millis(100)
-            let r = try connect_with_token<Error>(config) { _info => std.sys.Clock.sleep(std.time.millis(200)); std.Redacted.new(TOKEN.clone()) }
-            match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Timeout }
+            config.connect_timeout = std.time.seconds(10)
+            // For the client only, since the mock runs in real time.
+            provide { std.sys.Clock.Test } {
+                let r = try connect_with_token<Error>(config) { _info => std.sys.Clock.Test.advance(std.time.seconds(11)); std.Redacted.new(TOKEN.clone()) }
+                match move r { .Ok(c) => { c.close(); assert false }, .Err(e) => assert e is .Timeout }
+            }
         }?
     }
 }
