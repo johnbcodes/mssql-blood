@@ -70,7 +70,7 @@
       "before": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 0 }, interest_in(READS)))?",
       "after": "sys(try std.sys.Poll.register_fd(mut poller, fd.borrow(), .{ raw: 1 }, interest_in(READS)))?",
       "reason": "the poller watches a single socket, so nobody looks at the token",
-      "key": "4868a8a275aa429cea84d7a0e5213bcd"
+      "key": "298da5c1c07ce94229ee4de7b81996c6"
     },
     {
       "file": "pkg/mssql/connect.blood",
@@ -198,7 +198,7 @@
       "before": "let room = w.packets.pending() < READ_AHEAD",
       "after": "let room = w.packets.pending() <= READ_AHEAD",
       "reason": "changes only how much or how long at a time",
-      "key": "b1efcf0bdd00aaa026fcf2b0fbb7e244"
+      "key": "2c2aad9026e575e2cfa507ecd534fc22"
     },
     {
       "file": "pkg/mssql/wire.blood",
@@ -246,7 +246,7 @@
       "before": "if n == 0 { w.ended = true; fail .Closed }",
       "after": "if n == 0 { w.ended = false; fail .Closed }",
       "reason": "asks the poller, or the closed socket, once more than needed; READS & WRITES is 0, which interest_in takes for both",
-      "key": "09e52afe465ccf47c411ba3ba4df4656"
+      "key": "cf320753741ab9c4f18d49b88e2a4b84"
     },
     {
       "file": "pkg/mssql/wire.blood",
@@ -262,7 +262,7 @@
       "before": "wire_wait(mut w, if room { READS | WRITES } else { WRITES }, deadline)?",
       "after": "wire_wait(mut w, if room { READS & WRITES } else { WRITES }, deadline)?",
       "reason": "asks the poller, or the closed socket, once more than needed; READS & WRITES is 0, which interest_in takes for both",
-      "key": "c62b951484e6529009e1c2584c2e92b2"
+      "key": "0bee078b4b4779c5dbb9aa2c17c3ddf0"
     },
     {
       "file": "pkg/mssql/sealing.blood",
@@ -278,7 +278,7 @@
       "before": "if lock is .None { fail .Protocol(\"the key of the column \\\"${columns[i].name}\\\" is missing\") }",
       "after": "if false { fail .Protocol(\"the key of the column \\\"${columns[i].name}\\\" is missing\") }",
       "reason": "never reached: the reader of tokens refuses a column whose key is not there",
-      "key": "62ab0499f16b5b861c7eae1496fd2f82"
+      "key": "82ece0f44dd844558ecafc7ff6e49bc8"
     },
     {
       "file": "pkg/mssql/sealing.blood",
@@ -494,7 +494,7 @@
       "before": ".Row(row) => if !(s.kind is .Exec) { rows.push(move row) },",
       "after": ".Row(row) => if true { rows.push(move row) },",
       "reason": "a value that nobody looks at in this case, or rows that are thrown away",
-      "key": "2ebcec7c4bd91de19aee0de57c37ebd6"
+      "key": "4e5b3debbf111eff3bd43e337cdd3d5a"
     },
     {
       "file": "pkg/mssql_sql/pool.blood",
@@ -603,14 +603,6 @@
     {
       "file": "pkg/ossl/ossl.blood",
       "mutator": "IntegerLiteral",
-      "before": "priv const CHUNK: u64 = 16384",
-      "after": "priv const CHUNK: u64 = 16385",
-      "reason": "changes only how much at a time",
-      "key": "4b0b61b10455fd7ffb81f90085cab59a"
-    },
-    {
-      "file": "pkg/ossl/ossl.blood",
-      "mutator": "IntegerLiteral",
       "before": "let err = [0u8; 256]",
       "after": "let err = [1u8; 256]",
       "reason": "C writes over these bytes, or says how many of them count",
@@ -687,6 +679,38 @@
       "after": "if Native.feed(t.raw, records) == FAILED { fail Error { message: \"\" } }",
       "reason": "not tested, since it takes records of over 2 GB at once, or a TLS version that both sides refuse",
       "key": "d547ac2c1e4f5bdf2082144b5588ea91"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 0) }",
+      "after": "if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 2, 0) }",
+      "reason": "changes only how much at a time",
+      "key": "03f6c30c3037b3d2c0c22b684f409a06"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 0) }",
+      "after": "if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 1) }",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "1fde0f905302a48f6664197c182d5d15"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "IntegerLiteral",
+      "before": "out.resize(at + Native.to_drain(t.raw).to_u64(), 0)",
+      "after": "out.resize(at + Native.to_drain(t.raw).to_u64(), 1)",
+      "reason": "C writes over these bytes, or says how many of them count",
+      "key": "9ab8f16f2cf0e6553458320af7ac8ab2"
+    },
+    {
+      "file": "pkg/ossl/ossl.blood",
+      "mutator": "ConditionalExpression",
+      "before": "if at == out.len() { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 0) }",
+      "after": "if true { out.resize(at + Native.to_read(t.raw).to_u64() + 1, 0) }",
+      "reason": "changes only how much at a time",
+      "key": "d3678e532e2835dfcd2abc8c9da44707"
     },
     {
       "file": "pkg/ossl/crypto.blood",
@@ -1390,7 +1414,7 @@
       "before": "try { read_session_state(body)? } catch { e => fail sealed(e, \"SESSIONSTATE\") }",
       "after": "try { read_session_state(body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "3f3417350096563d551e6772285619c5"
+      "key": "7e2e41d1c3dcd7b101c207a2a43c42bc"
     },
     {
       "file": "pkg/tds/token.blood",
@@ -1406,7 +1430,7 @@
       "before": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"FEDAUTHINFO\") }",
       "after": "try { read_fed_auth_info(body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "761c3ed28f2e82dfd132454f0fcf3a67"
+      "key": "6efd0246e217a2266f9480a84931541b"
     },
     {
       "file": "pkg/tds/token.blood",
@@ -1422,7 +1446,7 @@
       "before": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"token $kind\") }",
       "after": "try { read_short_token(kind, body)? } catch { e => fail sealed(e, \"\") }",
       "reason": "changes only what an error says",
-      "key": "6411e2975f7728e07940e3859ed54ba7"
+      "key": "0604eb9aed629a90e3a4e7104cefd0e0"
     },
     {
       "file": "pkg/tds/token_write.blood",
