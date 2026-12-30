@@ -121,12 +121,22 @@ jobs:
 
   # Says which changed lines no test would miss, as warnings. Only a test that fails by itself fails this.
   mutation:
-    name: Mutation testing of the changes
+    name: Mutation testing of the changes to ${{ matrix.package }}
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read # to check out
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: tds, config: pathogen }
+          - { package: mssql, config: pathogen-mssql }
+          - { package: mssql_mock, config: pathogen-mssql_mock }
+          - { package: mssql_sql, config: pathogen-mssql_sql }
+          - { package: mssql_tls, config: pathogen-mssql_tls }
+          - { package: mssql_crypto, config: pathogen-mssql_crypto }
     env:
       BLOOD_CC: /usr/bin/clang-18 # the runner has older ones too
     steps:
@@ -138,19 +148,16 @@ jobs:
         with:
           sanitizers: true
       - uses: $/.github/actions/setup-pathogen
-      - name: Test at most 100 changes per package
+      - name: Test at most 100 changes
         env:
           BASE: ${{ github.base_ref }}
+          CONFIG: ${{ matrix.config }}
         run: |
-          failed=0
-          for config in pathogen pathogen-mssql pathogen-mssql_mock pathogen-mssql_sql pathogen-mssql_tls pathogen-mssql_crypto; do
-              echo "::group::$config.json"
-              out=$RUNNER_TEMP/$config
-              pathogen --config "$config.json" --since "origin/$BASE" --max-mutants 100 -j 2 -q -o "$out" -r text -r markdown -r github || failed=1
-              echo "::endgroup::"
-              # A package without changes has no score.
-              if [ -e "$out/mutation.md" ] && ! grep -q '^# Mutation score: n/a' "$out/mutation.md"; then
-                  cat "$out/mutation.md" >>"$GITHUB_STEP_SUMMARY"
-              fi
-          done
-          exit $failed
+          status=0
+          out=$RUNNER_TEMP/$CONFIG
+          pathogen --config "$CONFIG.json" --since "origin/$BASE" --max-mutants 100 -j 2 -q -o "$out" -r text -r markdown -r github || status=$?
+          # A package without changes has no score.
+          if [ -e "$out/mutation.md" ] && ! grep -q '^# Mutation score: n/a' "$out/mutation.md"; then
+              cat "$out/mutation.md" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
