@@ -59,8 +59,9 @@ runs:
         sudo apt-get update -q
         sudo apt-get install -yq --no-install-recommends libclang-rt-18-dev
 
+    # Not in bash: the tar of Git for Windows comes first there, and cannot read AWS-LC's zip file.
     - name: Fetch packages
-      shell: bash
+      shell: pwsh
       run: |
         blood --version
         blood pkg fetch
