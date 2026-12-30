@@ -211,12 +211,15 @@ priv fn decimal_len(precision: u8) -> u32 {
     if precision <= 9 { 5 } else if precision <= 19 { 9 } else if precision <= 28 { 13 } else { 17 }
 }
 
+// Whatever runs for each value has a hint. Blood compiles a program in parts, and without the hint, a
+// change to some other package can put callers in another part, which made reading rows take 12% more instructions.
+
 /// Bytes a clock time takes at this scale.
-priv fn clock_len(scale: u8) -> u32 {
+@inline(always) priv fn clock_len(scale: u8) -> u32 {
     if scale <= 2 { 3 } else if scale <= 4 { 4 } else { 5 }
 }
 
-priv fn time_type_len(id: TypeId, scale: u8) -> u32 {
+@inline(always) priv fn time_type_len(id: TypeId, scale: u8) -> u32 {
     let n = clock_len(scale)
     match id { .DateTime2N => n + 3, .DateTimeOffsetN => n + 5, _ => n }
 }
@@ -225,7 +228,7 @@ priv fn time_type_len(id: TypeId, scale: u8) -> u32 {
 @derive(Copy, Eq)
 priv enum Shape { Fixed(u32), Byte, Short, Chunked, TextPointer, Variant, Table }
 
-priv fn shape_of(t: TypeInfo) -> Shape {
+@inline(always) priv fn shape_of(t: TypeInfo) -> Shape {
     match t.id {
         .Null => .Fixed(0),
         .Int1 | .Bit => .Fixed(1),

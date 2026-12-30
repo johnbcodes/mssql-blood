@@ -344,7 +344,7 @@ priv fn store_data(mut out: Value, d: [u8], t: TypeInfo) fails { Error } {
     }
 }
 
-priv fn read_days(d: [u8]) -> u32 fails { Error } {
+@inline(always) priv fn read_days(d: [u8]) -> u32 fails { Error } {
     let days = d[0].to_u32() | (d[1].to_u32() << 8) | (d[2].to_u32() << 16)
     if days > MAX_DAYS { fail .Protocol("day $days is past 9999-12-31") }
     days
@@ -357,7 +357,7 @@ priv fn ticks_per_unit(scale: u8) -> u64 {
     n
 }
 
-priv fn read_time(d: [u8], t: TypeInfo) -> Value fails { Error } {
+@inline(always) priv fn read_time(d: [u8], t: TypeInfo) -> Value fails { Error } {
     if d.len() != time_type_len(t.id, t.scale).to_u64() { fail bad_len(t, d.len()) }
     let clock = clock_len(t.scale).to_u64()
     let raw = 0u64
