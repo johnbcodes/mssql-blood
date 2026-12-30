@@ -19,7 +19,7 @@ priv enum Veil { None, Greeting, WrappedHandshake, Handshake, On }
 priv linear struct Line {
     session: mssql_mock.Session,
     server: u64,
-    tls: Option<ossl.Tls> = .None,
+    tls: Option<mssql_tls.Conn> = .None,
     veil: Veil = .None,
     /// Unwraps the handshake.
     wrapped: tds.MessageReader = tds.MessageReader.new(65536),
@@ -99,7 +99,7 @@ priv linear struct World {
     scripts: Vec<mssql_mock.Script>,
     /// Makes every server speak TLS: inside PRELOGIN if this says `WrappedHandshake`, or `Handshake`
     /// for TDS 8.0.
-    tls: Option<ossl.Config> = .None,
+    tls: Option<mssql_tls.Config> = .None,
     veil: Veil = .None,
     /// Raw answers, one for each message on a line. They take the place of the scripts.
     replies: Option<Vec<Vec<u8>>> = .None,
@@ -230,7 +230,7 @@ priv fn World.line(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
 }
 
 /// Lets the server work with what has arrived so far, and writes down what it did.
-priv fn World.serve(mut w: World, at: u64) needs { ossl.Native } {
+priv fn World.serve(mut w: World, at: u64) needs { mssql_tls.Tls } {
     if w.replies is .Some(_) || w.lines[at].ended || !(w.lines[at].fresh || w.lines[at].session.due() is .Some(_)) { return }
     w.lines[at].fresh = false
     let script = w.scripts[w.lines[at].server].clone()
@@ -289,9 +289,9 @@ priv fn World.land(mut w: World, at: u64) {
 }
 
 /// Sends to the client, through TLS where it is on.
-priv fn World.say(mut w: World, at: u64, bytes: [u8], bye: bool) needs { ossl.Native } {
+priv fn World.say(mut w: World, at: u64, bytes: [u8], bye: bool) needs { mssql_tls.Tls } {
     if w.lines[at].veil == .On && w.lines[at].tls is .Some(t) {
-        let sealed: Result<(), ossl.Error> = try t.write(bytes)
+        let sealed: Result<(), mssql_tls.Error> = try t.write(bytes)
         if sealed is .Err(e) { w.blame("TLS failed on the server: ${e.message}") }
         if bye { t.shutdown() }
         t.drain(mut w.lines[at].out)
@@ -299,7 +299,7 @@ priv fn World.say(mut w: World, at: u64, bytes: [u8], bye: bool) needs { ossl.Na
 }
 
 /// Passes on what arrived, through TLS where it is on.
-priv fn World.hear(mut w: World, at: u64, bytes: [u8]) needs { ossl.Native } {
+priv fn World.hear(mut w: World, at: u64, bytes: [u8]) needs { mssql_tls.Tls } {
     if w.lines[at].veil is .None | .Greeting { w.take(at, bytes); return }
     if w.lines[at].veil == .WrappedHandshake {
         w.lines[at].wrapped.push(bytes)
@@ -321,9 +321,9 @@ priv fn World.hear(mut w: World, at: u64, bytes: [u8]) needs { ossl.Native } {
 }
 
 /// What a TLS record says, once the handshake is over.
-priv fn World.unseal(mut w: World, at: u64, record: [u8]) -> Vec<u8> needs { ossl.Native } {
+priv fn World.unseal(mut w: World, at: u64, record: [u8]) -> Vec<u8> needs { mssql_tls.Tls } {
     let plain = std.bytes.Bytes.new()
-    let heard: Result<(), ossl.Error> = try {
+    let heard: Result<(), mssql_tls.Error> = try {
         if w.lines[at].tls is .Some(t) {
             t.feed(record)?
             if w.lines[at].veil != .On {
@@ -342,7 +342,7 @@ priv fn World.unseal(mut w: World, at: u64, record: [u8]) -> Vec<u8> needs { oss
 }
 
 /// Takes in what the client said, in plain text, and answers it if there are `replies`.
-priv fn World.take(mut w: World, at: u64, bytes: [u8]) needs { ossl.Native } {
+priv fn World.take(mut w: World, at: u64, bytes: [u8]) needs { mssql_tls.Tls } {
     w.lines[at].fresh = true
     w.lines[at].packets.push(bytes)
     w.lines[at].messages.push(bytes)
@@ -387,7 +387,7 @@ priv fn left_open(w: World) -> (u64, u64) {
 priv fn nothing_yet() -> std.sys.IoError { std.sys.io_of(std.os.EAGAIN, "") }
 priv fn unused() -> std.sys.IoError { std.sys.io_of(std.os.EINVAL, "not in this network") }
 
-priv fn forget(move lines: Vec<Line>) needs { ossl.Native } {
+priv fn forget(move lines: Vec<Line>) needs { mssql_tls.Tls } {
     for l in move lines {
         let Line { tls, .. } = move l
         if move tls is .Some(t) { t.close() }
@@ -395,7 +395,7 @@ priv fn forget(move lines: Vec<Line>) needs { ossl.Native } {
 }
 
 /// Goes back to how it all began.
-priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.Native } {
+priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { mssql_tls.Tls } {
     std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
         forget(std.mem.replace(mut w.lines, []))
         w.now = START_NS
@@ -411,7 +411,7 @@ priv fn start_over(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.N
     }
 }
 
-priv fn sink(move shore: std.sync.Shared<std.sync.Mutex<World>>) needs { ossl.Native } {
+priv fn sink(move shore: std.sync.Shared<std.sync.Mutex<World>>) needs { mssql_tls.Tls } {
     std.sync.Shared.release_mutex_with<World>(move shore) { move w => end(move w) }
 }
 
@@ -455,24 +455,24 @@ priv fn welcome(more: [tds.Token]) -> Vec<u8> fails { Error } {
 priv fn parrot(move replies: Vec<Vec<u8>>) -> World fails { Error } { World { scripts: [asked(try mssql_mock.Script.new())?], replies: .Some(move replies) } }
 
 /// The same behind TLS.
-priv fn masked(move replies: Vec<Vec<u8>>, limits: ossl.Limits, veil: Veil) -> World needs { ossl.Native } fails { Error } {
+priv fn masked(move replies: Vec<Vec<u8>>, limits: mssql_tls.Limits, veil: Veil) -> World needs { mssql_tls.Tls } fails { Error } {
     let script = asked(try mssql_mock.Script.new())?
-    World { scripts: [move script], replies: .Some(move replies), tls: .Some(tls(try ossl.Config.server(identity(), limits))?), veil }
+    World { scripts: [move script], replies: .Some(move replies), tls: .Some(tls(try mssql_tls.Config.server(identity(), limits))?), veil }
 }
 
 /// Runs `body` in this world, and checks that it was left as it should be.
-@inline priv fn within<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World, body: || -> () fails E) needs { ossl.Native } fails { E } {
+@inline priv fn within<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World, body: || -> () fails E) needs { mssql_tls.Tls } fails { E } {
     enter_world(shore, move w)
     body()?
     let (trouble, open) = std.sync.Shared.with_mutex<World, (Option<str>, (u64, u64))>(shore) { mut w => (w.trouble.clone(), left_open(w)) }
     assert trouble is .None && open == (0, 0)
 }
 
-priv fn enter_world(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World) needs { ossl.Native } {
+priv fn enter_world(shore: std.sync.Shared<std.sync.Mutex<World>>, move w: World) needs { mssql_tls.Tls } {
     end(std.sync.Shared.with_mutex<World, World>(shore) { mut old => std.mem.replace(mut old, move w) })
 }
 
-priv fn end(move w: World) needs { ossl.Native } {
+priv fn end(move w: World) needs { mssql_tls.Tls } {
     let World { tls, lines, .. } = move w
     if move tls is .Some(c) { c.close() }
     forget(move lines)
@@ -489,7 +489,7 @@ priv fn plain_settings() -> Config {
 
 /// Runs `body` with a client whose server lets it in, and then answers with one of `replies` each time.
 @inline priv fn told<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, replies: [Vec<u8>], body: |mut Client| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     let all: Vec<Vec<u8>> = [hello()?, welcome([])?]
     for r in replies { all.push(r.clone()) }
     enter_world(shore, parrot(move all)?)
@@ -523,7 +523,7 @@ priv fn heard(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) -> Vec<t
     std.sync.Shared.with_mutex<World, Vec<tds.Message>>(shore) { mut w => w.lines[line].heard[2..].to_vec() }
 }
 
-priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.sys.Dns needs { crip.Plot, ossl.Native } {
+priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.sys.Dns needs { crip.Plot, mssql_tls.Tls } {
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { std.sync.Shared.with_mutex<World, Vec<str>>(shore) { mut w => w.addresses.clone() } }
 
     fn connect_start(a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
@@ -541,7 +541,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
             }
             let fd = FIRST_FD + w.lines.len()
             let veil = if w.veil == .WrappedHandshake { Veil.Greeting } else { w.veil }
-            let tls: Option<ossl.Tls> = if w.tls is .Some(config) { try config.open("") } else { .None }
+            let tls: Option<mssql_tls.Conn> = if w.tls is .Some(config) { try config.open("") } else { .None }
             w.lines.push(Line { session: .new(fd - FIRST_FD, w.tls is .Some(_)), server: (port - FIRST_PORT).to_u64(), tls: move tls, veil, room: w.window ?? 0 })
             if w.distance_ns > 0 { w.voyages.push(Voyage { fd, due }) }
             (fd, w.distance_ns == 0)
@@ -663,7 +663,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
 }
 
 /// Waits for the servers. The clock goes ahead to whatever comes next.
-priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll needs { ossl.Native } {
+priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll needs { mssql_tls.Tls } {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
         let p = std.sys.test_poller()
         let id = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.pollers.push(Watch {}); w.pollers.len() - 1 }

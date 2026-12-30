@@ -12,7 +12,6 @@
 set -euo pipefail
 
 ENTRY=fuzz.main
-LIBS=(-lssl -lcrypto)
 os=$(uname -s)
 cores=$(getconf _NPROCESSORS_ONLN)
 
@@ -24,7 +23,7 @@ export FUZZ_PROGRAM=$program
 die() { echo "error: $*" >&2; exit 2; }
 
 compile() {
-    local ir=$build/ir obj=$build/obj cc major flags native lib
+    local ir=$build/ir obj=$build/obj cc major flags native lib awslc
     mkdir -p "$build"
     rm -rf "$build/ir" "$build/obj" "$program"
     mkdir "$obj"
@@ -47,12 +46,15 @@ compile() {
     flags=$(sed -n 's/^cflags: //p' "$ir/MANIFEST.txt" | sed 's/-Werror=[^ ]*//g')
     native=$(sed -n 's/^native-cflags: //p' "$ir/MANIFEST.txt" | head -1)
     # A failed check in Blood calls _exit. See driver.c.
-    local link=(-Wl,--wrap=_exit "${LIBS[@]}" -lstdc++ -lpthread -ldl -lm)
+    awslc=$("$here/../dev/awslc.sh") || die "AWS-LC is missing"
+    local libs=(-L"$awslc/lib" -lanomaly_awslc_ssl -lanomaly_awslc_crypto)
+    local link=(-Wl,--wrap=_exit "${libs[@]}" -lstdc++ -lpthread -ldl -lm)
     if [ "$os" = Darwin ]; then
-        link=(-L/opt/homebrew/lib "${LIBS[@]}" -lc++)
-        native="$native -I/opt/homebrew/include -DWITH_LIBFUZZER"
+        link=("${libs[@]}" -lc++)
+        native="$native -DWITH_LIBFUZZER"
         find "$ir" -name '*.ll' -exec sed -i '' 's/@_exit(/@__wrap__exit(/g' {} +
     fi
+    native="$native -I$awslc/include"
     export cc flags native obj
 
     # Everything but Blood's runtime says which code an input reached.

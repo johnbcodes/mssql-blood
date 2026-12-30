@@ -6,7 +6,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "tds" }
-        Dep { name: "ossl", allow_ffi: true }
+        Dep { name: "mssql_tls" }
+        Dep { name: "mssql_tls.awslc", allow_ffi: true, caps: [.Fs] }
         Dep { name: "mssql_mock", allow_ffi: true }
     ]
     batches: [Batch { name: "main", include: ["apps/mssql-mock-tds/*.blood"] }]

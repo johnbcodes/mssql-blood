@@ -1,0 +1,12 @@
+namespace mssql_crypto
+
+test "without cryptography, everything fails" {
+    provide { Disabled } {
+        let why = "this program provides no cryptography"
+        assert (try Crypto.rsa_size([])) is .Err(e) && e.message == why
+        for r in [try Crypto.rsa_wrap([], []), try Crypto.rsa_unwrap([], []), try Crypto.rsa_sign([], []), try Crypto.aes_encrypt([], [], []), try Crypto.aes_decrypt([], [], []), try Crypto.random(1)] {
+            assert r is .Err(e) && e.message == why
+        }
+        assert (try Crypto.rsa_verify([], [], [])) is .Err(e) && e.message == why
+    }
+}

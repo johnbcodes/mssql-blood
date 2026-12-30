@@ -1,9 +1,9 @@
 {
-    "mutate": ["pkg/ossl"],
-    "tests": ["pkg/ossl"],
+    "mutate": ["pkg/mssql_crypto"],
+    "tests": ["pkg/mssql_crypto"],
     "blood": "dev/blood-asan.sh",
     "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
-    "output": "pathogen-report/ossl",
+    "output": "pathogen-report/mssql_crypto",
     "incremental": true,
     "reporters": ["text", "json"]
 }

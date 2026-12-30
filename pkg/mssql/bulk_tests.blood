@@ -157,7 +157,7 @@ priv fn number(name: str) -> tds.Column { tds.Column { name: name.clone(), info:
 
 test "INSERT BULK with hints one by one" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let cases: Vec<(BulkOptions, str)> = [
@@ -178,7 +178,7 @@ test "INSERT BULK with hints one by one" {
 
 test "columns that a graph table fills by itself" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let columns = [number("$$node_id_A1"), number("$$edge_id_B2"), number("n$$node_id_"), number("e$$edge_id_")]
@@ -195,7 +195,7 @@ test "columns that a graph table fills by itself" {
 
 test "columns that are not there to be filled" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let fixed = tds.Column { name: "sum", info: .int(4), flags: 0 }
@@ -210,7 +210,7 @@ test "columns that are not there to be filled" {
 
 test "a bulk copy that is not under way, or already is" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             told<Error>(shore, [table_of([number("n")])?, reply([done(0, 0)])?, reply([done(tds.DONE_COUNT, 1)])?]) { mut c =>
@@ -226,7 +226,7 @@ test "a bulk copy that is not under way, or already is" {
 
 test "a bulk copy in packets" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             // Rows go out while more come in, in full packets, and every message starts counting at 1.
@@ -249,7 +249,7 @@ test "a bulk copy in packets" {
 
 test "a bulk copy whose connection is lost for good" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let begun = reply([.EnvChange(.BeginTransaction(9)), done(0, 0)])?
@@ -291,7 +291,7 @@ priv fn names_of(rows: [Vec<tds.Value>], wide: u64) -> Vec<tds.Token> {
 
 test "collations that the server names" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let columns = table_of([narrow_column("a"), number("n"), narrow_column("b")])?
@@ -316,7 +316,7 @@ test "collations that the server names" {
 
 test "a bulk copy given up half way" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             // Only a batch that is on its way has to be taken back. An Attention in the middle of a message

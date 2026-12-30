@@ -2,7 +2,7 @@
 namespace mssql
 
 /// Two keys, `k1` and `k2`, for the tables of a test.
-priv fn make_keys(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn make_keys(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let _ = c.batch("CREATE COLUMN MASTER KEY m1 WITH (KEY_STORE_PROVIDER_NAME = 'MSSQL_CERTIFICATE_STORE', KEY_PATH = '$MASTER_PATH')")?
     for k in ["k1", "k2"] {
         let wrapped = master().new_column_key()?
@@ -11,7 +11,7 @@ priv fn make_keys(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
 }
 
 @inline priv fn with_keys<E>(name: str, body: |mut Client| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     let .Some(config) = real(.On) else { return }
     config.master_keys = [master()]
     let c = connect(config)?

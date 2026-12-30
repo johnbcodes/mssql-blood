@@ -1,0 +1,11 @@
+/// `mssql_crypto`: the cryptography that Always Encrypted needs, as a service. It has no C;
+/// `mssql_crypto.awslc` does the work.
+Package {
+    name: "mssql_crypto"
+    version: "0.1.0"
+    caps: []
+    batches: [
+        Batch { name: "mssql_crypto", include: ["pkg/mssql_crypto/*.blood"], exclude: ["pkg/mssql_crypto/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mssql_crypto/*_tests.blood"] }
+    ]
+}

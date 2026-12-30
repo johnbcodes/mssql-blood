@@ -25,7 +25,7 @@ priv fn pool_open(move config: mssql.Config, options: mssql.PoolOptions) -> Pool
 
 /// Opens a pool of connections, and closes it in the end.
 pub layer Open(move config: mssql.Config, options: mssql.PoolOptions): sql.Db, Mssql
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     let p: Pool = pool_open(move config, options)?
     defer pool_close(move p)
 
@@ -43,7 +43,7 @@ pub layer Open(move config: mssql.Config, options: mssql.PoolOptions): sql.Db, M
 }
 
 /// Uses a pool that stays open afterwards.
-pub layer Pooled(p: Pool): sql.Db, Mssql needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+pub layer Pooled(p: Pool): sql.Db, Mssql needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } {
     fn dialect() -> sql.Dialect { .Sqlite }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(p, tx, kind, s, params)? }
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(p, tx, ops)? }

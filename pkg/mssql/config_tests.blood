@@ -53,7 +53,7 @@ test "errors in words" {
         (.Dns(.InvalidHost { host: host.clone() }), "\"db\" is not a server name"), (.Dns(.NotFound { host: host.clone() }), "there is no server named db"),
         (.Dns(.TemporaryFailure { host: host.clone() }), "looking up db failed"), (.Dns(.ServerFailure { host: host.clone() }), "looking up db failed"),
         (.Io(std.sys.io_of(std.os.ECONNRESET, "")), "network error: ${std.sys.io_of(std.os.ECONNRESET, "").kind.message()}"),
-        (.Tls(ossl.Error { message: "why" }), "TLS error: why"), (.Server([]), "the server reported a failure without saying why"),
+        (.Tls(mssql_tls.Error { message: "why" }), "TLS error: why"), (.Server([]), "the server reported a failure without saying why"),
         (.Server([mssql_mock.error_message(208, 16, "no such table"), mssql_mock.error_message(1, 16, "other")]), "no such table (error 208)"),
         (.NoInstance("why"), "why"), (.Timeout, "timed out"), (.Cancelled, "cancelled"), (.Closed, "the connection is closed"),
         (.Busy, "the last answer or bulk copy has not been finished"), (.Exhausted, "every connection of the pool is in use"),
@@ -71,7 +71,7 @@ test "where errors come from" {
     assert (try wire<u8>(.Err(.Unsupported("this")))) is .Err(.Protocol(t)) && t == "not supported: this"
     assert (try sys<u8>(.Err(std.sys.io_of(std.os.ETIMEDOUT, "")))) is .Err(.Timeout)
     assert (try sys<u8>(.Err(std.sys.io_of(std.os.ECONNRESET, "")))) is .Err(.Io(_))
-    assert (try tls<u8>(.Err(ossl.Error { message: "why" }))) is .Err(.Tls(_))
+    assert (try tls<u8>(.Err(mssql_tls.Error { message: "why" }))) is .Err(.Tls(_))
     assert wire<u8>(.Ok(1))? + asked<u8>(.Ok(2))? + sys<u8>(.Ok(3))? + tls<u8>(.Ok(4))? == 10
 }
 

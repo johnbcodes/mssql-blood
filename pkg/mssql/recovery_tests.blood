@@ -16,20 +16,20 @@ priv fn answers_state(mut s: mssql_mock.State, sql: str, sequence: u32, recovera
     s.script.on(sql, r)?
 }
 
-priv fn lose(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn lose(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let _ = c.batch("bye")?
     await_silence(mut c)
 }
 
 /// Waits until the server has hung up, which can take a while on a busy machine.
-priv fn await_silence(mut c: Client) needs { std.sys.Net, std.sys.Clock, ossl.Native } {
+priv fn await_silence(mut c: Client) needs { std.sys.Net, std.sys.Clock, mssql_tls.Tls } {
     let began = std.sys.Clock.now()
     while wire_is_up(mut c.wire) && std.sys.Clock.now() - began < 5_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
 /// Runs `body` with a client of a mock that restores sessions.
 @inline priv fn with_session<E>(reconnects: u32, body: |mut Client, std.sync.Mutex<mssql_mock.State>| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.new()?)
     defer let_go(move state)
     asked(state.with { mut s => try restoring(mut s) })?
@@ -359,7 +359,7 @@ test "the sooner of two moments" {
 
 test "naps end on time" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let began = std.sys.Clock.now()
@@ -374,7 +374,7 @@ test "naps end on time" {
 
 test "what a new login says about the old session" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let ready = [tds.Token.EnvChange(.Language { new: "us", old: "" }), .FeatureExtAck([asked(try tds.Feature.recoverable([(5, [1])]))?]), .SessionState(tds.SessionState { sequence: 1, recoverable: true, states: [(9, [2])] })]

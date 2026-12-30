@@ -8,7 +8,7 @@ priv fn kinds(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<tds.PacketTy
 
 test "every piece of an answer" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let note = mssql_mock.error_message(0, 0, "printed")
@@ -43,7 +43,7 @@ test "every piece of an answer" {
 
 test "row by row in the same place" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let note = mssql_mock.error_message(0, 0, "printed")
@@ -84,7 +84,7 @@ test "row by row in the same place" {
 
 test "row by row until something goes wrong" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let bad = tds.Token.Error(mssql_mock.error_message(8134, 16, "divided by zero"))
@@ -105,7 +105,7 @@ test "row by row until something goes wrong" {
 
 test "ends of a procedure that say something" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let counts = tds.Token.Done(tds.Done { kind: .Proc, status: tds.DONE_COUNT, rows: 2 })
@@ -124,7 +124,7 @@ test "ends of a procedure that say something" {
 
 test "either sign of a failure is enough" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let answers = [reply([failure(208), done(0, 0)])?, reply([done(tds.DONE_ERROR, 0)])?, reply([done(tds.DONE_SERVER_ERROR, 0)])?, reply([done(tds.DONE_COUNT, 7)])?]
@@ -139,7 +139,7 @@ test "either sign of a failure is enough" {
 
 test "a server that stops in the middle" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             // The reason it gave says more than the silence after it.
@@ -167,7 +167,7 @@ test "a server that stops in the middle" {
 
 test "answers that end inside a token" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let half = framed([0xAA, 0x20], true)
@@ -200,7 +200,7 @@ test "answers that end inside a token" {
 
 test "only a server's messages are answers" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let wrong = reply([done(0, 0)])?
@@ -212,7 +212,7 @@ test "only a server's messages are answers" {
 
 test "an answer in several packets" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let start = framed(tokens([done(tds.DONE_MORE | tds.DONE_COUNT, 1)])?, false)
@@ -224,7 +224,7 @@ test "an answer in several packets" {
 
 test "a request that is called back" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let sorry = done(tds.DONE_ATTENTION, 0)
@@ -259,7 +259,7 @@ test "a request that is called back" {
 
 test "an answer that is here needs no calling back" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             told<Error>(shore, [reply([.Columns([int_column("n")]), .Row([.Int(1)]), done(0, 0)])?, reply([done(tds.DONE_COUNT, 7)])?]) { mut c =>
@@ -275,7 +275,7 @@ test "an answer that is here needs no calling back" {
 
 test "the server's settings" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let japanese = tds.Collation { info: 0x0411 }
@@ -308,7 +308,7 @@ priv fn calls_heard(shore: std.sync.Shared<std.sync.Mutex<World>>, line: u64) ->
 
 test "packets of the size the server chose" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let long = std.text.repeat("x", 3000)
@@ -331,7 +331,7 @@ test "packets of the size the server chose" {
 
 test "requests without parameters, a name or sense" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             told<Error>(shore, [reply([done(0, 0)])?, reply([done(0, 0)])?]) { mut c =>
@@ -348,7 +348,7 @@ test "requests without parameters, a name or sense" {
 
 test "prepared statements" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let handle = tds.Token.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) })
@@ -376,7 +376,7 @@ test "prepared statements" {
 
 test "a prepared statement on a new connection" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let handle = reply([.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) }), done(0, 0)])?
@@ -400,7 +400,7 @@ test "a prepared statement on a new connection" {
 
 test "transactions as the server hears them" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let ok = reply([done(0, 0)])?
@@ -431,7 +431,7 @@ test "transactions as the server hears them" {
 
 test "a reset that the server refuses" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let reset = tds.Token.EnvChange(.ConnectionReset)
@@ -452,7 +452,7 @@ test "a reset that the server refuses" {
 
 test "what the server says while it lets us in" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let hint = mssql_mock.error_message(5701, 0, "Changed database context")
@@ -482,7 +482,7 @@ priv fn slow_down(shore: std.sync.Shared<std.sync.Mutex<World>>, ms: u64) { std.
 
 test "a time limit covers all the waits of a request" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let sorry = reply([done(tds.DONE_ATTENTION, 0)])?
@@ -518,7 +518,7 @@ test "a time limit covers all the waits of a request" {
 
 test "preparing again counts towards the time limit" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let handle = reply([.ReturnValue(tds.ReturnValue { info: .int(4), value: .Int(42) }), done(0, 0)])?

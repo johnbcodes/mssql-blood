@@ -19,8 +19,8 @@ priv fn hex_of(s: str) -> Vec<u8> fails { std.Malformed } {
 
 /// Encrypts and decrypts bytes as they are, without a column.
 priv fn lock_with(k: CellKey, randomized: bool) -> Lock { Lock { key: k, mac: .new(k.mac), randomized, info: .varbinary_max(), sealed: .varbinary_max() } }
-priv fn seal_bytes(k: CellKey, plain: [u8], randomized: bool) -> Vec<u8> needs { ossl.Native } fails { Error } { seal_with(lock_with(k, randomized), plain)? }
-priv fn open_bytes(k: CellKey, sealed: [u8]) -> Vec<u8> needs { ossl.Native } fails { Error } { open_with(lock_with(k, false), sealed)? }
+priv fn seal_bytes(k: CellKey, plain: [u8], randomized: bool) -> Vec<u8> needs { mssql_crypto.Crypto } fails { Error } { seal_with(lock_with(k, randomized), plain)? }
+priv fn open_bytes(k: CellKey, sealed: [u8]) -> Vec<u8> needs { mssql_crypto.Crypto } fails { Error } { open_with(lock_with(k, false), sealed)? }
 
 /// 1, 2, 3 and so on up to 32.
 priv fn root() -> Vec<u8> { [i.to_u8() for i in 1u64..33] }
@@ -29,7 +29,7 @@ priv fn root() -> Vec<u8> { [i.to_u8() for i in 1u64..33] }
 priv const WRAPPED: str = "016e000001630075007200720065006e00740075007300650072002f006d0079002f00300031003200330034003500360037003800390061006200630064006500660030003100320033003400350036003700380039006100620063006400650066003000310032003300340035003600370037985b8cf88491900e58ee5b228dd741969a55789731c81cda99a418798c32f2135ed5998d9e00c3860affe6774a6905764b7dd0b99b93b33a00e9a8fef206227365aeda3bfb374c70baecdb9f04b60ef392582b92c742f88a147e9a099c0179240cc580f2980bfb2fad736c6cc1a3d059bc75e8828f40f64261037bd104784cfeca7d17f000172c76669298038771b270e7a85bd9d43be75e7f8e97ef134aa363a666b47be8611bf4989c94213f09a562907f07ff720c3ce87f5474720427c27a6f16f611ee1630f6e5fbef4719b5ad8080fb005fa13a977679bba2da77feac0339593bccf05129a0ef48713497cabccaab71c442a5a78cad2db82f6639fc9f73e794682b2e4fee1c2079c58662b95d974111d030b0627d27b266b22a95059a8d9849176f5cb3afa6d123be2bf685e77b13627e239a57923a486df18c00adc5b0690e8c6f2f0ee3fab54bdae62092981360835831bc59747baad156ee762544d3d6af382161f58ec5d050a24df40bfb3299f0100c1af55577392083d20c43ce186a2c5a226a15fd8dfcf6ea2e3a6c77eeb10d9c37958b30dda41276d25601c9095328d515abaf4403cbb3efe636c71b58615f8176e55c908373d8a9e9e1a27c52b85ac8ef6280b5e11cd75ca9fa997e39491fc7e42587c254d4c9b990982102a998ff9f6f24334fb26131a29cdcf9b7825d91bcc27f07ac667fbfde7be47f9e"
 
 test "a value's bytes once encrypted" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let k = cell_key(root())?
         assert std.enc.hex_str(k.cipher) == "a95fcb709ee9984771c647c765f5351c3bc77fbf91d0e13c699289d143a4d4d7"
         assert std.enc.hex_str(k.mac) == "5e63796429de42ebd1a886f948ff46d898a153262c54ee4ac52c338062c05bda"
@@ -52,7 +52,7 @@ test "a value's bytes once encrypted" {
 }
 
 test "an encrypted value that was changed" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let k = cell_key(root())?
         let sealed = seal_bytes(k, [1, 2, 3], false)?
         assert sealed.len() == 65
@@ -75,7 +75,7 @@ priv fn key_as_sent(data: [u8]) -> tds.ColumnKey {
 }
 
 test "a column key and its wrapping" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let wrapped = hex_of(WRAPPED)?
         let known = cell_key(root())?
         let (key, at) = unwrap_any([other_master(), master()], key_as_sent(wrapped))?
@@ -105,7 +105,7 @@ test "a column key and its wrapping" {
 }
 
 test "which master key opens a column key" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let key = key_as_sent(hex_of(WRAPPED)?)
         assert (try unwrap_any([], key)) is .Err(.Encryption(why)) && std.text.contains(why, MASTER_PATH) && std.text.contains(why, "MSSQL_CERTIFICATE_STORE")
         assert (try unwrap_any([other_master()], key)) is .Err(.Encryption(_))
@@ -172,7 +172,7 @@ priv fn columns_of(infos: [tds.TypeInfo]) -> Vec<tds.Column> { [tds.Column { inf
 
 /// Runs `body` with a client that has the master key, against a mock that goes along with it.
 @inline priv fn with_sealing<E>(body: |mut Client, std.sync.Mutex<mssql_mock.State>, u16| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.new()?)
     defer let_go(move state)
     state.with { mut s => s.script.settings.column_encryption = .Some(1) }
@@ -272,7 +272,7 @@ test "results are decrypted" {
     }
 }
 
-priv fn sealed_int(k: CellKey, n: i32) -> Vec<u8> needs { ossl.Native } fails { Error } {
+priv fn sealed_int(k: CellKey, n: i32) -> Vec<u8> needs { mssql_crypto.Crypto } fails { Error } {
     let plain = asked(try tds.Value.normal(.Int(n), .int(4)))?
     seal_bytes(k, plain, true)?
 }

@@ -19,7 +19,8 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification, Always Encrypted |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
-| `pkg/ossl` | TLS and cryptography through OpenSSL: the system's version 3 on Linux, Homebrew's 3 or 4 on macOS, version 3 linked in on Windows |
+| `pkg/mssql_tls`, `pkg/mssql_crypto` | What the client needs of TLS and cryptography, as services that a program can provide in [more than one way](#tls-and-cryptography) |
+| `pkg/mssql_tls/awslc`, `pkg/mssql_crypto/awslc` | Both through AWS-LC, which is linked in |
 | `apps/mssql-mock-tds` | The mock server as a command-line program |
 | `fuzz` | Fuzz targets for libFuzzer |
 | `bench` | Benchmarks of the client |
@@ -178,7 +179,7 @@ The client does not get tokens from Entra by itself.
 
 ## Develop
 
-So far this has been built and tested only with Blood 0.0.26, on Linux x86-64, Windows Server 2025 x86-64, and macOS 26 and 27 on Apple silicon. On Linux it needs Clang and the OpenSSL 3 headers. For the others, see [macOS](#macos) and [Windows](#windows).
+This needs Blood 0.0.28. With that version, it has been built and tested only on Linux x86-64 so far; with 0.0.26 also on Windows Server 2025 x86-64, and macOS 26 and 27 on Apple silicon. On Linux it needs Clang. For the others, see [macOS](#macos) and [Windows](#windows).
 
 ```sh
 blood check
@@ -188,37 +189,44 @@ dev/sql-server.sh test     # the live tests
 dev/sql-server.sh stop
 ```
 
-### macOS
+### TLS and cryptography
 
-This needs Apple's command line tools and OpenSSL from [Homebrew](https://brew.sh):
+`mssql` only says what it needs: the services `mssql_tls.Tls` and `mssql_crypto.Crypto`, which are plain Blood. Your program picks who provides them, usually AWS-LC:
 
-```sh
-xcode-select --install
-brew install openssl
+```blood
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } { run() }
+}
 ```
 
-After that, the commands above work as they are.
+Its `package.blood` needs `Dep { name: "mssql_tls.awslc", allow_ffi: true, caps: [.Fs] }` and `Dep { name: "mssql_crypto.awslc", allow_ffi: true }`.
 
-- Blood lets a package use only the folders `/opt/homebrew/include` and `/opt/homebrew/lib`, so the OpenSSL that Homebrew links there is the one you get, now version 4. Programs need it when they run, too.
-- `ossl.Trust.System`, the default, means Homebrew's `ca-certificates`. It copies the trusted certificates from the system's keychains when it is installed or updated. If you add one to the System keychain later, run `brew postinstall ca-certificates`.
-- The linker may warn that OpenSSL "was built for newer version" of macOS. That does no harm on the machine that built it.
+- To use something else, write a `layer` for one of the services. `pkg/mssql_tls/tls_tests.blood` has a small one in plain Blood. TDS 7.4 needs TLS 1.2, and TDS 8.0 needs TLS 1.3 with ALPN. Always Encrypted needs RSA with OAEP and PKCS #1 signatures, and AES-256 in CBC mode.
+- A program that never encrypts can provide `mssql_tls.Disabled`, and one without Always Encrypted `mssql_crypto.Disabled`. Neither needs any C.
+- Blood downloads AWS-LC as a finished library, checks it against the SHA-256 in `package.blood`, and links it in. Nothing has to be installed, neither to build nor to run. These are the files that Blood's own `tls.awslc` and `crypto.awslc` use. Those two packages cannot take the place of ours, since they lack TLS 1.2, AES-CBC and RSA.
+- `mssql_tls.Trust.System`, the default, asks the operating system for its trusted certificates once, when the first connection needs them. A program notices later changes after a restart. `SSL_CERT_FILE` and `SSL_CERT_DIR` have no effect; use `Trust.Pem` for certificates of your own.
+- Servers that ask for new keys in the middle of a TLS 1.2 connection are refused, since AWS-LC does not do that.
+
+### macOS
+
+This needs Apple's command line tools: `xcode-select --install`. After that, the commands above work as they are.
+
 - Microsoft has no SQL Server image for ARM, so `dev/sql-server.sh` asks Docker to emulate x86-64. The live tests pass that way.
 - Fuzzing needs another Clang than Apple's, and the memory checks do not look for leaks. See below.
 
 ### Windows
 
-Blood's own support for Windows is experimental. Besides [Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), this needs PowerShell 7, LLVM, the Visual Studio C++ Build Tools with a Windows SDK, and OpenSSL from [vcpkg](https://github.com/microsoft/vcpkg):
+Blood's own support for Windows is experimental. Besides [Blood](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), this needs PowerShell 7, LLVM, and the Visual Studio C++ Build Tools with a Windows SDK:
 
 ```powershell
 winget install LLVM.LLVM
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-vcpkg install openssl:x64-windows-static-md-release
 ```
 
 Then, in every new PowerShell window:
 
 ```powershell
-. dev/windows-env.ps1      # set VCPKG_ROOT first if vcpkg is not in your home folder
+. dev/windows-env.ps1
 blood pkg fetch            # only needed once
 blood check
 blood test
@@ -226,7 +234,7 @@ blood test
 
 - `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
 - Connecting to `localhost` takes about a quarter of a second longer if the server listens only on IPv4, because Windows tries IPv6 first and is slow to say that nobody listens there. Use `127.0.0.1` for such a server.
-- `ossl.Trust.System`, the default, means the certificate store of Windows. Windows fetches some trusted roots only when they are first needed, which OpenSSL does not ask it to do, so a valid certificate from a less common authority may be refused.
+- Windows fetches some trusted roots only when they are first needed, which AWS-LC does not ask it to do, so a valid certificate from a less common authority may be refused.
 
 ### Continuous integration
 
@@ -260,7 +268,7 @@ blood bench pkg/tds --hw --compare before    # after it; exits 2 if it takes mor
 blood bench pkg/tds -k read_text             # only some
 ```
 
-`bench` measures the client itself, from its methods to the calls to the system: requests, the pool, logins, rows, long values, bulk copy, table-valued parameters, TLS and Always Encrypted. The server is in memory and only repeats answers made before. It is a program, because `blood bench` runs nothing that needs OpenSSL.
+`bench` measures the client itself, from its methods to the calls to the system: requests, the pool, logins, rows, long values, bulk copy, table-valued parameters, TLS and Always Encrypted. The server is in memory and only repeats answers made before. It is a program, because `blood bench` runs nothing that needs services.
 
 ```sh
 blood run bench.main --release -- --save before.jsonl       # before a change
@@ -274,14 +282,15 @@ Compare only runs from the same machine and version of Blood. Times vary by a fe
 
 ### Mutation testing
 
-[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql` and `pkg/ossl`, each with a settings file of its own.
+[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql`, `pkg/mssql_tls` and `pkg/mssql_crypto`, each with a settings file of its own.
 
 ```sh
 pathogen                                          # tests every change to tds; allow half an hour or more
 pathogen --config pathogen-mssql.json             # the same for mssql
 pathogen --config pathogen-mssql_mock.json        # and for the mock server, in a few minutes
 pathogen --config pathogen-mssql_sql.json         # for the adapter to sql
-pathogen --config pathogen-ossl.json              # and for TLS, where leaks count too
+pathogen --config pathogen-mssql_tls.json         # and for TLS, where leaks count too
+pathogen --config pathogen-mssql_crypto.json      # and for cryptography, the same
 pathogen pkg/tds/rpc.blood:60-80                  # only some lines
 pathogen pkg/tds/rpc.blood:67 --accept "REASON"   # the change does no harm, so stop counting it
 ```
@@ -290,19 +299,19 @@ What was accepted, and why, is in `pathogen-accepted.json`. Many tests of `mssql
 
 ### Memory checks
 
-`pkg/ossl/ossl_shim.c` is C, which Blood's own checks and Pathogen do not cover.
+`tls_shim.c` and `crypto_shim.c`, in the `awslc` folders, are C, which Blood's own checks and Pathogen do not cover.
 
 ```sh
 dev/memory-checks.sh      # a minute or two
 ```
 
-This runs the tests with AddressSanitizer, which on Linux also finds leaks, and with UBSan. Then it lets memory run out at every single allocation, OpenSSL's included. It needs a C compiler with both sanitizers.
+This runs the tests with AddressSanitizer, which on Linux also finds leaks, and with UBSan. Then it lets memory run out at every single allocation, AWS-LC's included. It needs a C compiler with both sanitizers.
 
 ### Fault injection
 
 [crip](https://github.com/drj613/crip) makes calls to the network, the name service, the poller and the clock go wrong: connections are refused or cut, reads and writes come up short, an hour goes missing. `pkg/mssql/fault_tests.blood` has scenes for connecting, sessions, time limits, the pool, bulk copy and TLS. Each runs once undisturbed, then once for every failure that crip knows and for every send that never arrives, and all but the TLS scene also for every two failures in a row. The servers are those of `mssql_mock`, but in memory, and note what they really did. The scenes compare that with what the client said: nothing is done twice, what was reported as done is done, `Error.Lost` means not sent, no answer goes to the wrong request, and nothing is left open.
 
-These are ordinary tests, so `blood test` runs them. The scene for the pool is shared out over eight tests, because it takes by far the most runs. After a failure, `only: "..."` in the options of `crip.assault` runs just the attack that the report names. OpenSSL itself is not made to fail.
+These are ordinary tests, so `blood test` runs them. The scene for the pool is shared out over eight tests, because it takes by far the most runs. After a failure, `only: "..."` in the options of `crip.assault` runs just the attack that the report names. AWS-LC itself is not made to fail.
 
 ## TODO
 

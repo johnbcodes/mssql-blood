@@ -43,7 +43,7 @@ priv fn Recovery.changes(r: Recovery) -> Vec<(u8, Vec<u8>)> {
 /// Makes sure that a request has a connection to go to. If the server hung up since the last one,
 /// this logs in again and has the server restore the session. A request that was already sent is
 /// never repeated, since nobody can tell how far it got.
-priv fn revive(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn revive(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     if !c.recovery.agreed || c.phase != .Idle || wire_is_up(mut c.wire) { return }
     let began = std.sys.Clock.now()
     let done: Result<(), Error> = try log_in_again(mut c)
@@ -55,7 +55,7 @@ priv fn revive(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, st
     c.spent += std.sys.Clock.now() - began
 }
 
-priv fn log_in_again(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn log_in_again(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let .Some(config) = c.recovery.config.clone() else { fail .Closed }
     if c.in_transaction() { fail .Lost("a transaction was open, which the server rolled back") }
     if !c.recovery.is_possible() { fail .Lost("the session had something that cannot be restored, such as a temporary table") }
@@ -113,7 +113,7 @@ priv fn nap(d: std.time.Duration, end: Option<u64>) -> bool needs { std.sys.Cloc
 }
 
 /// Goes on with the connection of `fresh`, whose login restored the session.
-priv fn adopt(mut c: Client, move fresh: Client) needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { Error } {
+priv fn adopt(mut c: Client, move fresh: Client) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } fails { Error } {
     let why = if !fresh.recovery.agreed { "the server no longer restores sessions" }
         else if fresh.server_version.major != c.server_version.major { "the server has another version now" }
         else if fresh.classification != c.classification { "the server classifies data differently now" }

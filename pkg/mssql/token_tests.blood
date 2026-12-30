@@ -13,7 +13,7 @@ priv fn token_settings(port: u16, encrypt: Encrypt, token: Option<str>) -> Confi
 
 /// Runs `body` with a mock server and the port it listens on.
 @inline priv fn with_mock<E>(security: mssql_mock.Security, body: |std.sync.Mutex<mssql_mock.State>, u16| -> () fails E)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, E } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.new()?)
     defer let_go(move state)
     scope {

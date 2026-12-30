@@ -1,0 +1,107 @@
+namespace mssql_tls
+
+test "without TLS, nothing opens" {
+    provide { Disabled } {
+        let why = "this program provides no TLS"
+        for client in [true, false] {
+            let said = try {
+                let c = if client { Config.client(.Anyone, Limits {})? } else { Config.server(.Pem { cert: [], key: [] }, Limits {})? }
+                c.close()
+                ""
+            } catch { Error { message } => message.clone() }
+            assert said == why
+        }
+    }
+}
+
+test "without TLS, a connection from elsewhere is of no use" {
+    provide { Disabled } {
+        let c = Conn.mint(Issuer.next(), .Slot(1))
+        defer c.close()
+        let out = std.bytes.Bytes.new()
+        for i in 0..5 {
+            let r: Result<(), Error> = try {
+                match i {
+                    0 => c.feed([1])?,
+                    1 => { let _ = c.handshake()? }
+                    2 => { let _ = c.read(mut out)? }
+                    3 => c.write([1])?,
+                    _ => c.rekey()?,
+                }
+            }
+            assert r is .Err(e) && e.message == "this program provides no TLS"
+        }
+        c.drain(mut out)
+        c.shutdown()
+        assert out.is_empty() && c.version() == "" && c.alpn() is .None
+    }
+}
+
+/// What an implementation without C looks like. It hides nothing: `drain` gives what was written with every
+/// bit turned around, and `read` turns it back.
+priv struct Line { out: Vec<u8>, came: Vec<u8> }
+
+priv layer Mirror: Tls {
+    let issuer: Issuer = Issuer.next()
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+
+    fn server(_i: Identity, _l: Limits) -> Config fails { Error } { Config.mint(issuer, .Slot(0)) }
+    fn client(_t: Trust, _l: Limits) -> Config fails { Error } { Config.mint(issuer, .Slot(0)) }
+    fn close_config(move c: Config) { c.abandon() }
+    fn open(c: Config, _host: str) -> Conn fails { Error } {
+        if c.handle(issuer) is .None { fail foreign() }
+        let place = lines.with() { mut all => all.push(Line { out: [], came: [] }); all.len() - 1 }
+        Conn.mint(issuer, .Slot(place))
+    }
+    fn close(move c: Conn) { c.abandon() }
+    fn feed(c: Conn, records: [u8]) fails { Error } {
+        let .Some(.Slot(at)) = c.handle(issuer) else { fail foreign() }
+        lines.with() { mut all => for b in records { all[at].came.push(b ^ 0xff) } }
+    }
+    fn drain(c: Conn, mut out: std.bytes.Bytes) {
+        if c.handle(issuer) is .Some(.Slot(at)) { out.push_bytes(lines.with<Vec<Line>, Vec<u8>>() { mut all => std.mem.take(mut all[at].out) }) }
+    }
+    fn handshake(c: Conn) -> bool fails { Error } { if c.handle(issuer) is .None { fail foreign() }; true }
+    fn read(c: Conn, mut out: std.bytes.Bytes) -> bool fails { Error } {
+        let .Some(.Slot(at)) = c.handle(issuer) else { fail foreign() }
+        out.push_bytes(lines.with<Vec<Line>, Vec<u8>>() { mut all => std.mem.take(mut all[at].came) })
+        true
+    }
+    fn write(c: Conn, data: [u8]) fails { Error } {
+        let .Some(.Slot(at)) = c.handle(issuer) else { fail foreign() }
+        lines.with() { mut all => for b in data { all[at].out.push(b ^ 0xff) } }
+    }
+    fn rekey(_c: Conn) fails { Error } {}
+    fn shutdown(_c: Conn) {}
+    fn version(_c: Conn) -> str { "mirror" }
+    fn alpn(_c: Conn) -> Option<str> { .None }
+}
+
+priv fn foreign() -> Error { Error { message: "foreign" } }
+
+test "an implementation without C" {
+    provide { Mirror } {
+        let setup = Config.client(.Anyone, Limits {})?
+        defer setup.close()
+        let (a, b) = (setup.open("")?, setup.open("")?)
+        defer a.close()
+        defer b.close()
+        assert a.handshake()? && a.version() == "mirror"
+        a.write([1, 2])?
+        let (wire, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        a.drain(mut wire)
+        assert wire.view_of() == [0xfe, 0xfd]
+        b.feed(wire.view_of())?
+        assert b.read(mut got)? && got.view_of() == [1, 2]
+    }
+}
+
+test "handles belong to whoever made them" {
+    let (mine, other) = (Issuer.next(), Issuer.next())
+    let config = Config.mint(mine, .Slot(7))
+    let conn = Conn.mint(mine, .Slot(8))
+    assert config.handle(mine) is .Some(.Slot(7)) && config.handle(other) is .None
+    assert conn.handle(mine) is .Some(.Slot(8)) && conn.handle(other) is .None
+    config.abandon()
+    conn.abandon()
+}

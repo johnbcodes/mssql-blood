@@ -3,7 +3,7 @@ namespace mssql
 
 /// Runs `body` in a new database, for types cannot be temporary, and removes it afterwards.
 @inline priv fn in_new_database<E>(name: str, body: |mut Client| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     let .Some(config) = real(.On) else { return }
     let c = connect(config)?
     defer c.close()

@@ -106,7 +106,7 @@ test "columns by name" {
 
 test "a table with and without its schema" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let columns = reply([.Columns([tds.Column { name: "n", info: .int(4), flags: 8 }, tds.Column { name: "m", info: .int(4), flags: 8 }]), done(0, 0)])?

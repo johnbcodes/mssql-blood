@@ -1,0 +1,10 @@
+/// `mssql_tls`: the TLS that `mssql` needs, as a service. It has no C; `mssql_tls.awslc` does the work.
+Package {
+    name: "mssql_tls"
+    version: "0.1.0"
+    caps: []
+    batches: [
+        Batch { name: "mssql_tls", include: ["pkg/mssql_tls/*.blood"], exclude: ["pkg/mssql_tls/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mssql_tls/*_tests.blood"] }
+    ]
+}

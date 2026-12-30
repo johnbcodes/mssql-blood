@@ -6,7 +6,7 @@ struct Misuse { why: str }
 
 /// What libFuzzer calls for every input.
 @export("fuzz_input") pub fn input(target: u32, data: [u8]) -> i32 {
-    provide { ossl.Native } { run_target(target.to_u64(), data) }
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } { run_target(target.to_u64(), data) }
     0
 }
 

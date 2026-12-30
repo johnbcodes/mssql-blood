@@ -4,8 +4,8 @@ namespace bench
 const ROWS: u64 = 1000
 const MEGABYTE: u64 = 1024 * 1024
 
-const NAMES: [str; 17] = [
-    "request", "query", "query_tls", "prepared", "pool", "connect",
+const NAMES: [str; 18] = [
+    "request", "query", "query_tls", "prepared", "pool", "connect", "connect_tls",
     "rows_batch", "rows_next", "rows_next_row", "rows_tls", "long_value", "long_value_tls",
     "long_param", "bulk_copy", "table_param", "sealed_rows", "sealed_bulk",
 ]
@@ -18,7 +18,7 @@ struct Run {
 }
 
 /// Runs the benchmark with this place in `NAMES`.
-fn run_target(which: u64, mut r: Run, hw: std.perf.HwCounters) -> u64 needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+fn run_target(which: u64, mut r: Run, hw: std.perf.HwCounters) -> u64 needs { mssql_tls.Tls, mssql_crypto.Crypto } fails { tds.Error, mssql.Error, mssql_tls.Error, mssql_crypto.Error } {
     let name = NAMES[which]
     let settings = mssql.Config { host: "localhost", user: "sa", password: std.Redacted.new("secret"), encrypt: .Never }
     let secure = std.text.ends_with(name, "_tls")
@@ -31,8 +31,8 @@ fn run_target(which: u64, mut r: Run, hw: std.perf.HwCounters) -> u64 needs { os
     let first = opening(encryption)?
     for a in rehearsal(name)? { first.push(a.clone()) }
     let round = answers(name)?
-    let identity = ossl.Identity.Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) }
-    let setup: Option<ossl.Config> = if secure { .Some(ossl.Config.server(identity, .{ alpn: [tds.TDS_8_ALPN] })?) } else { .None }
+    let identity = mssql_tls.Identity.Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) }
+    let setup: Option<mssql_tls.Config> = if secure { .Some(mssql_tls.Config.server(identity, .{ alpn: [tds.TDS_8_ALPN] })?) } else { .None }
     let server = std.sync.Shared.new_mutex<Prompter>(Prompter { first: move first, round: move round, setup: move setup })
     defer dismiss(move server)
     provide { Stage(server), Patience(server), std.sys.Clock.Fixed } { play(name, mut r, hw, server, settings)? }
@@ -50,12 +50,12 @@ priv fn rehearsal(name: str) -> Vec<Vec<u8>> fails { tds.Error } {
 }
 
 /// What the server says each time.
-priv fn answers(name: str) -> Vec<Vec<u8>> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+priv fn answers(name: str) -> Vec<Vec<u8>> needs { mssql_crypto.Crypto } fails { tds.Error, mssql.Error, mssql_crypto.Error } {
     match name {
         "request" | "long_param" => [reply([counted(7)])?],
         "query" | "query_tls" | "prepared" => [customers(1)?],
         "pool" => [reply([.EnvChange(.ConnectionReset), .Done(tds.Done {})])?, reply([counted(7)])?],
-        "connect" => [],
+        "connect" | "connect_tls" => [],
         "long_value" | "long_value_tls" => {
             let photo = tds.Column { name: "photo", info: .varbinary_max() }
             [reply([.Columns([move photo]), .Row([.Binary(Vec.filled(MEGABYTE, 7u8))]), counted(1)])?]
@@ -83,9 +83,9 @@ priv fn repeat<E>(mut r: Run, hw: std.perf.HwCounters, server: std.sync.Shared<s
 
 /// The client's part.
 priv fn play(name: str, mut r: Run, hw: std.perf.HwCounters, server: std.sync.Shared<std.sync.Mutex<Prompter>>, settings: mssql.Config) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
-    // A login without TLS, and hanging up.
-    if name == "connect" {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { mssql.Error } {
+    // A login, and hanging up. With TLS, the certificate is read anew each time.
+    if name == "connect" || name == "connect_tls" {
         return repeat<mssql.Error>(mut r, hw, server) {
             let c = mssql.connect(settings)?
             let version = c.server_version.major.to_u64()
@@ -157,7 +157,7 @@ priv fn play(name: str, mut r: Run, hw: std.perf.HwCounters, server: std.sync.Sh
     }
 }
 
-priv fn pooled(all: mssql.Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
+priv fn pooled(all: mssql.Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { mssql.Error } {
     all.with<u64, mssql.Error>() { mut c => c.batch("UPDATE t SET n = 1")?.affected[0] }?
 }
 
@@ -198,7 +198,7 @@ priv fn customers(n: u64) -> Vec<u8> fails { tds.Error } {
 priv fn rows_in(r: mssql.Results) -> u64 { if r.sets.is_empty() { 0 } else { r.sets[0].rows.len() } }
 
 /// Reads an answer with a single `Vec` for all of its rows.
-priv fn count_rows(mut c: mssql.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { mssql.Error } {
+priv fn count_rows(mut c: mssql.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { mssql.Error } {
     let row: Vec<tds.Value> = []
     let n = 0u64
     while true {
@@ -212,11 +212,11 @@ priv fn master() -> mssql.MasterKey { mssql.MasterKey { path: MASTER_PATH, pem: 
 
 /// A new column encryption key, and what the server says about columns that it encrypts: a number, and
 /// then an encrypted number and an encrypted name.
-priv fn patient_columns() -> (Vec<u8>, tds.Token) needs { ossl.Native } fails { mssql.Error, ossl.Error } {
+priv fn patient_columns() -> (Vec<u8>, tds.Token) needs { mssql_crypto.Crypto } fails { mssql.Error, mssql_crypto.Error } {
     let wrapped = master().new_column_key()?
     // The key follows a version, two lengths and the path.
     let from = 5 + std.bytes.load_u16_le(wrapped, 1).to_u64()
-    let root = ossl.rsa_unwrap(std.bytes.of_str(MASTER_PEM), wrapped[from..from + std.bytes.load_u16_le(wrapped, 3).to_u64()])?
+    let root = mssql_crypto.Crypto.rsa_unwrap(std.bytes.of_str(MASTER_PEM), wrapped[from..from + std.bytes.load_u16_le(wrapped, 3).to_u64()])?
     let id = tds.KeyId { database: 5, id: 1, version: 1, stamp: 77 }
     let key = tds.ColumnKey { id, wrapped: [tds.WrappedKey { data: move wrapped, store: "MSSQL_CERTIFICATE_STORE", path: MASTER_PATH }] }
     (move root, .EncryptedColumns { keys: [move key], columns: [
@@ -229,7 +229,7 @@ priv fn patient_columns() -> (Vec<u8>, tds.Token) needs { ossl.Native } fails { 
 priv fn patient(i: u64) -> Vec<tds.Value> { [.Int(i.to_i32()), .Int(i.to_i32()), .Text(.from_str("Customer number $i"))] }
 
 /// 1000 of them, encrypted.
-priv fn patients() -> Vec<u8> needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+priv fn patients() -> Vec<u8> needs { mssql_crypto.Crypto } fails { tds.Error, mssql.Error, mssql_crypto.Error } {
     let (root, columns) = patient_columns()?
     let all: Vec<tds.Token> = [move columns]
     for i in 0..ROWS {
@@ -241,10 +241,10 @@ priv fn patients() -> Vec<u8> needs { ossl.Native } fails { tds.Error, mssql.Err
 }
 
 /// A value as Always Encrypted stores it.
-priv fn sealed(root: [u8], plain: [u8]) -> Vec<u8> needs { ossl.Native } fails { ossl.Error } {
-    let iv = ossl.random(ossl.AES_BLOCK_LEN)?
+priv fn sealed(root: [u8], plain: [u8]) -> Vec<u8> needs { mssql_crypto.Crypto } fails { mssql_crypto.Error } {
+    let iv = mssql_crypto.Crypto.random(mssql_crypto.AES_BLOCK_LEN)?
     let body = iv.clone()
-    body.push_bytes(ossl.aes_encrypt(derived(root, "encryption"), iv, plain)?)
+    body.push_bytes(mssql_crypto.Crypto.aes_encrypt(derived(root, "encryption"), iv, plain)?)
     let covered: Vec<u8> = [1]
     covered.push_bytes(body)
     covered.push(1)

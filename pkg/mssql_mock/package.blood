@@ -1,13 +1,17 @@
-/// `mssql_mock`: a scripted SQL Server for testing clients. Packages using it need `allow_ffi`.
+/// `mssql_mock`: a scripted SQL Server for testing clients. Programs using it provide `mssql_tls.Tls`, and need
+/// `allow_ffi`, because its tests do.
 Package {
     name: "mssql_mock"
     version: "0.1.0"
     caps: []
-    test_caps: [.Clock, .Net, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Scheduler]
+    // No C of its own. But its tests provide `mssql_tls.awslc`, and Blood wants this for that.
+    ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "tds" }
-        Dep { name: "ossl", allow_ffi: true }
+        Dep { name: "mssql_tls" }
     ]
+    test_deps: [Dep { name: "mssql_tls.awslc", allow_ffi: true, caps: [.Fs] }]
     batches: [
         Batch { name: "mssql_mock", include: ["pkg/mssql_mock/*.blood"], exclude: ["pkg/mssql_mock/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mssql_mock/*_tests.blood"] }

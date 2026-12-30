@@ -1,0 +1,115 @@
+/// TLS over buffers instead of sockets: feed it what the peer sent, drain what to send back. That suits
+/// TDS 7.4, which carries the handshake inside its own packets.
+///
+/// `Tls` is a service, so a program chooses who does the work. `mssql_tls.awslc` does it with AWS-LC.
+namespace mssql_tls
+
+/// What went wrong, in the implementation's words.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// A certificate with its private key. PEM certificates may be followed by their chain.
+pub enum Identity {
+    Pem { cert: Vec<u8>, key: Vec<u8> },
+    Pfx { data: Vec<u8>, password: std.Redacted<str> },
+}
+
+/// Which server certificates a client accepts.
+pub enum Trust {
+    /// Any at all, so whoever answers can read everything.
+    Anyone,
+    /// Those signed by, or equal to, one of these PEM certificates.
+    Pem(Vec<u8>),
+    /// Those the operating system trusts.
+    System,
+}
+
+/// Limits for both sides. TLS 1.2 is always the oldest version allowed.
+pub struct Limits {
+    pub tls12_only: bool = false,
+    /// Protocol names to agree on, best first. Peers with no name in common fail to connect.
+    pub alpn: Vec<str> = [],
+}
+
+/// What an implementation has to do. Callers use the functions of `Config` and `Conn` below, which say
+/// what each of these is for.
+///
+/// Whatever is made by one provider works only with that one. With another, what can fail does, and the
+/// rest does nothing.
+pub shareable service Tls {
+    fn server(identity: Identity, limits: Limits) -> Config fails { Error }
+    fn client(trust: Trust, limits: Limits) -> Config fails { Error }
+    fn close_config(move c: Config)
+    fn open(c: Config, host: str) -> Conn fails { Error }
+    fn close(move c: Conn)
+    fn feed(c: Conn, records: [u8]) fails { Error }
+    fn drain(c: Conn, mut out: std.bytes.Bytes)
+    fn handshake(c: Conn) -> bool fails { Error }
+    fn read(c: Conn, mut out: std.bytes.Bytes) -> bool fails { Error }
+    fn write(c: Conn, data: [u8]) fails { Error }
+    fn rekey(c: Conn) fails { Error }
+    fn shutdown(c: Conn)
+    fn version(c: Conn) -> str
+    fn alpn(c: Conn) -> Option<str>
+}
+
+@inline pub fn Config.server(identity: Identity, limits: Limits) -> Config needs { Tls } fails { Error } { Tls.server(identity, limits)? }
+
+@inline pub fn Config.client(trust: Trust, limits: Limits) -> Config needs { Tls } fails { Error } { Tls.client(trust, limits)? }
+
+/// Connections already opened from it carry on.
+@inline pub fn Config.close(move c: Config) needs { Tls } { Tls.close_config(move c) }
+
+/// Starts one connection. A client passes the server's name or address, which the certificate
+/// must carry unless any is trusted; a server passes "".
+@inline pub fn Config.open(c: Config, host: str) -> Conn needs { Tls } fails { Error } { Tls.open(c, host)? }
+
+@inline pub fn Conn.close(move c: Conn) needs { Tls } { Tls.close(move c) }
+
+/// Takes in records from the peer, whole or in pieces.
+@inline pub fn Conn.feed(c: Conn, records: [u8]) needs { Tls } fails { Error } { Tls.feed(c, records)? }
+
+/// Appends the records waiting to go to the peer. Call it after every other operation, failed
+/// ones too, since those leave an alert.
+@inline pub fn Conn.drain(c: Conn, mut out: std.bytes.Bytes) needs { Tls } { Tls.drain(c, mut out) }
+
+/// Goes as far as the records so far allow. True once the connection is ready for data.
+@inline pub fn Conn.handshake(c: Conn) -> bool needs { Tls } fails { Error } { Tls.handshake(c)? }
+
+/// Appends the data decrypted so far. False once the peer has ended the connection properly.
+@inline pub fn Conn.read(c: Conn, mut out: std.bytes.Bytes) -> bool needs { Tls } fails { Error } { Tls.read(c, mut out)? }
+
+/// Encrypts data for the peer. The handshake must be done.
+@inline pub fn Conn.write(c: Conn, data: [u8]) needs { Tls } fails { Error } { Tls.write(c, data)? }
+
+/// Asks the peer for new keys, once the handshake is done, and the talk goes on. Only TLS 1.3 has this.
+@inline pub fn Conn.rekey(c: Conn) needs { Tls } fails { Error } { Tls.rekey(c)? }
+
+/// Queues the notice that no more data follows, so the peer can tell this from a cut line.
+@inline pub fn Conn.shutdown(c: Conn) needs { Tls } { Tls.shutdown(c) }
+
+/// Such as `TLSv1.3`.
+@inline pub fn Conn.version(c: Conn) -> str needs { Tls } { Tls.version(c) }
+
+/// The protocol name both sides agreed on.
+@inline pub fn Conn.alpn(c: Conn) -> Option<str> needs { Tls } { Tls.alpn(c) }
+
+/// For programs that never encrypt: fails instead of opening anything, and needs no C.
+pub layer Disabled: Tls {
+    fn server(_i: Identity, _l: Limits) -> Config fails { Error } { fail disabled() }
+    fn client(_t: Trust, _l: Limits) -> Config fails { Error } { fail disabled() }
+    fn close_config(move c: Config) { c.abandon() }
+    fn open(_c: Config, _host: str) -> Conn fails { Error } { fail disabled() }
+    fn close(move c: Conn) { c.abandon() }
+    fn feed(_c: Conn, _records: [u8]) fails { Error } { fail disabled() }
+    fn drain(_c: Conn, mut _out: std.bytes.Bytes) {}
+    fn handshake(_c: Conn) -> bool fails { Error } { fail disabled() }
+    fn read(_c: Conn, mut _out: std.bytes.Bytes) -> bool fails { Error } { fail disabled() }
+    fn write(_c: Conn, _data: [u8]) fails { Error } { fail disabled() }
+    fn rekey(_c: Conn) fails { Error } { fail disabled() }
+    fn shutdown(_c: Conn) {}
+    fn version(_c: Conn) -> str { "" }
+    fn alpn(_c: Conn) -> Option<str> { .None }
+}
+
+priv fn disabled() -> Error { Error { message: "this program provides no TLS" } }

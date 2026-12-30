@@ -8,8 +8,8 @@ linear struct Prompter {
     /// The answers to all others, over and over.
     round: Vec<Vec<u8>>,
     /// Makes the server speak TDS 8.0.
-    setup: Option<ossl.Config> = .None,
-    tls: Option<ossl.Tls> = .None,
+    setup: Option<mssql_tls.Config> = .None,
+    tls: Option<mssql_tls.Conn> = .None,
     shaken: bool = false,
     /// Messages that have ended, on this connection.
     heard: u64 = 0,
@@ -25,7 +25,7 @@ linear struct Prompter {
 struct Calls { sends: u64 = 0, reads: u64 = 0, waits: u64 = 0 }
 
 /// Takes in whole packets.
-priv fn Prompter.hear(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
+priv fn Prompter.hear(mut p: Prompter, bytes: [u8]) needs { mssql_tls.Tls } {
     let at = 0u64
     while at + tds.HEADER_LEN <= bytes.len() {
         if bytes[at + 1] & tds.STATUS_END != 0 {
@@ -49,9 +49,9 @@ priv fn Prompter.hear(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
 }
 
 /// Takes in TLS records.
-priv fn Prompter.unveil(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
+priv fn Prompter.unveil(mut p: Prompter, bytes: [u8]) needs { mssql_tls.Tls } {
     let plain = std.bytes.Bytes.new()
-    let done: Result<(), ossl.Error> = try {
+    let done: Result<(), mssql_tls.Error> = try {
         if p.tls is .Some(t) {
             t.feed(bytes)?
             if !p.shaken {
@@ -65,7 +65,7 @@ priv fn Prompter.unveil(mut p: Prompter, bytes: [u8]) needs { ossl.Native } {
     p.hear(plain.view_of())
 }
 
-fn dismiss(move s: std.sync.Shared<std.sync.Mutex<Prompter>>) needs { ossl.Native } {
+fn dismiss(move s: std.sync.Shared<std.sync.Mutex<Prompter>>) needs { mssql_tls.Tls } {
     std.sync.Shared.release_mutex_with<Prompter>(move s) { move p =>
         let Prompter { setup, tls, .. } = move p
         if move tls is .Some(t) { t.close() }
@@ -81,14 +81,14 @@ fn calls_since(s: std.sync.Shared<std.sync.Mutex<Prompter>>) -> Calls {
 priv fn nothing_yet() -> std.sys.IoError { std.sys.io_of(std.os.EAGAIN, "") }
 priv fn unused() -> std.sys.IoError { std.sys.io_of(std.os.EINVAL, "the client does not use this") }
 
-layer Stage(server: std.sync.Shared<std.sync.Mutex<Prompter>>): std.sys.Net, std.sys.Dns needs { ossl.Native } {
+layer Stage(server: std.sync.Shared<std.sync.Mutex<Prompter>>): std.sys.Net, std.sys.Dns needs { mssql_tls.Tls } {
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { ["127.0.0.1"] }
     fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Prompter, ()>(server) { mut p =>
             p.heard = 0
             p.out.clear()
             p.shaken = false
-            let fresh: Option<ossl.Tls> = if p.setup is .Some(c) { try c.open("") } else { .None }
+            let fresh: Option<mssql_tls.Conn> = if p.setup is .Some(c) { try c.open("") } else { .None }
             if std.mem.replace(mut p.tls, move fresh) is .Some(old) { old.close() }
         }
         .Connected { fd: std.os.from_raw(1000) }

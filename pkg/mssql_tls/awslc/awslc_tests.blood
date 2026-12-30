@@ -1,4 +1,4 @@
-namespace ossl
+namespace mssql_tls.awslc
 
 // Made for these tests: signed by itself, for "localhost" and 127.0.0.1, valid until 2126.
 priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
@@ -6,8 +6,7 @@ priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqG
 
 // A chain, valid until 2126: ROOT signed MIDDLE, which signed LEAF for "localhost". LOCKED_KEY is the
 // leaf's key behind the password "x". The PKCS#12 files have the password "sesame", and PFX_NO_KEY has no key.
-// PFX was written with `-iter 2`. OpenSSL allocates in each round of its key derivation, and
-// dev/memory-checks.sh fails every single allocation, so the usual 2048 rounds would take minutes.
+// PFX was written with `-iter 2`, because dev/memory-checks.sh reads it again for every single allocation.
 priv const ROOT: str = "-----BEGIN CERTIFICATE-----\nMIIBNDCB26ADAgECAhR5jna11k4gmN6V2LrAqtNEU6sfdTAKBggqhkjOPQQDAjAP\nMQ0wCwYDVQQDDARyb290MCAXDTI2MTIyNjAxMjAxNloYDzIxMjYxMjAyMDEyMDE2\nWjAPMQ0wCwYDVQQDDARyb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPCEI\nJlc9DrdEnhrME+ngavfERAkyQ4th4JIZfDCfyizK7PdmrEmc7gXNciGnhiJE2ciU\np6p1k9bolYuSxY8EO6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNI\nADBFAiBumvIBsmXBXQmhMkVpK5TyU50JJQ02gR10hBHqtF1iUAIhAKqSljiHFKyT\n7yDYKjT4GV29hYJlayS1Dafo6IGY2ZnJ\n-----END CERTIFICATE-----\n"
 priv const MIDDLE: str = "-----BEGIN CERTIFICATE-----\nMIIBNjCB3aADAgECAhQ9JjUdgUuXM2+C8Cf7FZX8DYploTAKBggqhkjOPQQDAjAP\nMQ0wCwYDVQQDDARyb290MCAXDTI2MTIyNjAxMjAxNloYDzIxMjYxMjAyMDEyMDE2\nWjARMQ8wDQYDVQQDDAZtaWRkbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS6\nMkJTdZy6jgpfPO0wGVUPdy1RjzNQS218wp5ofMD0HTSIhTfW7rFUmOHURHnnZV9D\n3zTIFm/QUvQ8mV2M9wdOoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC\nA0gAMEUCIQCyRGDRtv1KzMOgRc0ucO2Kg2q34jPqzTbReo+3wwdgFwIgDV7X1k1w\nDhiX5gDORNwwnFFajyCt0m/tJFxUZgrT3ls=\n-----END CERTIFICATE-----\n"
 priv const LEAF: str = "-----BEGIN CERTIFICATE-----\nMIIBSDCB8KADAgECAhQ30KiZlqKEDxI1YF3Dlw9LscdDnzAKBggqhkjOPQQDAjAR\nMQ8wDQYDVQQDDAZtaWRkbGUwIBcNMjYxMjI2MDEyMDE2WhgPMjEyNjEyMDIwMTIw\nMTZaMA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR+\nbbL5szHQBNRtaqUNKJTT+9CUXZNTl6zpHLXoMP2FoioHc/oTgPIr85NTxOMpnHuQ\nKwgqbOBsOigZJYavE8bBoyYwJDAMBgNVHRMBAf8EAjAAMBQGA1UdEQQNMAuCCWxv\nY2FsaG9zdDAKBggqhkjOPQQDAgNHADBEAiBKyC7I9Di9vg4Gr0gKtIW2p/+Oc4kS\nvBWmtdqSXsIbIwIgXjJBGYRGXzjQ+4mQXiKUwfnpUyRb3n3ts0TwNI6hZYQ=\n-----END CERTIFICATE-----\n"
@@ -15,12 +14,15 @@ priv const LEAF_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgE
 priv const LOCKED_KEY: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIHzMF4GCSqGSIb3DQEFDTBRMDAGCSqGSIb3DQEFDDAjBBCaxaE6/fz+Ym6Huezu\nvQc/AgEBMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBDnnRPI/F0cABsiyO2+\nNIZRBIGQiUgslun7sJz0swggiIqNwaL18SKJM83qeLudCeToTwRPitqxWK9qHfYE\nmLjSIPYHvMCFYRKi+PHAAQr96GdJVPljZYU7aKvHpN7rutRqaPp4GEB3FVq9Z6wa\nhU+UJt68sG0BxcA7t7UxHbf+x+1teuDr5+vf3hmtO/7WtQ3yO5MAG4MwcMocHLdB\nhlAaZeF/\n-----END ENCRYPTED PRIVATE KEY-----\n"
 priv const PFX: str = "MIIFUQIBAzCCBQAGCSqGSIb3DQEHAaCCBPEEggTtMIIE6TCCA5kGCSqGSIb3DQEHBqCCA4owggOGAgEAMIIDfwYJKoZIhvcNAQcBMF4GCSqGSIb3DQEFDTBRMDAGCSqGSIb3DQEFDDAjBBDUVdQ8RYXlhkkJuJVOcGflAgECMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBbSOaNglww4o4CBTKyUUOYgIIDEMwD5jucu4ySuAv5a82aCztNfAJrQJNDgDUdvGJpi8tatdJ4Ju/HJVY6G0RhaV9tykG+vDwwmzVC85HuM67UQM+jsAtGfrfiGYVG7BmGPO0JDewZMVV5kB9MeeOW43C6m8KTRKInUSeQ1Vnaj3fPpWqt0rCUiAQ05eIXZOL9w9ysSh5HyBEALxSi13TDzGZlLYZLQj6mmQV6Rwoett8oLKSbaHNLOCf19l23qsnGCX5JhY1hYjMORf+3DXTiNIC2pWkW1dE6iMUdTKJ4J4Q0U6CPrZWyQUxVfz8qBswQaLNwBiQzwCYTzFyiFQNIAYWjuUph61V5fnyVZSl9YukhweiY5fa4SitlwI5K1tpHPCbDE8D7VFEUCMrsWBjh6hkyRQ5eKVGIALP2x9IC9/VxI2vDiguK6noQaKauDVbh+p9HQLsbSeaK5K9iX13evhspugdYAkGSgLrJJvhbjoya1nvVx9mrW4zjRa/5ENnxe2a+IrAAJ36cubHpw6PCFX7Ke6VJKj61FAUMkaSqi9aQ5I36M2STtoIaH0O/RMKrBVSfy/HaYCK/UQxiufFWNx49souJS3QO5SJ6g0TsY4cd3/ocybehwKvLkHiwDZGtQkGfE4BBLF21XmiOd8d9f1bRLp4icGpdTNdYQvulRFvbkUpWTJIWe6E8HEM3pmhu+Xc5sHaLHjr6SmXF9EWNtMMekSA7ylOWF7xRHeUaTf8pdDIIR/dgw4MmiPpl7JtaEUFROva03Ss0WJaqLP6X6gpLVHrUjzX7oO8Wks74FL8pDQF7NlXvRUlQeT+efd2cCQTA63o0an9SikhPdsnppzVHLs0K5GiS+cPmNLvov4OXn9seiSTKIgZNl80/KGOOc5QKqwQv/vFeokWwqA/NI+hURDabb+fVnH3yRl1KRGCny6hkqyJfd+c4EkURMaGxv24ARSwW1JdGs5fe7bxmt0SWvDtFjpKW8xDiNsviV3A1sZwDr+UWO3td1YG+o7y08mu68pWPvDO8T/aUefkwc1LAtQJ31hqvOCpXVAzzB1Kh5HwwggFIBgkqhkiG9w0BBwGgggE5BIIBNTCCATEwggEtBgsqhkiG9w0BDAoBAqCB9jCB8zBeBgkqhkiG9w0BBQ0wUTAwBgkqhkiG9w0BBQwwIwQQRCI5l4Ls2CKzZho/bZuDzQIBAjAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQwca+CCG2w7vkGe6POu7WwQSBkH5CrgsXZBWB3SVHfqtvCYDciX8nw37i+M5pshi74xdyzosV+KyFNejT7fctjIg97zRo10KIsDW0cM4JmiE9iweTC0tyCTGlr/NV7lCrKVkoZCcDb7qQ9OuAtR2VWKPAlkr8PnpKgWkOnnLgBkg6v2ZPKLMxmbERqbFnopw62mOU2iMeVv5gu+qUcz26ViVIkTElMCMGCSqGSIb3DQEJFTEWBBS6ToPtuHYacP7DokZUbd9aTMTnqDBIMDEwDQYJYIZIAWUDBAIBBQAEIPJUFVx/ZMFE4WgJkJBOnH2SpkELDK/pd8yQ+NFRoh3NBBCJVWqFLgKTqjot9iIFuC1zAgEC"
 priv const PFX_NO_KEY: str = "MIICdwIBAzCCAiUGCSqGSIb3DQEHAaCCAhYEggISMIICDjCCAgoGCSqGSIb3DQEHBqCCAfswggH3AgEAMIIB8AYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDsWPQyZhkWzXFcmoNOEFJNAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQpWEJq84KB1GWkll8sLmS3YCCAYDqM1n6V/zUoDhT9/TGd5t0lvPrEtHnpm4XkPWjzO+xA4tC2yk/HqTBxKH+bkYoZRoDXNcxz2rnz9iVpuhINVeb4unGQAf7J7BInMs6RLpqIX3PQWfYoIcA+bUVwgxMraBa+PDJi9EFz2NjWOjeu/y6lxO9kdqybNhoLgklWpxWNlGJyN/Hf0Rgl7hHN6FIDJGpjxWNPteZiu0j0rThKeoFeYxHC+LwW1bJIfMq3pKYxcP12JRuBfT+/kefD0+ieEiE+EqLN4j0l2EBNCATu/BTWYYTovXRr0rSa2ScMXXhB/1sDRRdgpkK+ZpDVWUx16Hce9FNwbze9SdXGDZ+BXcmEchOdk5q3zRw5o3kCvUbZun0EA19iR0GnaUGWU5qZvpwE9ap1F/LK/qphKF9eYVYcnaMrPAqjeDPy/Xoy1r8wYkpcp1MH8vmSi//8GJRwrEbWhEyRr00230fREo1P+TzOVTanM801dqyqZxvIwauaS5U7XITb3kneZcaBGdm7XEwSTAxMA0GCWCGSAFlAwQCAQUABCD4KoPH60qKxOqJmp7Yri2ev9aWmD8F2qtnJGtakBk4tQQQco3pwOUQMgTP2G34N768cgICCAA="
+// Its name is only in the subject, as "CN=localhost". SQL Server makes such certificates for itself.
+priv const OLD_CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBPjCB5aADAgECAhR8aRTiaDMy7ygMPJj113ELelvnDTAKBggqhkjOPQQDAjAU\nMRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcNMjYxMjMwMTEzMzUxWhgPMjEyNjEyMDYx\nMTMzNTFaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPLwdSQdpkvZoDr0vPNoHOW54pgRtHw9TTI1FOk0QGCtEPwGMEzO+HZg\nDqxVR8fR76Z6nwmeHFcfif2gIdfbNCajEzARMA8GA1UdEwEB/wQFMAMBAf8wCgYI\nKoZIzj0EAwIDSAAwRQIgX1iwFIO2iGrxQbVKMYAqXwu4vLlPOB8+KvGU7divbrwC\nIQC8ie1844G4ZCVwsqbE7vWmMxIP4s0ytYqwQWwQ1gpwFQ==\n-----END CERTIFICATE-----\n"
+priv const OLD_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg8hmuV12dN56PUILv\nwg0PhpmO8d7X+rRFyQTb8Ze9mnqhRANCAATy8HUkHaZL2aA69LzzaBzlueKYEbR8\nPU0yNRTpNEBgrRD8BjBMzvh2YA6sVUfH0e+mep8JnhxXH4n9oCHX2zQm\n-----END PRIVATE KEY-----\n"
 priv const BROKEN: str = "-----BEGIN CERTIFICATE-----\nMIIB!\n-----END CERTIFICATE-----\n"
 
-priv fn identity() -> Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
+priv fn identity() -> mssql_tls.Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
 
 /// Passes records both ways until both sides are ready.
-priv fn shake(a: Tls, b: Tls) needs { Native } fails { Error } {
+priv fn shake(a: mssql_tls.Conn, b: mssql_tls.Conn) needs { mssql_tls.Tls } fails { mssql_tls.Error } {
     let wire = std.bytes.Bytes.new()
     let ready = false
     for _i in 0..10 {
@@ -35,14 +37,14 @@ priv fn shake(a: Tls, b: Tls) needs { Native } fails { Error } {
         wire.clear()
         ready = a_ready && b_ready
     }
-    if !ready { fail Error { message: "the handshake never ended" } }
+    if !ready { fail mssql_tls.Error { message: "the handshake never ended" } }
 }
 
 /// Connects the two and sends data each way. Returns the version and agreed protocol.
-priv fn talk(trust: Trust, host: str, limits: Limits, server_limits: Limits) -> (str, Option<str>) needs { Native } fails { Error } {
-    let cc = Config.client(trust, limits)?
+priv fn talk(trust: mssql_tls.Trust, host: str, limits: mssql_tls.Limits, server_limits: mssql_tls.Limits) -> (str, Option<str>) needs { mssql_tls.Tls } fails { mssql_tls.Error } {
+    let cc = mssql_tls.Config.client(trust, limits)?
     defer cc.close()
-    let sc = Config.server(identity(), server_limits)?
+    let sc = mssql_tls.Config.server(identity(), server_limits)?
     defer sc.close()
     let c = cc.open(host)?
     defer c.close()
@@ -56,117 +58,102 @@ priv fn talk(trust: Trust, host: str, limits: Limits, server_limits: Limits) -> 
     c.write(sent.view_of())?
     c.drain(mut wire)
     s.feed(wire.view_of()[0..1000])?
-    if !s.read(mut got)? { fail Error { message: "ended early" } }
+    if !s.read(mut got)? { fail mssql_tls.Error { message: "ended early" } }
     s.feed(wire.view_of()[1000..])?
     s.shutdown()
-    if !s.read(mut got)? { fail Error { message: "ended early" } }
-    if got.view_of() != sent.view_of() { fail Error { message: "the data changed" } }
+    if !s.read(mut got)? { fail mssql_tls.Error { message: "ended early" } }
+    if got.view_of() != sent.view_of() { fail mssql_tls.Error { message: "the data changed" } }
     wire.clear()
     s.drain(mut wire)
     c.feed(wire.view_of())?
-    if c.read(mut got)? { fail Error { message: "the end was not seen" } }
+    if c.read(mut got)? { fail mssql_tls.Error { message: "the end was not seen" } }
     (c.version(), s.alpn())
 }
 
 test "both sides agree on a version and a protocol" {
     provide { Native } {
         let name: Vec<str> = ["tds/8.0"]
-        assert talk(.Pem(std.bytes.of_str(CERT)), "localhost", Limits { alpn: name.clone() }, Limits { alpn: name.clone() })? == ("TLSv1.3", .Some("tds/8.0"))
-        assert talk(.Pem(std.bytes.of_str(CERT)), "127.0.0.1", Limits {}, Limits { tls12_only: true })? == ("TLSv1.2", .None)
-        assert talk(.Anyone, "elsewhere", Limits {}, Limits {})? == ("TLSv1.3", .None)
+        assert talk(.Pem(std.bytes.of_str(CERT)), "localhost", mssql_tls.Limits { alpn: name.clone() }, mssql_tls.Limits { alpn: name.clone() })? == ("TLSv1.3", .Some("tds/8.0"))
+        assert talk(.Pem(std.bytes.of_str(CERT)), "127.0.0.1", mssql_tls.Limits {}, mssql_tls.Limits { tls12_only: true })? == ("TLSv1.2", .None)
+        assert talk(.Anyone, "elsewhere", mssql_tls.Limits {}, mssql_tls.Limits {})? == ("TLSv1.3", .None)
     }
 }
 
 /// What one side reads of what the other has to send.
-priv fn pass(from: Tls, to: Tls) -> Vec<u8> needs { Native } fails { Error } {
+priv fn pass(from: mssql_tls.Conn, to: mssql_tls.Conn) -> Vec<u8> needs { mssql_tls.Tls } fails { mssql_tls.Error } {
     let (wire, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     from.drain(mut wire)
     to.feed(wire.view_of())?
-    if !to.read(mut got)? { fail Error { message: "ended early" } }
+    if !to.read(mut got)? { fail mssql_tls.Error { message: "ended early" } }
     got.into_vec()
 }
 
 test "a peer that is asked for new keys" {
     provide { Native } {
-        for old in [false, true] {
-            let cc = Config.client(.Anyone, Limits { tls12_only: old })?
-            defer cc.close()
-            let sc = Config.server(identity(), Limits {})?
-            defer sc.close()
-            let c = cc.open("")?
-            defer c.close()
-            let s = sc.open("")?
-            defer s.close()
-            shake(c, s)?
+        paired<mssql_tls.Error>(mssql_tls.Limits {}) { c, s =>
             s.rekey()?
             assert pass(s, c)? == []
-            if old {
-                // The refusal does not wait until the client has something to say.
-                let r = try { let _ = pass(c, s)?; "" } catch { Error { message } => message.clone() }
-                assert r == "no renegotiation"
-            } else {
-                // The new keys come with the next data.
-                assert pass(c, s)? == []
-                c.write([3])?
-                assert pass(c, s)? == [3]
-                s.write([4])?
-                assert pass(s, c)? == [4]
-            }
-        }
+            // The new keys come with the next data.
+            assert pass(c, s)? == []
+            c.write([3])?
+            assert pass(c, s)? == [3]
+            s.write([4])?
+            assert pass(s, c)? == [4]
+        }?
     }
 }
 
 test "a client refuses a certificate it should not trust" {
     provide { Native } {
         let refusals: Vec<str> = []
-        let cases: Vec<(Trust, str)> = [(.Pem(std.bytes.of_str(CERT)), "elsewhere"), (.Pem(std.bytes.of_str(CERT)), "127.0.0.2"), (.System, "localhost")]
+        let cases: Vec<(mssql_tls.Trust, str)> = [(.Pem(std.bytes.of_str(CERT)), "elsewhere"), (.Pem(std.bytes.of_str(CERT)), "127.0.0.2"), (.System, "localhost")]
         for (trust, host) in cases {
-            refusals.push(try { let _ = talk(trust, host, Limits {}, Limits {})?; "accepted" } catch { Error { message } => message.clone() })
+            refusals.push(try { let _ = talk(trust, host, mssql_tls.Limits {}, mssql_tls.Limits {})?; "accepted" } catch { mssql_tls.Error { message } => message.clone() })
         }
-        assert refusals == ["hostname mismatch", "IP address mismatch", "self-signed certificate"]
+        assert refusals == ["Hostname mismatch", "IP address mismatch", "self signed certificate"]
     }
 }
 
 test "peers without a protocol in common do not connect" {
     provide { Native } {
-        let r = try { let _ = talk(.Anyone, "", Limits { alpn: ["a"] }, Limits { alpn: ["b"] })?; "connected" } catch { Error { message } => message }
+        let r = try { let _ = talk(.Anyone, "", mssql_tls.Limits { alpn: ["a"] }, mssql_tls.Limits { alpn: ["b"] })?; "connected" } catch { mssql_tls.Error { message } => message }
         assert r == "no application protocol"
     }
 }
 
 test "unusable settings are refused" {
     provide { Native } {
-        let bad: Vec<Identity> = [
+        let bad: Vec<mssql_tls.Identity> = [
             .Pem { cert: [1, 2], key: [] },
             .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(CERT) },
             .Pfx { data: [1, 2, 3], password: std.Redacted.new("") },
             .Pfx { data: [], password: std.Redacted.new("") },
         ]
         for id in bad {
-            let refused = try { let c = Config.server(id, Limits {})?; c.close(); false } catch { Error { message } => message.len > 0 }
+            let refused = try { let c = mssql_tls.Config.server(id, mssql_tls.Limits {})?; c.close(); false } catch { mssql_tls.Error { message } => message.len > 0 }
             assert refused
         }
-        let empty_name = try { let c = Config.client(.Anyone, Limits { alpn: [""] })?; c.close(); false } catch { Error { .. } => true }
+        let empty_name = try { let c = mssql_tls.Config.client(.Anyone, mssql_tls.Limits { alpn: [""] })?; c.close(); false } catch { mssql_tls.Error { .. } => true }
         assert empty_name
     }
 }
 
 /// Why these settings are refused, or "" if they are not.
-priv fn why_server(id: Identity, limits: Limits) -> str needs { Native } {
-    try { let c = Config.server(id, limits)?; c.close(); "" } catch { Error { message } => message.clone() }
+priv fn why_server(id: mssql_tls.Identity, limits: mssql_tls.Limits) -> str needs { mssql_tls.Tls } {
+    try { let c = mssql_tls.Config.server(id, limits)?; c.close(); "" } catch { mssql_tls.Error { message } => message.clone() }
 }
 
-priv fn why_client(trust: Trust, limits: Limits) -> str needs { Native } {
-    try { let c = Config.client(trust, limits)?; c.close(); "" } catch { Error { message } => message.clone() }
+priv fn why_client(trust: mssql_tls.Trust, limits: mssql_tls.Limits) -> str needs { mssql_tls.Tls } {
+    try { let c = mssql_tls.Config.client(trust, limits)?; c.close(); "" } catch { mssql_tls.Error { message } => message.clone() }
 }
 
-priv fn pem(cert: str, key: str) -> Identity { .Pem { cert: std.bytes.of_str(cert), key: std.bytes.of_str(key) } }
+priv fn pem(cert: str, key: str) -> mssql_tls.Identity { .Pem { cert: std.bytes.of_str(cert), key: std.bytes.of_str(key) } }
 
-priv fn pfx(text: str, password: str) -> Identity fails { std.Malformed } { .Pfx { data: std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?, password: std.Redacted.new(password.clone()) } }
+priv fn pfx(text: str, password: str) -> mssql_tls.Identity fails { std.Malformed } { .Pfx { data: std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?, password: std.Redacted.new(password.clone()) } }
 
 test "why a certificate or key cannot be used" {
     provide { Native } {
-        let plain = Limits {}
+        let plain = mssql_tls.Limits {}
         assert why_server(pem(LEAF, LEAF_KEY), plain) == "" && why_server(pem("$LEAF$MIDDLE\nand some words", LEAF_KEY), plain) == ""
         assert why_server(pem(LEAF, KEY), plain) == "key values mismatch" && why_server(pem("", LEAF_KEY), plain) == "no start line"
         assert why_server(pem(LEAF, LOCKED_KEY), plain) != "" && why_server(pem(LEAF, ""), plain) != ""
@@ -174,7 +161,7 @@ test "why a certificate or key cannot be used" {
         let damaged = why_server(pem(BROKEN, LEAF_KEY), plain)
         assert damaged != "" && why_server(pem("$LEAF$BROKEN", LEAF_KEY), plain) == damaged && why_client(.Pem(std.bytes.of_str("$ROOT$BROKEN")), plain) == damaged
         assert why_client(.Pem(std.bytes.of_str("$ROOT$MIDDLE")), plain) == "" && why_client(.Pem([]), plain) != ""
-        assert why_server(pfx(PFX, "sesame")?, plain) == "" && why_server(pfx(PFX, "open")?, plain) == "mac verify failure" && why_server(pfx(PFX, "")?, plain) == "mac verify failure"
+        assert why_server(pfx(PFX, "sesame")?, plain) == "" && why_server(pfx(PFX, "open")?, plain) == "wrong password" && why_server(pfx(PFX, "")?, plain) == "wrong password"
         assert why_server(pfx(PFX_NO_KEY, "sesame")?, plain) != "" && why_server(pfx("", "")?, plain) == "the PFX file is empty"
         assert why_server(pfx(PFX, "ses\u{0}ame")?, plain) == "the password holds a NUL"
     }
@@ -184,13 +171,13 @@ test "names of protocols" {
     provide { Native } {
         let long = std.text.repeat("a", 255)
         let name = "an ALPN name needs 1 to 255 bytes"
-        assert why_client(.Anyone, Limits { alpn: [long.clone()] }) == "" && why_client(.Anyone, Limits { alpn: [""] }) == name && why_client(.Anyone, Limits { alpn: ["${long}a"] }) == name
+        assert why_client(.Anyone, mssql_tls.Limits { alpn: [long.clone()] }) == "" && why_client(.Anyone, mssql_tls.Limits { alpn: [""] }) == name && why_client(.Anyone, mssql_tls.Limits { alpn: ["${long}a"] }) == name
         let half = std.text.repeat("b", 127)
-        assert why_client(.Anyone, Limits { alpn: [half.clone(), half.clone()] }) == ""
-        assert why_client(.Anyone, Limits { alpn: [half.clone(), "${half}b"] }) == "the ALPN names are over 256 bytes together"
+        assert why_client(.Anyone, mssql_tls.Limits { alpn: [half.clone(), half.clone()] }) == ""
+        assert why_client(.Anyone, mssql_tls.Limits { alpn: [half.clone(), "${half}b"] }) == "the ALPN names are over 256 bytes together"
         // The server chooses, by its own order.
-        assert talk(.Anyone, "", Limits { alpn: ["a", "b", "c"] }, Limits { alpn: ["x", "b", "a"] })?.1 == .Some("b")
-        assert talk(.Anyone, "", Limits { alpn: [long.clone()] }, Limits { alpn: [long.clone()] })?.1 == .Some(long)
+        assert talk(.Anyone, "", mssql_tls.Limits { alpn: ["a", "b", "c"] }, mssql_tls.Limits { alpn: ["x", "b", "a"] })?.1 == .Some("b")
+        assert talk(.Anyone, "", mssql_tls.Limits { alpn: [long.clone()] }, mssql_tls.Limits { alpn: [long.clone()] })?.1 == .Some(long)
     }
 }
 
@@ -201,11 +188,11 @@ test "text on its way to C and back" {
 }
 
 /// Two ends that trust each other, or why not.
-priv fn meet(id: Identity, trust: Trust, host: str) -> str needs { Native } {
+priv fn meet(id: mssql_tls.Identity, trust: mssql_tls.Trust, host: str) -> str needs { mssql_tls.Tls } {
     try {
-        let cc = Config.client(trust, Limits {})?
+        let cc = mssql_tls.Config.client(trust, mssql_tls.Limits {})?
         defer cc.close()
-        let sc = Config.server(id, Limits {})?
+        let sc = mssql_tls.Config.server(id, mssql_tls.Limits {})?
         defer sc.close()
         let c = cc.open(host)?
         defer c.close()
@@ -213,7 +200,7 @@ priv fn meet(id: Identity, trust: Trust, host: str) -> str needs { Native } {
         defer s.close()
         shake(c, s)?
         "met"
-    } catch { Error { message } => message.clone() }
+    } catch { mssql_tls.Error { message } => message.clone() }
 }
 
 test "certificates that others vouch for" {
@@ -229,11 +216,11 @@ test "certificates that others vouch for" {
 }
 
 /// Runs `body` with a client and a server that have shaken hands. Their settings are gone by then.
-@inline priv fn paired<E>(limits: Limits, body: |Tls, Tls| -> () fails E) needs { Native } fails { Error, E } {
-    let cc = Config.client(.Anyone, limits)?
+@inline priv fn paired<E>(limits: mssql_tls.Limits, body: |mssql_tls.Conn, mssql_tls.Conn| -> () fails E) needs { mssql_tls.Tls } fails { mssql_tls.Error, E } {
+    let cc = mssql_tls.Config.client(.Anyone, limits)?
     let c = { defer cc.close(); cc.open("")? }
     defer c.close()
-    let sc = Config.server(identity(), Limits {})?
+    let sc = mssql_tls.Config.server(identity(), mssql_tls.Limits {})?
     let s = { defer sc.close(); sc.open("")? }
     defer s.close()
     shake(c, s)?
@@ -243,12 +230,12 @@ test "certificates that others vouch for" {
 test "what goes wrong is not blamed on the certificate" {
     provide { Native } {
         for old in [false, true] {
-            paired<Error>(Limits { tls12_only: old }) { c, s =>
+            paired<mssql_tls.Error>(mssql_tls.Limits { tls12_only: old }) { c, s =>
                 // A record that nobody sealed.
                 let junk: Vec<u8> = [23, 3, 3, 0, 32]
                 for _i in 0..32 { junk.push(0) }
                 c.feed(junk)?
-                let r = try { let _ = c.read(mut std.bytes.Bytes.new())?; "" } catch { Error { message } => message.clone() }
+                let r = try { let _ = c.read(mut std.bytes.Bytes.new())?; "" } catch { mssql_tls.Error { message } => message.clone() }
                 assert r != "" && !std.text.contains(r, "certificate")
                 // The peer is told, and the end stays the end.
                 assert (try pass(c, s)) is .Err(_) && (try c.write([1])) is .Err(_)
@@ -259,7 +246,7 @@ test "what goes wrong is not blamed on the certificate" {
 
 test "a connection that is not ready, or not any more" {
     provide { Native } {
-        let cc = Config.client(.Anyone, Limits {})?
+        let cc = mssql_tls.Config.client(.Anyone, mssql_tls.Limits {})?
         defer cc.close()
         let c = cc.open("")?
         defer c.close()
@@ -268,7 +255,7 @@ test "a connection that is not ready, or not any more" {
         // The peer says goodbye before it has said anything else.
         c.feed([21, 3, 3, 0, 2, 1, 0])?
         assert (try c.handshake()) is .Err(e) && e.message == "the peer closed the connection during the handshake"
-        paired<Error>(Limits {}) { a, b =>
+        paired<mssql_tls.Error>(mssql_tls.Limits {}) { a, b =>
             a.write([])?
             assert pass(a, b)? == []
             a.shutdown()
@@ -282,19 +269,20 @@ test "a connection that is not ready, or not any more" {
 
 test "either side can ask for new keys" {
     provide { Native } {
-        paired<Error>(Limits {}) { c, s =>
+        paired<mssql_tls.Error>(mssql_tls.Limits {}) { c, s =>
             c.rekey()?
             c.write([1])?
             assert pass(c, s)? == [1]
             s.write([2])?
             assert pass(s, c)? == [2]
         }?
-        paired<Error>(Limits { tls12_only: true }) { c, s =>
-            c.rekey()?
-            assert pass(c, s)? == []
-            assert (try pass(s, c)) is .Err(e) && e.message == "no renegotiation"
+        paired<mssql_tls.Error>(mssql_tls.Limits { tls12_only: true }) { c, s =>
+            // It could only start over, and dev/awslc-memory.c shows that clients refuse that.
+            assert (try c.rekey()) is .Err(e) && e.message == "the keys cannot be changed"
+            c.write([1])?
+            assert pass(c, s)? == [1]
         }?
-        let cc = Config.client(.Anyone, Limits {})?
+        let cc = mssql_tls.Config.client(.Anyone, mssql_tls.Limits {})?
         defer cc.close()
         let early = cc.open("")?
         defer early.close()
@@ -304,7 +292,7 @@ test "either side can ask for new keys" {
 
 test "data of every size, in pieces of every size" {
     provide { Native } {
-        paired<Error>(Limits {}) { c, s =>
+        paired<mssql_tls.Error>(mssql_tls.Limits {}) { c, s =>
             // Around the most that fits into one record.
             for size in 16350..16390 {
                 let data: Vec<u8> = [(i % 251).to_u8() for i in 0..size]
@@ -332,7 +320,7 @@ test "data of every size, in pieces of every size" {
 
 test "what a buffer has already stays" {
     provide { Native } {
-        paired<Error>(Limits {}) { c, s =>
+        paired<mssql_tls.Error>(mssql_tls.Limits {}) { c, s =>
             let got = std.bytes.Bytes.new()
             got.push_str("old ")
             // Nothing to read, and nothing to send.
@@ -394,12 +382,12 @@ test "damaged files upset nobody" {
         let store = std.enc.base64_decode_vec(std.bytes.of_str(PFX), .Standard)?
         let refused: u64 = 0
         for _i in 0..150 {
-            if why_server(.Pem { cert: damaged(chain, mut seed, 100000), key: key.clone() }, Limits {}) != "" { refused += 1 }
-            if why_server(.Pem { cert: chain.clone(), key: damaged(key, mut seed, 100000) }, Limits {}) != "" { refused += 1 }
-            if why_client(.Pem(damaged(chain, mut seed, 100000)), Limits {}) != "" { refused += 1 }
+            if why_server(.Pem { cert: damaged(chain, mut seed, 100000), key: key.clone() }, mssql_tls.Limits {}) != "" { refused += 1 }
+            if why_server(.Pem { cert: chain.clone(), key: damaged(key, mut seed, 100000) }, mssql_tls.Limits {}) != "" { refused += 1 }
+            if why_client(.Pem(damaged(chain, mut seed, 100000)), mssql_tls.Limits {}) != "" { refused += 1 }
             // Not further in, where a number says how long to try a password.
             let file = damaged(store, mut seed, 60)
-            if !file.is_empty() && why_server(.Pfx { data: move file, password: std.Redacted.new("sesame") }, Limits {}) != "" { refused += 1 }
+            if !file.is_empty() && why_server(.Pfx { data: move file, password: std.Redacted.new("sesame") }, mssql_tls.Limits {}) != "" { refused += 1 }
         }
         assert refused > 300
     }
@@ -409,9 +397,9 @@ test "damaged records upset nobody" {
     provide { Native } {
         let seed: u64 = 14330
         let failed: u64 = 0
-        let cc = Config.client(.Pem(std.bytes.of_str(ROOT)), Limits { alpn: ["a", "bc"] })?
+        let cc = mssql_tls.Config.client(.Pem(std.bytes.of_str(ROOT)), mssql_tls.Limits { alpn: ["a", "bc"] })?
         defer cc.close()
-        let sc = Config.server(pem("$LEAF$MIDDLE", LEAF_KEY), Limits { alpn: ["bc"] })?
+        let sc = mssql_tls.Config.server(pem("$LEAF$MIDDLE", LEAF_KEY), mssql_tls.Limits { alpn: ["bc"] })?
         defer sc.close()
         for round in 0..200 {
             let c = cc.open("localhost")?
@@ -431,7 +419,7 @@ test "damaged records upset nobody" {
                 let _ = s.read(mut std.bytes.Bytes.new())?
                 let _ = c.read(mut std.bytes.Bytes.new())?
                 true
-            } catch { Error { .. } => false }
+            } catch { mssql_tls.Error { .. } => false }
             if !went { failed += 1 }
             // Both can still be asked anything.
             let _ = (c.version(), s.version(), c.alpn(), s.alpn())
@@ -439,5 +427,92 @@ test "damaged records upset nobody" {
             s.shutdown()
         }
         assert failed > 50
+    }
+}
+
+test "a certificate that says its name the old way" {
+    provide { Native } {
+        for (host, expected) in [("localhost", ""), ("elsewhere", "Hostname mismatch")] {
+            let cc = mssql_tls.Config.client(.Pem(std.bytes.of_str(OLD_CERT)), mssql_tls.Limits {})?
+            defer cc.close()
+            let sc = mssql_tls.Config.server(.Pem { cert: std.bytes.of_str(OLD_CERT), key: std.bytes.of_str(OLD_KEY) }, mssql_tls.Limits {})?
+            defer sc.close()
+            let c = cc.open(host)?
+            defer c.close()
+            let s = sc.open("")?
+            defer s.close()
+            assert (try { shake(c, s)?; "" } catch { mssql_tls.Error { message } => message.clone() }) == expected
+        }
+    }
+}
+
+priv fn der(pem: str) -> Vec<u8> fails { std.Malformed } {
+    let text = ""
+    for l in std.text.lines(pem) { if !std.text.starts_with(l, "-----") { text.push(l) } }
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+}
+
+/// Why a client that trusts the system refuses the server with `CERT`, or nothing.
+priv fn system_says() -> str needs { mssql_tls.Tls } {
+    try { let _ = talk(.System, "localhost", mssql_tls.Limits {}, mssql_tls.Limits {})?; "" } catch { mssql_tls.Error { message } => message.clone() }
+}
+
+/// What Windows and macOS say.
+layer Machine(certs: Vec<Vec<u8>>, ca_only: bool, denied: Vec<Vec<u8>>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Der { certs: certs.clone(), ca_only, denied: denied.clone() } }
+}
+
+test "a client can trust what the system trusts" {
+    provide { std.sys.TlsRoots.Test, Sys, Live } {
+        assert system_says() == "the system trusts no certificates"
+        std.sys.TlsRoots.Test.set_error(.NotFound, "/etc/ssl")
+        assert std.text.starts_with(system_says(), "the system's certificates cannot be read") && std.text.contains(system_says(), "/etc/ssl")
+        // One that cannot be read spoils nothing.
+        std.sys.TlsRoots.Test.set_pem(std.bytes.of_str("$BROKEN$ROOT$CERT"))
+        assert system_says() == ""
+        // It is asked only once.
+        std.sys.TlsRoots.Test.set_der([])
+        assert system_says() == ""
+    }
+    let (cert, root, middle, junk) = (der(CERT)?, der(ROOT)?, der(MIDDLE)?, [0x30u8, 1, 0])
+    let cases: Vec<(Vec<Vec<u8>>, bool, Vec<Vec<u8>>, str)> = [
+        ([root.clone(), junk.to_vec(), cert.clone()], false, [], ""),
+        ([root.clone()], false, [], "self signed certificate"),
+        ([cert.clone()], true, [], ""),
+        // Not an authority that signed itself.
+        ([middle.clone()], false, [], "self signed certificate"),
+        ([middle.clone()], true, [], "the system trusts no certificates"),
+        ([cert.clone()], false, [junk.to_vec(), root.clone()], ""),
+        ([cert.clone()], false, [cert.clone()], "certificate rejected"),
+        ([junk.to_vec()], false, [], "the system trusts no certificates"),
+    ]
+    for (certs, ca_only, denied, expected) in cases {
+        provide { Machine(certs, ca_only, denied), Sys, Live } { assert system_says() == expected }
+    }
+}
+
+test "what one provider made is of no use to another" {
+    provide { Native } {
+        let config = mssql_tls.Config.client(.Anyone, mssql_tls.Limits {})?
+        defer config.close()
+        let conn = config.open("")?
+        defer conn.close()
+        provide { Sys, Live } {
+            let all = std.bytes.Bytes.new()
+            for i in 0..5 {
+                let r: Result<(), mssql_tls.Error> = try {
+                    match i {
+                        0 => config.open("")?.close(),
+                        1 => conn.feed([1])?,
+                        2 => { let _ = conn.handshake()? }
+                        3 => { let _ = conn.read(mut all)? }
+                        _ => conn.write([1])?,
+                    }
+                }
+                assert r is .Err(e) && e.message == "another provider of TLS made this"
+            }
+            conn.drain(mut all)
+            assert all.is_empty() && conn.version() == "" && conn.alpn() is .None
+        }
     }
 }

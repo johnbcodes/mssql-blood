@@ -1,0 +1,47 @@
+/// The cryptography that SQL Server's Always Encrypted needs besides HMAC, which Blood has itself.
+///
+/// `Crypto` is a service, so a program chooses who does the work. `mssql_crypto.awslc` does it with AWS-LC.
+namespace mssql_crypto
+
+pub const AES_KEY_LEN: u64 = 32
+pub const AES_BLOCK_LEN: u64 = 16
+
+/// What went wrong, in the implementation's words.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// Every `pem` here is an RSA private key in PEM form without a password. The functions fail if it is
+/// something else.
+pub shareable service Crypto {
+    /// How many bytes the RSA key encrypts to and signs with.
+    fn rsa_size(pem: [u8]) -> u64 fails { Error }
+    /// Encrypts another key, or anything as short, with RSA-OAEP and SHA-1.
+    fn rsa_wrap(pem: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    /// Undoes `rsa_wrap`.
+    fn rsa_unwrap(pem: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    /// Signs with PKCS #1 v1.5 and SHA-256.
+    fn rsa_sign(pem: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    /// Whether `rsa_sign` made this signature with the same key.
+    fn rsa_verify(pem: [u8], data: [u8], signature: [u8]) -> bool fails { Error }
+    /// AES-256 in CBC mode with PKCS #7 padding. On its own this does not show whether anybody changed the
+    /// data, so it needs a MAC next to it.
+    fn aes_encrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    /// Undoes `aes_encrypt`. Check the MAC first, because how this fails can give data away.
+    fn aes_decrypt(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    /// So many bytes that nobody can guess.
+    fn random(n: u64) -> Vec<u8> fails { Error }
+}
+
+/// For programs without encrypted columns: always fails, and needs no C.
+pub layer Disabled: Crypto {
+    fn rsa_size(_pem: [u8]) -> u64 fails { Error } { fail disabled() }
+    fn rsa_wrap(_pem: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail disabled() }
+    fn rsa_unwrap(_pem: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail disabled() }
+    fn rsa_sign(_pem: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail disabled() }
+    fn rsa_verify(_pem: [u8], _data: [u8], _signature: [u8]) -> bool fails { Error } { fail disabled() }
+    fn aes_encrypt(_key: [u8], _iv: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail disabled() }
+    fn aes_decrypt(_key: [u8], _iv: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail disabled() }
+    fn random(_n: u64) -> Vec<u8> fails { Error } { fail disabled() }
+}
+
+priv fn disabled() -> Error { Error { message: "this program provides no cryptography" } }

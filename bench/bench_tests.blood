@@ -2,21 +2,22 @@
 namespace bench
 
 test "the benchmarks do the work they say" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let once = std.perf.BenchConfig { warmup_batches: 0, samples: 1, fixed_batch_iters: .Some(1) }
         for i in 0..NAMES.len() {
             let (s, sum) = measured(i, std.perf.Bencher.with_config(NAMES[i], once))?
             let expected = match s.name {
                 "request" | "pool" | "long_param" => 7,
                 "query" | "query_tls" | "prepared" => 1,
-                "connect" => 17,
+                "connect" | "connect_tls" => 17,
                 "long_value" | "long_value_tls" => MEGABYTE,
                 _ => ROWS,
             }
             assert sum == expected
             // Everything else fits into what the system takes at once.
-            let requests: u64 = match s.name { "pool" | "connect" => 2, "bulk_copy" | "sealed_bulk" => 3, _ => 1 }
-            assert s.calls.sends == requests && s.calls.waits == requests
+            let requests: u64 = match s.name { "pool" | "connect" | "connect_tls" => 2, "bulk_copy" | "sealed_bulk" => 3, _ => 1 }
+            // TLS also says hello, finishes its handshake, and says goodbye.
+            assert s.calls.sends == (if s.name == "connect_tls" { 5 } else { requests }) && s.calls.waits == requests
         }
     }
 }

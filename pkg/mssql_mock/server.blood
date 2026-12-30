@@ -6,9 +6,9 @@ pub enum Security {
     /// None. Clients that insist on it give up.
     Plain,
     /// TDS 7.4: TLS 1.2 negotiated inside PRELOGIN, always used.
-    Tls(ossl.Identity),
+    Tls(mssql_tls.Identity),
     /// TDS 8.0: TLS before anything else.
-    Strict(ossl.Identity),
+    Strict(mssql_tls.Identity),
 }
 
 /// What the running mock shares with the test that drives it.
@@ -41,31 +41,31 @@ pub linear struct Server {
     priv listener: std.os.Fd,
     /// Where questions to SQL Server Browser arrive.
     priv browser: Option<std.os.Fd> = .None,
-    priv tls: Option<ossl.Config>,
+    priv tls: Option<mssql_tls.Config>,
     priv strict: bool,
 }
 
 @derive(Show)
-pub enum ServerError { Io(std.sys.IoError), Tls(ossl.Error) }
+pub enum ServerError { Io(std.sys.IoError), Tls(mssql_tls.Error) }
 
 priv fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close_quiet(move fd) }
 
-priv fn tls_config(security: Security) -> Option<ossl.Config> needs { ossl.Native } fails { ossl.Error } {
+priv fn tls_config(security: Security) -> Option<mssql_tls.Config> needs { mssql_tls.Tls } fails { mssql_tls.Error } {
     match security {
         .Plain => .None,
         // SQL Server speaks TLS 1.3 only with TDS 8.0.
-        .Tls(id) => .Some(ossl.Config.server(id, ossl.Limits { tls12_only: true })?),
-        .Strict(id) => .Some(ossl.Config.server(id, ossl.Limits { alpn: [tds.TDS_8_ALPN] })?),
+        .Tls(id) => .Some(mssql_tls.Config.server(id, mssql_tls.Limits { tls12_only: true })?),
+        .Strict(id) => .Some(mssql_tls.Config.server(id, mssql_tls.Limits { alpn: [tds.TDS_8_ALPN] })?),
     }
 }
 
-priv fn drop_config(move tls: Option<ossl.Config>) needs { ossl.Native } {
+priv fn drop_config(move tls: Option<mssql_tls.Config>) needs { mssql_tls.Tls } {
     if move tls is .Some(c) { c.close() }
 }
 
 /// Starts listening. Port 0 picks a free one, found in `port`. Clients can connect at once but
 /// are answered only while `run` is going.
-pub fn Server.open(addr: std.sys.SocketAddr, security: Security) -> Server needs { std.sys.Net, ossl.Native } fails { ServerError } {
+pub fn Server.open(addr: std.sys.SocketAddr, security: Security) -> Server needs { std.sys.Net, mssql_tls.Tls } fails { ServerError } {
     let tls = try { tls_config(security)? } catch { e => fail .Tls(e) }
     errdefer drop_config(move tls)
     let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => fail .Io(e) }
@@ -99,7 +99,7 @@ priv fn direct(fd: std.os.Fd, port: u16, state: std.sync.Mutex<State>) needs { s
     if (try i.write(mut out)) is .Ok(_) { let _: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, from.addr, out.view_of()) }
 }
 
-pub fn Server.close(move s: Server) needs { std.sys.Net, ossl.Native } {
+pub fn Server.close(move s: Server) needs { std.sys.Net, mssql_tls.Tls } {
     let Server { listener, browser, tls, .. } = move s
     hang_up(move listener)
     if move browser is .Some(fd) { hang_up(move fd) }
@@ -118,7 +118,7 @@ priv enum Phase {
 
 priv linear struct Client {
     fd: std.os.Fd,
-    tls: Option<ossl.Tls>,
+    tls: Option<mssql_tls.Conn>,
     phase: Phase,
     /// Unwraps the handshake.
     wrapped: tds.MessageReader,
@@ -137,14 +137,14 @@ priv linear struct Client {
 priv const READS: u8 = 1
 priv const WRITES: u8 = 2
 
-priv fn drop_client(move c: Client) needs { std.sys.Net, ossl.Native } {
+priv fn drop_client(move c: Client) needs { std.sys.Net, mssql_tls.Tls } {
     let Client { fd, tls, .. } = move c
     if move tls is .Some(t) { t.close() }
     hang_up(move fd)
 }
 
 /// Passes on what arrived, through TLS where it is on.
-priv fn take_bytes(mut c: Client, bytes: [u8]) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+priv fn take_bytes(mut c: Client, bytes: [u8]) needs { mssql_tls.Tls } fails { mssql_tls.Error, tds.Error } {
     if c.phase == .Greeting || c.tls is .None { c.session.push(bytes); return }
     if c.phase != .WrappedHandshake { feed(mut c, bytes)?; return }
     c.wrapped.push(bytes)
@@ -154,13 +154,13 @@ priv fn take_bytes(mut c: Client, bytes: [u8]) needs { ossl.Native } fails { oss
     }
 }
 
-priv fn feed(mut c: Client, records: [u8]) needs { ossl.Native } fails { ossl.Error } {
+priv fn feed(mut c: Client, records: [u8]) needs { mssql_tls.Tls } fails { mssql_tls.Error } {
     let wrap = c.phase == .WrappedHandshake
     if c.tls is .Some(t) {
         t.feed(records)?
         if c.phase != .Open {
             let out = std.bytes.Bytes.new()
-            let shaken: Result<bool, ossl.Error> = try t.handshake()
+            let shaken: Result<bool, mssql_tls.Error> = try t.handshake()
             // A failed handshake leaves an alert that tells the client why.
             t.drain(mut out)
             if out.len() > 0 && wrap { tds.write_message(mut c.tx, .Prelogin, out.view_of(), tds.DEFAULT_PACKET_SIZE, .Keep) }
@@ -175,7 +175,7 @@ priv fn feed(mut c: Client, records: [u8]) needs { ossl.Native } fails { ossl.Er
 }
 
 /// Queues the answers that are due, and records what the client sent before it can see them.
-priv fn advance(mut c: Client, mut state: State, now: u64) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+priv fn advance(mut c: Client, mut state: State, now: u64) needs { mssql_tls.Tls } fails { mssql_tls.Error, tds.Error } {
     let out = std.bytes.Bytes.new()
     let stepped: Result<(), tds.Error> = try c.session.step(state.script, now, mut out)
     if c.session.changed {
@@ -212,14 +212,14 @@ priv fn flush(mut c: Client) needs { std.sys.Net } {
 }
 
 /// Reads what has arrived.
-priv fn receive(mut c: Client, mut buf: std.bytes.Bytes) needs { std.sys.Net, ossl.Native } {
+priv fn receive(mut c: Client, mut buf: std.bytes.Bytes) needs { std.sys.Net, mssql_tls.Tls } {
     buf.clear()
     let n = try { std.sys.Net.recv_upto(c.fd, mut buf, 65536)? } catch {
         std.sys.IoError { kind, .. } => { if kind is .WouldBlock { return }; 0 }
     }
     if n == 0 { c.gone = true; return }
     let fed = try { take_bytes(mut c, buf.view_of())?; true } catch {
-        ossl.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
+        mssql_tls.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
     }
     if !fed { c.finished = true }
 }
@@ -235,13 +235,13 @@ priv fn interest_in(watched: u8) -> std.sys.Interest {
     }
 }
 
-priv fn open_tls(s: Server) -> Option<ossl.Tls> needs { ossl.Native } fails { std.sys.IoError } {
+priv fn open_tls(s: Server) -> Option<mssql_tls.Conn> needs { mssql_tls.Tls } fails { std.sys.IoError } {
     let .Some(config) = s.tls else { return .None }
-    try { .Some(config.open("")?) } catch { ossl.Error { message } => fail std.sys.IoError { kind: .Invalid, path: message.clone() } }
+    try { .Some(config.open("")?) } catch { mssql_tls.Error { message } => fail std.sys.IoError { kind: .Invalid, path: message.clone() } }
 }
 
 priv fn accept_client(s: Server, mut poll: std.sys.Poller, id: u64) -> Option<Client>
-    needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } fails { std.sys.IoError } {
     let fd = try { std.sys.Net.accept_nonblocking(s.listener)? } catch {
         std.sys.IoError { kind, path } => {
             // The client left again before it was accepted.
@@ -285,7 +285,7 @@ priv fn time_to_next(clients: Vec<Client>, now: u64) -> Option<u64> {
 ///     }
 ///     let _ = std.sync.Mutex.into_inner(move state)
 pub fn serve(addr: std.sys.SocketAddr, security: Security, state: std.sync.Mutex<State>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { ServerError } {
     let server = try { Server.open(addr, security)? } catch {
         e => { state.with { mut s => s.failure = .Some(e.clone()) }; fail e }
     }
@@ -321,7 +321,7 @@ pub fn browser_port_of(state: std.sync.Mutex<State>) -> u16 needs { std.sys.Cloc
 
 /// Serves clients until its task is cancelled or the listener breaks. Clients still connected
 /// are then cut off.
-pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { std.sys.IoError } {
+pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { let _: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poll) }
     std.sys.Poll.register_fd(mut poll, s.listener.borrow(), .{ raw: LISTENER }, interest_in(READS))?
@@ -354,7 +354,7 @@ pub fn Server.run(s: Server, state: std.sync.Mutex<State>) needs { std.sys.Net, 
             let i = count - 1 - back
             if !clients[i].finished && !clients[i].gone {
                 let ok = try { state.with { mut state => advance(mut clients[i], mut state, now)? }; true } catch {
-                    ossl.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
+                    mssql_tls.Error { .. } | tds.Error.Incomplete { .. } | tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) => false
                 }
                 if !ok { clients[i].finished = true }
             }

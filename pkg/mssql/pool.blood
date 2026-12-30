@@ -73,7 +73,7 @@ priv fn span(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else {
 /// Takes a connection out of the pool, or opens one. Fails with `Exhausted` if others keep them
 /// all in use for too long.
 pub fn Pool.acquire(p: Pool) -> Lease
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     match move find_place(p)? {
         .Ready(lease) => move lease,
         .Vacant(ticket) => {
@@ -87,7 +87,7 @@ pub fn Pool.acquire(p: Pool) -> Lease
 /// Like `acquire`, but new connections log in through `connect_with_token`. Access tokens do not
 /// last, so a pool should get a new one for each new connection.
 @inline pub fn Pool.acquire_with_token<E>(p: Pool, get: |tds.FedAuthInfo| -> std.Redacted<str> fails E) -> Lease
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     match move find_place(p)? {
         .Ready(lease) => move lease,
         .Vacant(ticket) => {
@@ -112,7 +112,7 @@ pub fn Pool.acquire(p: Pool) -> Lease
 
 /// Runs `body` with a connection, and gives it back however that ends.
 @inline pub fn Pool.with<T, E>(p: Pool, body: |mut Client| -> T fails E) -> T
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     let lease = p.acquire()?
     defer p.release(move lease)
     body(mut lease.client)?
@@ -121,19 +121,19 @@ pub fn Pool.acquire(p: Pool) -> Lease
 /// Puts a connection back for others, and has the server clear the session without waiting for that.
 /// It is closed instead if it is broken, in the middle of an answer or a bulk copy, or in a
 /// transaction, which the server then rolls back.
-pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let sound = lease.client.phase is .Idle && !lease.client.in_transaction()
     hand_back(p, move lease, sound)
 }
 
 /// Closes a connection that others should not get, and makes room for a new one.
-pub fn Pool.discard(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+pub fn Pool.discard(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     hand_back(p, move lease, false)
 }
 
 /// Closes the idle connections that are past their time, and says how many. A program that is
 /// quiet for long may want to call this now and then.
-pub fn Pool.evict_expired(p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+pub fn Pool.evict_expired(p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let now = std.sys.Clock.now()
     let old = p.places.with { mut s => s.evict_expired(now) }
     let n = old.len()
@@ -145,15 +145,15 @@ pub fn Pool.evict_expired(p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std
 pub fn Pool.stats(p: Pool) -> pool.Stats { p.places.with { mut s => s.stats() } }
 
 /// Closes the idle connections and ends the pool. Every lease has to be back: this traps otherwise.
-pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } {
     let Pool { places, .. } = move p
     let rest = std.sync.Mutex.into_inner(move places)
     close_all(rest.into_idle())
 }
 
-priv fn close_all(move all: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, ossl.Native } { for i in move all { close_idle(move i) } }
+priv fn close_all(move all: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } { for i in move all { close_idle(move i) } }
 
-priv fn close_idle(move i: Idle) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+priv fn close_idle(move i: Idle) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } {
     let Idle { client, .. } = move i
     client.close()
 }
@@ -174,7 +174,7 @@ priv fn wait_turn(p: Pool) needs { std.sys.Clock } fails { Error } {
 }
 
 /// Finds an idle connection that works, or room for a new one.
-priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     wait_turn(p)?
     errdefer p.permits.release(1)
     while true {
@@ -211,7 +211,7 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// Sees that an idle connection has its new session and still works.
-priv fn wake(mut c: Client, check: bool, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn wake(mut c: Client, check: bool, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     hear_afresh(mut c, deadline)?
     if check { reset_by(mut c, deadline)? } else if !wire_is_up(mut c.wire) { fail .Closed }
 }
@@ -222,7 +222,7 @@ priv fn vacate(p: Pool, move ticket: pool.LeaseTicket) {
     p.permits.release(1)
 }
 
-priv fn hand_back(p: Pool, move lease: Lease, sound: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn hand_back(p: Pool, move lease: Lease, sound: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let Lease { client, ticket } = move lease
     let now = std.sys.Clock.now()
     // A line that cannot take even this at once is no good, so nobody waits for it.

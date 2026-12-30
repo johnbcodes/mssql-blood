@@ -3,7 +3,7 @@ namespace mssql
 
 test "what a login says" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let ok: Vec<Vec<u8>> = [hello()?, welcome([])?]
@@ -30,7 +30,7 @@ test "what a login says" {
 
 test "settings are checked before anything is sent" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let bad = plain_settings()
@@ -69,7 +69,7 @@ test "the versions of the protocol" {
 
 test "each address gets a head start" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let config = plain_settings()
@@ -119,7 +119,7 @@ test "each address gets a head start" {
 
 test "without a limit, a late address still gets its chance" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let config = plain_settings()
@@ -147,7 +147,7 @@ test "the order of the addresses" {
 
 test "a name without a usable address" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let w = parrot([])?
@@ -161,7 +161,7 @@ priv fn route(port: u16) -> tds.Token { .EnvChange(.Routing { server: "localhost
 
 test "only the first of two redirects counts" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             // The first leads back here, and the second nowhere.
@@ -175,7 +175,7 @@ test "only the first of two redirects counts" {
 
 test "answers to a login that make no sense" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let odd: Vec<Vec<tds.Token>> = [[done(0, 0)], [.LoginAck(tds.LoginAck { tds_version: 0x7100_0001 }), done(0, 0)], [.FedAuthInfo(tds.FedAuthInfo {}), done(0, 0)]]
@@ -203,7 +203,7 @@ test "answers to a login that make no sense" {
 
 test "access tokens as the server hears them" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let ack = tds.Token.FeatureExtAck([tds.Feature { id: tds.FEATURE_FED_AUTH }])
@@ -238,7 +238,7 @@ test "access tokens as the server hears them" {
 
 test "TLS for the login, for everything, or from the start" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let long = std.text.repeat("x", 9000)
@@ -247,7 +247,7 @@ test "TLS for the login, for everything, or from the start" {
             ]
             for (encrypt, answer, veil, version) in cases {
                 let hi = greeting(tds.Prelogin { version: tds.Version { major: 17 }, encryption: .Some(answer) })?
-                let limits = if encrypt is .Strict { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits {} }
+                let limits = if encrypt is .Strict { mssql_tls.Limits { alpn: [tds.TDS_8_ALPN] } } else { mssql_tls.Limits {} }
                 let w = masked([move hi, welcome([])?, reply([done(tds.DONE_COUNT, 7)])?], limits, veil)?
                 // This server knows every version, so the client has to choose.
                 w.login_only = version == ""
@@ -285,7 +285,7 @@ priv fn dial_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys
 
 test "a cancelled task tries no more addresses" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             provide { std.tasks.PoolTasks } {
@@ -296,6 +296,23 @@ test "a cancelled task tries no more addresses" {
             }
             let (done, dials) = std.sync.Shared.with_mutex<World, (Vec<str>, u64)>(shore) { mut w => (w.done.clone(), w.dials.len()) }
             assert done == ["cancelled"] && dials == 0
+        }
+    }
+}
+
+test "a program without TLS can still talk in the clear" {
+    let shore = nowhere()
+    provide { crip.Plot.Live, mssql_tls.Disabled, mssql_crypto.Disabled } {
+        defer sink(move shore)
+        provide { Sea(shore), Lookout(shore), Hours(shore) } {
+            within<Error>(shore, parrot([hello()?, welcome([])?, reply([done(tds.DONE_COUNT, 7)])?])?) {
+                let c = connect(plain_settings())?
+                defer c.close()
+                assert c.batch("x")?.affected == [7]
+            }
+            let config = plain_settings()
+            config.encrypt = .Strict
+            within<Error>(shore, parrot([])?) { assert refusal(config) is .Some(.Tls(e)) && e.message == "this program provides no TLS" }
         }
     }
 }

@@ -5,9 +5,9 @@ namespace mssql
 priv const CERT: str = "-----BEGIN CERTIFICATE-----\nMIIBeTCCASCgAwIBAgIUHAtGaKmeRSlILJqIuceYi/VBEYUwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNTEyMTYyMVoYDzIxMjYxMjAx\nMTIxNjIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFGWE77I3V8Kxl46qKjQPGpb1mf\nf/c3TfptmeLxLY/qkmoN21FerYy5vARio04wTDAdBgNVHQ4EFgQUfAdz3C/MvAkH\nGmNa7eFG1Ob+IXYwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgTW3GCW936RdpBOamcElv3Wi4n9TB\nlrk7I1cfuadPhsYCICEkx1LHYRtGJa9M6YDmUeHMsuY5dumbhkRfY9z5gOKe\n-----END CERTIFICATE-----\n"
 priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgabYisgaF3s8IDDXo\nPBMyvt0j1sjHl9DQ3VyiRGUg0huhRANCAAQ+ZM5PCpfMayu/pzY4Jmfwy/mxCVFG\nWE77I3V8Kxl46qKjQPGpb1mff/c3TfptmeLxLY/qkmoN21FerYy5vARi\n-----END PRIVATE KEY-----\n"
 
-priv fn identity() -> ossl.Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
+priv fn identity() -> mssql_tls.Identity { .Pem { cert: std.bytes.of_str(CERT), key: std.bytes.of_str(KEY) } }
 
-bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native }
+bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native }
 
 priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
 
@@ -45,7 +45,7 @@ priv fn settings(port: u16, encrypt: Encrypt) -> Config {
 priv fn int_column(name: str) -> tds.Column { tds.Column { info: .int(4), name: name.clone() } }
 
 priv fn converse(security: mssql_mock.Security, encrypt: Encrypt) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
     let script = mssql_mock.Script.new()?
     script.on("SELECT n, s", mssql_mock.Response.rows([int_column("n"), tds.Column { info: .nvarchar(20), name: "S" }],
         [[.Int(1), .Text(.from_str("één"))], [.Null, .Null]]))?
@@ -95,7 +95,7 @@ test "an address where nobody listens costs little time" {
 
 /// Runs `body` with a client of a plain mock.
 @inline priv fn with_client<E>(move script: mssql_mock.Script, body: |mut Client, std.sync.Mutex<mssql_mock.State>| -> () fails E)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, mssql_mock.ServerError, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { Error, mssql_mock.ServerError, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))
     defer let_go(move state)
     scope {
@@ -147,7 +147,7 @@ test "a client that needs TLS refuses a server without" {
 }
 
 /// Why this connection fails, if it does.
-priv fn refusal(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn refusal(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } {
     match move (try connect(config)) { .Ok(c) => { c.close(); .None }, .Err(e) => .Some(move e) }
 }
 
@@ -251,7 +251,7 @@ test "requests name their transaction" {
 
 /// Logs in through a redirect, and says which server name and database reached its end.
 priv fn follow(database: Option<str>) -> (str, str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { Error, tds.Error, mssql_mock.ServerError } {
     let last = std.sync.Mutex.new(mssql_mock.State.new()?)
     defer let_go(move last)
     let first = std.sync.Mutex.new(mssql_mock.State.new()?)
@@ -338,7 +338,7 @@ test "a cancelled task stops waiting" {
 }
 
 /// Why the request failed.
-priv fn ask_slowly(port: u16) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn ask_slowly(port: u16) -> Option<Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } {
     let config = settings(port, .Never)
     config.timeout = std.time.nanos(0)
     match move (try connect(config)) {

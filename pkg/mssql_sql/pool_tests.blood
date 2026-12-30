@@ -1,7 +1,7 @@
 /// Connections and transactions, against `mssql_mock`.
 namespace mssql_sql
 
-bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native }
+bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native }
 
 priv fn settings(port: u16) -> mssql.Config {
     mssql.Config { host: "localhost", port, user: "sa", password: std.Redacted.new("pässword"), encrypt: .Never, timeout: std.time.millis(5000) }
@@ -34,7 +34,7 @@ priv fn script() -> mssql_mock.Script fails { tds.Error } {
 }
 
 @inline priv fn with_pool<E>(options: mssql.PoolOptions, body: |std.sync.Mutex<mssql_mock.State>, Pool| -> () fails E)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, mssql.Error, E } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, std.tasks.Tasks } fails { tds.Error, mssql_mock.ServerError, mssql.Error, E } {
     let state = std.sync.Mutex.new(mssql_mock.State.from_script(script()?))
     defer let_go(move state)
     scope {
@@ -46,7 +46,7 @@ priv fn script() -> mssql_mock.Script fails { tds.Error } {
     }
 }
 
-priv fn exec(p: Pool, tx: sql.TxScope, text: str) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn exec(p: Pool, tx: sql.TxScope, text: str) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     pool_run(p, tx, .Exec, text, [])?
 }
 
@@ -175,7 +175,7 @@ test "a lost connection ends its transaction" {
     }
 }
 
-priv fn two_at_once(p: Pool, id: u64, own: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, std.tasks.Tasks } fails { sql.Error } {
+priv fn two_at_once(p: Pool, id: u64, own: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, std.tasks.Tasks } fails { sql.Error } {
     scope {
         let other = fork { let _ = exec(p, .In(id), "slow")? }
         std.sys.Clock.sleep(std.time.millis(100))
@@ -281,7 +281,7 @@ test "both layers" {
     }
 }
 
-priv fn refused(move config: mssql.Config, options: mssql.PoolOptions) -> Option<sql.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn refused(move config: mssql.Config, options: mssql.PoolOptions) -> Option<sql.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     match move (try pool_open(move config, options)) { .Ok(p) => { p.close(); .None }, .Err(e) => .Some(e) }
 }
 

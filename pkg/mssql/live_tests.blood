@@ -5,7 +5,7 @@
 /// MSSQL_TEST_CERT the server's certificate as PEM text. Nothing is left behind on the server.
 namespace mssql
 
-bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, ossl.Native }
+bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, mssql_tls.awslc.Native, mssql_crypto.awslc.Native }
 
 /// Settings for the server, or `None` without one.
 priv fn real(encrypt: Encrypt) -> Option<Config> needs { std.sys.Env } {
@@ -38,7 +38,7 @@ priv fn text_of(v: tds.Value) -> str { if v is .Text(t) { t.text() ?? "?" } else
 }
 
 /// The server's version: 16 for SQL Server 2022, which knows TDS 8.0 only on Windows, 17 for 2025.
-priv fn major() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, ossl.Native } fails { Error } {
+priv fn major() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let .Some(config) = real(.On) else { return 0 }
     let c = connect(config)?
     defer c.close()

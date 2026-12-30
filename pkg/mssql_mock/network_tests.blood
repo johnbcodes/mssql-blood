@@ -228,7 +228,7 @@ priv layer Hours(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Clock {
 priv fn sink(move net: std.sync.Shared<std.sync.Mutex<Network>>) { std.sync.Shared.release_mutex_with<Network>(move net) { move _n => () } }
 
 /// Runs a server until the network's story is over, and says why it stopped.
-priv fn live(net: std.sync.Shared<std.sync.Mutex<Network>>, security: Security, state: std.sync.Mutex<State>) -> str needs { ossl.Native } fails { ServerError } {
+priv fn live(net: std.sync.Shared<std.sync.Mutex<Network>>, security: Security, state: std.sync.Mutex<State>) -> str needs { mssql_tls.Tls } fails { ServerError } {
     provide { Wires(net), Watchman(net), Hours(net) } {
         let server = Server.open(.localhost(0), security)?
         defer server.close()
@@ -238,9 +238,9 @@ priv fn live(net: std.sync.Shared<std.sync.Mutex<Network>>, security: Security, 
 }
 
 /// Lets a server live through all this, and returns what the network and the server remember.
-priv fn play(script: Script, acts: [Act]) -> (Network, State, str) needs { ossl.Native } fails { ServerError } { play_with(.Plain, script, acts)? }
+priv fn play(script: Script, acts: [Act]) -> (Network, State, str) needs { mssql_tls.Tls } fails { ServerError } { play_with(.Plain, script, acts)? }
 
-priv fn play_with(security: Security, script: Script, acts: [Act]) -> (Network, State, str) needs { ossl.Native } fails { ServerError } {
+priv fn play_with(security: Security, script: Script, acts: [Act]) -> (Network, State, str) needs { mssql_tls.Tls } fails { ServerError } {
     let net = std.sync.Shared.new_mutex<Network>(Network { acts: acts.to_vec() })
     let state = std.sync.Mutex.new(State.from_script(script.clone()))
     let end: Result<str, ServerError> = try live(net, security, state)
@@ -281,7 +281,7 @@ priv fn answers(l: Line) -> Vec<Vec<tds.Token>> fails { tds.Error } {
 }
 
 test "clients come, ask and leave" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         let (n, state, end) = play(script, [
             .Arrives, .Turned(std.os.EAGAIN), .Turned(std.os.ECONNABORTED), .Arrives, .Says { line: 1, bytes: entry()? }, .Says { line: 0, bytes: entry()? }, .Rumour,
@@ -303,7 +303,7 @@ test "clients come, ask and leave" {
 }
 
 test "a client that takes its answer in pieces" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         let bye = Response.affected(3)
         bye.close = true
@@ -325,7 +325,7 @@ test "a client that takes its answer in pieces" {
 }
 
 test "clients that break off" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         let bye = Response.affected(3)
         bye.close = true
@@ -352,7 +352,7 @@ test "clients that break off" {
 }
 
 test "clients that make no sense" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         let get = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
         // Not packets at all, not a PRELOGIN, and a message that is not for servers.
@@ -371,7 +371,7 @@ test "clients that make no sense" {
 }
 
 test "nothing counts after what made no sense" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         let both = packet(.Sspi, [1])
         both.append_copy(batch("SELECT 1"))
@@ -388,7 +388,7 @@ test "nothing counts after what made no sense" {
 }
 
 test "the server sleeps until the next answer is due" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let script = Script.new()?
         for (sql, ns) in [("slow", 300u64), ("slower", 500), ("quick", 100)] {
             let r = Response.affected(1)
@@ -417,14 +417,14 @@ test "what the poller is asked" {
 }
 
 /// A client with TLS, as the server sees it. Its line is the network's first.
-priv fn caller(s: Server, phase: Phase) -> Client needs { ossl.Native } fails { std.sys.IoError } {
+priv fn caller(s: Server, phase: Phase) -> Client needs { mssql_tls.Tls } fails { std.sys.IoError } {
     Client {
         fd: std.os.from_raw(FIRST), tls: open_tls(s)?, phase, wrapped: .new(65536), session: .new(0, true), tx: std.bytes.Bytes.new(), watched: READS,
     }
 }
 
 /// Passes on what the server has to send, out of its packets if it is `wrapped`.
-priv fn hand_over(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+priv fn hand_over(mut c: Client, t: mssql_tls.Conn, wrapped: bool) needs { mssql_tls.Tls } fails { mssql_tls.Error, tds.Error } {
     if wrapped {
         let m = tds.MessageReader.new(65536)
         m.push(c.tx.view_of())
@@ -433,14 +433,14 @@ priv fn hand_over(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Native
     c.tx.clear()
 }
 
-priv fn records_of(t: ossl.Tls) -> Vec<u8> needs { ossl.Native } {
+priv fn records_of(t: mssql_tls.Conn) -> Vec<u8> needs { mssql_tls.Tls } {
     let out = std.bytes.Bytes.new()
     t.drain(mut out)
     out.into_vec()
 }
 
 /// Finishes the handshake.
-priv fn shake_hands(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Native } fails { ossl.Error, tds.Error } {
+priv fn shake_hands(mut c: Client, t: mssql_tls.Conn, wrapped: bool) needs { mssql_tls.Tls } fails { mssql_tls.Error, tds.Error } {
     for _i in 0..6 {
         let ready = t.handshake()?
         let records = records_of(t)
@@ -452,13 +452,13 @@ priv fn shake_hands(mut c: Client, t: ossl.Tls, wrapped: bool) needs { ossl.Nati
 }
 
 test "TLS that comes in pieces" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}, Line {}] })
         defer sink(move net)
         provide { Wires(net) } {
             let server = Server.open(.localhost(0), .Tls(identity()))?
             defer server.close()
-            let config = ossl.Config.client(.Anyone, ossl.Limits {})?
+            let config = mssql_tls.Config.client(.Anyone, mssql_tls.Limits {})?
             defer config.close()
             let t = config.open("")?
             defer t.close()
@@ -495,13 +495,13 @@ test "TLS that comes in pieces" {
 }
 
 test "a handshake in the wrong packets" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
         defer sink(move net)
         provide { Wires(net) } {
             let server = Server.open(.localhost(0), .Tls(identity()))?
             defer server.close()
-            let config = ossl.Config.client(.Anyone, ossl.Limits {})?
+            let config = mssql_tls.Config.client(.Anyone, mssql_tls.Limits {})?
             defer config.close()
             let t = config.open("")?
             defer t.close()
@@ -515,13 +515,13 @@ test "a handshake in the wrong packets" {
 }
 
 test "strict TLS from the first byte to the last" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
         defer sink(move net)
         provide { Wires(net) } {
             let server = Server.open(.localhost(0), .Strict(identity()))?
             defer server.close()
-            let config = ossl.Config.client(.Anyone, ossl.Limits { alpn: [tds.TDS_8_ALPN] })?
+            let config = mssql_tls.Config.client(.Anyone, mssql_tls.Limits { alpn: [tds.TDS_8_ALPN] })?
             defer config.close()
             let t = config.open("")?
             defer t.close()
@@ -548,7 +548,7 @@ test "strict TLS from the first byte to the last" {
 }
 
 test "what is remembered of a client" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let net = std.sync.Shared.new_mutex<Network>(Network { lines: [Line {}] })
         defer sink(move net)
         provide { Wires(net) } {

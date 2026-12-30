@@ -44,7 +44,7 @@ priv fn wants(o: Options, name: str) -> bool {
 }
 
 /// Measures one benchmark.
-fn measured(which: u64, move b: std.perf.Bencher) -> (Saved, u64) needs { ossl.Native } fails { tds.Error, mssql.Error, ossl.Error } {
+fn measured(which: u64, move b: std.perf.Bencher) -> (Saved, u64) needs { mssql_tls.Tls, mssql_crypto.Crypto } fails { tds.Error, mssql.Error, mssql_tls.Error, mssql_crypto.Error } {
     let hw = std.perf.HwCounters.open()
     defer hw.close()
     let r = Run { b: move b }
@@ -81,7 +81,7 @@ priv fn difference(old: Saved, new: Saved) -> str {
     "${left("", 16)}${right(change(old.ns, new.ns), 12)}${right(instructions, 14)}${right(change(old.allocations, new.allocations), 9)}${right(change(old.copies, new.copies), 9)}${right(change(old.heap, new.heap), 12)}${right(change(old.calls.sends.to_f64(), new.calls.sends.to_f64()), 7)}${right(change(old.calls.reads.to_f64(), new.calls.reads.to_f64()), 7)}${right(change(old.calls.waits.to_f64(), new.calls.waits.to_f64()), 7)}\n"
 }
 
-priv fn start(args: [str]) needs { std.sys.Fs, std.sys.Stdio, ossl.Native } fails { Misuse, std.sys.IoError, std.json.Bad, std.Malformed, tds.Error, mssql.Error, ossl.Error } {
+priv fn start(args: [str]) needs { std.sys.Fs, std.sys.Stdio, mssql_tls.Tls, mssql_crypto.Crypto } fails { Misuse, std.sys.IoError, std.json.Bad, std.Malformed, tds.Error, mssql.Error, mssql_tls.Error, mssql_crypto.Error } {
     let o = parse(args)?
     let picked: Vec<u64> = [i for i in 0..NAMES.len() if wants(o, NAMES[i])]
     if picked.is_empty() { fail Misuse { why: "no benchmark has such a name; --list shows them all" } }
@@ -106,12 +106,12 @@ priv fn start(args: [str]) needs { std.sys.Fs, std.sys.Stdio, ossl.Native } fail
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         try { start(std.os.args())?; 0 } catch {
             Misuse { why } => { std.sys.Stdio.eprintln("error: $why\n\n$USAGE"); 2 }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $kind $path"); 1 }
             std.json.Bad { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("error: that file was not made with --save"); 1 }
-            ossl.Error { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            mssql_tls.Error { message } | mssql_crypto.Error { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
             tds.Error.Protocol(_) | tds.Error.TooLong(_) | tds.Error.Unsupported(_) | tds.Error.Incomplete { .. } => { std.sys.Stdio.eprintln("error: the server's answers are broken"); 1 }
             e => { std.sys.Stdio.eprintln("error: ${e.text()}"); 1 }
         }

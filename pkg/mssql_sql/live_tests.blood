@@ -1,7 +1,7 @@
 /// Code written for `sql.Db` on a real SQL Server. See `pkg/mssql/live_tests.blood` for how to run them.
 namespace mssql_sql
 
-bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, ossl.Native }
+bundle Real = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv, mssql_tls.awslc.Native, mssql_crypto.awslc.Native }
 
 priv fn real(database: str) -> Option<mssql.Config> needs { std.sys.Env } {
     let .Some(port) = std.sys.Env.var("MSSQL_TEST_PORT") else { return .None }

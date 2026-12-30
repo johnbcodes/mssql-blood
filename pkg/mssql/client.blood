@@ -135,7 +135,7 @@ pub fn Results.output(r: Results, name: str) -> Option<tds.Value> {
 }
 
 /// Says goodbye and hangs up. An open transaction is rolled back by the server.
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } {
     let Client { wire: w, .. } = move c
     if w.secure && w.tx.len() == 0 && w.tls is .Some(t) {
         t.shutdown()
@@ -156,7 +156,7 @@ pub fn Client.in_transaction(c: Client) -> bool { c.descriptor != 0 }
 pub fn Client.classifies(c: Client) -> bool { c.classification != 0 }
 
 /// The TLS version in use, such as `TLSv1.3`.
-pub fn Client.tls_version(c: Client) -> Option<str> needs { ossl.Native } {
+pub fn Client.tls_version(c: Client) -> Option<str> needs { mssql_tls.Tls } {
     if c.wire.secure && c.wire.tls is .Some(t) { return .Some(t.version()) }
     .None
 }
@@ -206,7 +206,7 @@ priv fn absorb(mut c: Client, move t: tds.Token) -> Option<Item> fails { Error }
 }
 
 /// Decides what a failure leaves of the connection, and passes it on.
-priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     match e {
         // Refused before anything was sent, or known to be over.
         .Usage(_) | .Busy | .Server(_) => {}
@@ -223,7 +223,7 @@ priv fn Client.settle(mut c: Client, move e: Error) -> Error needs { std.sys.Net
 
 /// Asks the server to stop, and skips the rest of its answer. A bulk load that was sent only in part
 /// is taken back instead, and `half` is the id of the packet that would be next.
-priv fn Client.interrupt(mut c: Client, half: Option<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.interrupt(mut c: Client, half: Option<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let deadline: Option<u64> = .Some(std.sys.Clock.now().saturating_add(ATTENTION_NS))
     match half {
         .Some(id) => wire_withdraw(mut c.wire, .BulkLoad, id, deadline)?,
@@ -253,7 +253,7 @@ priv fn Client.finish(mut c: Client) {
     c.failed = false
 }
 
-priv fn Client.take_packet(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.take_packet(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let p = wire_next(mut c.wire, deadline)?
     if !(p.header.kind is .TabularResult) { fail .Protocol("the server sent a ${p.header.kind} message") }
     c.last_packet = p.header.is_end()
@@ -261,7 +261,7 @@ priv fn Client.take_packet(mut c: Client, deadline: Option<u64>) needs { std.sys
 }
 
 /// Sends a request whose body is ready.
-priv fn Client.request(mut c: Client, kind: tds.PacketType, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.request(mut c: Client, kind: tds.PacketType, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     open_request(mut c)?
     let _ = send_part(mut c, kind, body, 1, true)?
 }
@@ -288,7 +288,7 @@ priv fn open_request(mut c: Client) fails { Error } {
 }
 
 /// Sends all or some of a request, as `wire_send_part` does.
-priv fn send_part(mut c: Client, kind: tds.PacketType, body: [u8], first: u8, end: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn send_part(mut c: Client, kind: tds.PacketType, body: [u8], first: u8, end: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let began = std.sys.Clock.now()
     let sent: Result<u8, Error> = try wire_send_part(mut c.wire, kind, body, c.packet_size, .Keep, first, end, c.due(began))
     c.spend(began)
@@ -303,7 +303,7 @@ priv fn Client.spend(mut c: Client, began: u64) needs { std.sys.Clock } {
 
 /// The next piece of the answer, or `None` at its end. Rows are read from the network as they are
 /// asked for. If statements failed, the answer ends with `Server` instead of `None`.
-pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     match c.phase { .Idle => return .None, .Answering => {}, .Loading => fail .Busy, .Opening | .Broken => fail .Closed }
     if std.mem.replace(mut c.held, .None) is .Some(item) { return .Some(move item) }
     match move (try c.read_item()) { .Ok(item) => move item, .Err(e) => fail c.settle(move e) }
@@ -321,7 +321,7 @@ pub fn Client.next(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.P
 ///     }
 ///
 /// It fails as `next` does. An answer with failed statements may do so in either of them.
-pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     row.clear()
     match c.phase { .Idle => return false, .Answering => {}, .Loading => fail .Busy, .Opening | .Broken => fail .Closed }
     if c.held is .Some(_) { return false }
@@ -330,7 +330,7 @@ pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { s
 
 /// Reads a row, or false and puts what else there is into `held`. Without the hint, having two callers
 /// costs `next_row` 5% more instructions.
-@inline(always) priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+@inline(always) priv fn Client.read_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     while !wire(try c.tokens.next_row(mut row))? {
         if wire(try c.tokens.next())? is .Some(t) {
             let shown = reveal(mut c, move t)?
@@ -342,7 +342,7 @@ pub fn Client.next_row(mut c: Client, mut row: Vec<tds.Value>) -> bool needs { s
     true
 }
 
-priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     // Straight into its own `Vec`: on the way through a `Token`, a row would be copied at every step.
     let row = Vec.with_capacity<tds.Value>(c.tokens.columns().len())
     if c.read_row(mut row)? { return .Some(.Row(move row)) }
@@ -350,7 +350,7 @@ priv fn Client.read_item(mut c: Client) -> Option<Item> needs { std.sys.Net, std
 }
 
 /// Waits for more of the answer, once all that is here has been read. False if there is no more.
-priv fn Client.read_on(mut c: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.read_on(mut c: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     if !c.last_packet {
         let began = std.sys.Clock.now()
         let got: Result<(), Error> = try c.take_packet(c.due(began))
@@ -373,7 +373,7 @@ priv fn Client.read_on(mut c: Client) -> bool needs { std.sys.Net, std.sys.Poll,
 
 /// Gives up on the rest of an answer, or on a bulk copy, so the connection can be used again. A
 /// bulk copy loses the rows since its last full batch. With nothing under way it does nothing.
-pub fn Client.cancel(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.cancel(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let half: Option<u8> = .None
     if c.phase is .Loading {
         c.phase = .Idle
@@ -394,7 +394,7 @@ priv fn Client.skip(mut c: Client) fails { Error } {
 
 /// Reads the rest of the answer. If a statement failed, this fails with every error and the
 /// results of the others are lost; read with `next` to keep them.
-pub fn Client.collect(mut c: Client) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.collect(mut c: Client) -> Results needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let out = Results {}
     let in_set = false
     while c.next()? is .Some(item) {
@@ -418,12 +418,12 @@ priv fn Client.headers(c: Client) -> tds.RequestHeaders { tds.RequestHeaders { d
 
 /// Runs SQL text as it is, which may hold several statements. Never build it from outside input:
 /// `query` takes parameters.
-pub fn Client.batch(mut c: Client, sql: str) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.batch(mut c: Client, sql: str) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.start_batch(sql)?
     c.collect()?
 }
 
-pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     revive(mut c)?
     let body = std.bytes.Bytes.new()
     tds.write_sql_batch(mut body, sql, c.headers())
@@ -432,12 +432,12 @@ pub fn Client.start_batch(mut c: Client, sql: str) needs { std.sys.Net, std.sys.
 
 /// Runs SQL text that names its parameters, as in `WHERE id = @id`, through `sp_executesql`.
 /// Temporary tables it makes and options it sets are gone afterwards.
-pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.query(mut c: Client, sql: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.start_query(sql, params)?
     c.collect()?
 }
 
-pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let all: Vec<tds.Parameter> = [text_argument(sql)]
     let declared = declarations(params)?
     if !params.is_empty() {
@@ -451,12 +451,12 @@ pub fn Client.start_query(mut c: Client, sql: str, params: [Param]) needs { std.
 
 /// Calls a stored procedure. Parameters go by name, and those marked `out` come back in
 /// `Results.outputs`.
-pub fn Client.call(mut c: Client, procedure: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.call(mut c: Client, procedure: str, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.start_call(procedure, params)?
     c.collect()?
 }
 
-pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     if procedure.len == 0 { fail .Usage("the procedure has no name") }
     let all: Vec<tds.Parameter> = []
     for p in params { all.push(argument(p)?) }
@@ -465,13 +465,13 @@ pub fn Client.start_call(mut c: Client, procedure: str, params: [Param]) needs {
     send_rpc(mut c, tds.RpcCall { procedure: .Name(procedure.clone()), params: move all })?
 }
 
-priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.start_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     revive(mut c)?
     send_rpc(mut c, move call)?
 }
 
 /// For calls that only make sense in the session as it is.
-priv fn send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     for i in 0..call.params.len() {
         if call.params[i].info.id is .NVarChar | .NChar { call.params[i].info.collation = c.collation }
         if call.params[i].encryption is .Some(how) && how.info.id is .NVarChar | .NChar {
@@ -489,7 +489,7 @@ priv fn send_rpc(mut c: Client, move call: tds.RpcCall) needs { std.sys.Net, std
 /// options, and to `READ COMMITTED`. An open transaction is rolled back, and temporary tables and
 /// prepared statements are gone. The answer to the last request has to be read first. Any failure
 /// closes the connection, since nobody can tell what state it is in.
-pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     expect_idle(c)?
     let deadline = deadline_in(c.timeout)
     revive(mut c)?
@@ -497,18 +497,18 @@ pub fn Client.reset(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Pol
 }
 
 /// The same with a time limit of its own.
-priv fn reset_by(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn reset_by(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let done: Result<(), Error> = try c.start_afresh(deadline)
     if move done is .Err(e) { c.phase = .Broken; fail move e }
 }
 
-priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.start_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     ask_afresh(mut c, deadline)?
     hear_afresh(mut c, deadline)?
 }
 
 /// Asks for a new session. Nothing else can be sent until `hear_afresh` has read the answer.
-priv fn ask_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn ask_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     open_request(mut c)?
     // The server goes back to these without a word.
     c.database = c.home.database.clone()
@@ -524,7 +524,7 @@ priv fn ask_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, st
 }
 
 /// Reads the answer to `ask_afresh`.
-priv fn hear_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn hear_afresh(mut c: Client, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let confirmed = false
     while !c.last_packet {
         c.take_packet(deadline)?
@@ -555,13 +555,13 @@ priv struct Statement {
 }
 
 /// Compiles a statement to run many times. Only the names and types of `params` matter here.
-pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.prepare(mut c: Client, sql: str, params: [Param]) -> Prepared needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let id = std.sync.next_unique_id()
     c.compile(id, sql, declarations(params)?)?
     Prepared { id }
 }
 
-priv fn Client.compile(mut c: Client, id: u64, sql: str, declared: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.compile(mut c: Client, id: u64, sql: str, declared: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.start_rpc(tds.RpcCall { procedure: .Id(tds.PROC_PREPARE), params: [
         tds.Parameter { status: tds.PARAM_OUTPUT, info: .int(4), value: .Null },
         text_argument(declared),
@@ -583,7 +583,7 @@ priv fn Client.statement(c: Client, p: Prepared) -> Statement fails { Error } {
 }
 
 /// Runs a prepared statement with the same parameters, in the same order, as `prepare` had.
-pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let s = c.statement(p)?
     let all: Vec<tds.Parameter> = [tds.Parameter { info: .int(4), value: .Null }]
     for x in params { all.push(argument(x)?) }
@@ -602,7 +602,7 @@ pub fn Client.run(mut c: Client, p: Prepared, params: [Param]) -> Results needs 
 }
 
 /// Lets the server forget a prepared statement. Closing the connection does so too.
-pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let s = c.statement(p)?
     revive(mut c)?
     if s.session == c.session {
@@ -613,25 +613,25 @@ pub fn Client.unprepare(mut c: Client, p: Prepared) needs { std.sys.Net, std.sys
 }
 
 /// Begins a transaction. The isolation level stays in force after it ends, until changed.
-pub fn Client.begin(mut c: Client, isolation: tds.Isolation) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.begin(mut c: Client, isolation: tds.Isolation) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.manage(.Begin(tds.NewTransaction { isolation }))?
 }
 
-pub fn Client.commit(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.commit(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.manage(.Commit { name: "", next: .None })?
 }
 
-pub fn Client.rollback(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.rollback(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.manage(.Rollback { name: "", next: .None })?
 }
 
 /// Marks a point that `rollback_to` can return to.
-pub fn Client.save(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.save(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.manage(.Save(point_name(name)?))?
 }
 
 /// Undoes what was done since `save`. The transaction stays open.
-pub fn Client.rollback_to(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+pub fn Client.rollback_to(mut c: Client, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     c.manage(.Rollback { name: point_name(name)?, next: .None })?
 }
 
@@ -642,7 +642,7 @@ priv fn point_name(name: str) -> str fails { Error } {
     name.clone()
 }
 
-priv fn Client.manage(mut c: Client, command: tds.TransactionCommand) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn Client.manage(mut c: Client, command: tds.TransactionCommand) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     revive(mut c)?
     let body = std.bytes.Bytes.new()
     asked(try tds.write_transaction(mut body, command, c.headers()))?

@@ -30,7 +30,7 @@ priv enum Verdict { Welcome, Elsewhere(Target), Asks(tds.FedAuthInfo) }
 
 /// Connects and logs in, following the server's redirects.
 pub fn connect(config: Config) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     check_config(config)?
     check_credentials(config, false)?
     check_master_keys(config.master_keys)?
@@ -39,7 +39,7 @@ pub fn connect(config: Config) -> Client
 
 /// Logs in with settings that make sense. `past` is a lost session to continue.
 priv fn enter(config: Config, past: Option<tds.Feature>, deadline: Option<u64>) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let to = first_target(config, deadline)?
     for _hop in 0..MAX_REDIRECTS + 1 {
         match move knock(config, to, false, past, deadline)? {
@@ -62,7 +62,7 @@ priv fn enter(config: Config, past: Option<tds.Feature>, deadline: Option<u64>) 
 /// the next server asks again. Check that `sts_url` is one you know before sending it a secret:
 /// it is only as trustworthy as the server.
 @inline pub fn connect_with_token<E>(config: Config, get: |tds.FedAuthInfo| -> std.Redacted<str> fails E) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error, E } {
     loop (at: Progress = set_out(config)?) {
         match move at {
             .In(c) => break move c,
@@ -84,13 +84,13 @@ priv linear struct Errand { client: Client, info: tds.FedAuthInfo, to: Target, d
 /// because its callback cannot be handed on to another function.
 priv enum Progress { In(Client), Asks(Errand) }
 
-priv fn drop_errand(move e: Errand) needs { std.sys.Net, std.sys.Poll, ossl.Native } {
+priv fn drop_errand(move e: Errand) needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } {
     let Errand { client, .. } = move e
     client.close()
 }
 
 priv fn set_out(config: Config) -> Progress
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     check_config(config)?
     check_credentials(config, true)?
     check_master_keys(config.master_keys)?
@@ -100,7 +100,7 @@ priv fn set_out(config: Config) -> Progress
 
 /// Sends the token, and tries the next server if this one redirects us after all.
 priv fn go_on(config: Config, move e: Errand, token: std.Redacted<str>) -> Progress
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let Errand { client, to, deadline, hops, .. } = move e
     match move (try hand_over(mut client, token, to, deadline)) {
         .Ok(.None) => .In(move client),
@@ -111,7 +111,7 @@ priv fn go_on(config: Config, move e: Errand, token: std.Redacted<str>) -> Progr
 
 /// Follows redirects until a server lets us in or asks for the token.
 priv fn seek(config: Config, move to: Target, deadline: Option<u64>, hops: u64) -> Progress
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     for hop in hops..MAX_REDIRECTS + 1 {
         match move knock(config, to, true, .None, deadline)? {
             .In(c) => return .In(move c),
@@ -150,7 +150,7 @@ priv fn lost() -> Error { .Protocol("the server redirected the login more than $
 
 /// Connects to one server and logs in there.
 priv fn knock(config: Config, to: Target, later: bool, past: Option<tds.Feature>, deadline: Option<u64>) -> Login
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let c = greet(config, to, later || config.access_token is .Some(_), deadline)?
     errdefer c.close()
     match move log_in(mut c, config, to, later, past, deadline)? {
@@ -162,7 +162,7 @@ priv fn knock(config: Config, to: Target, later: bool, past: Option<tds.Feature>
 
 /// Sends the token that the server asked for. It lets us in, or says where to go instead.
 priv fn hand_over(mut c: Client, token: std.Redacted<str>, to: Target, deadline: Option<u64>) -> Option<Target>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     check_token(token)?
     // An answer that is already here gets read without a look at the clock.
     let _ = left_until(deadline)?
@@ -250,17 +250,17 @@ priv fn by_turns(found: Vec<str>, port: u16) -> Vec<std.sys.SocketAddr> {
 
 priv fn unreached(move e: std.sys.IoError) -> Error { if e.kind is .TimedOut { .Timeout } else { .Io(move e) } }
 
-priv fn prepare_tls(config: Config, host: str) -> Option<ossl.Tls> needs { ossl.Native } fails { Error } {
+priv fn prepare_tls(config: Config, host: str) -> Option<mssql_tls.Conn> needs { mssql_tls.Tls } fails { Error } {
     if config.encrypt is .Never { return .None }
-    let limits = if config.encrypt is .Strict { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits { tls12_only: true } }
-    let setup = tls(try ossl.Config.client(config.trust, limits))?
+    let limits = if config.encrypt is .Strict { mssql_tls.Limits { alpn: [tds.TDS_8_ALPN] } } else { mssql_tls.Limits { tls12_only: true } }
+    let setup = tls(try mssql_tls.Config.client(config.trust, limits))?
     defer setup.close()
     .Some(tls(try setup.open(config.certificate_host ?? host))?)
 }
 
 /// A connected socket with what it needs for TLS.
 priv fn open_wire(config: Config, to: Target, deadline: Option<u64>) -> Wire
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let session = prepare_tls(config, to.host)?
     errdefer { if move session is .Some(t) { t.close() } }
     let fd = dial(to.host, to.port, deadline)?
@@ -273,7 +273,7 @@ priv fn open_wire(config: Config, to: Target, deadline: Option<u64>) -> Wire
 
 /// Connects and agrees on encryption. The login comes next.
 priv fn greet(config: Config, to: Target, with_token: bool, deadline: Option<u64>) -> Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let w = open_wire(config, to, deadline)?
     errdefer wire_close(move w)
     if config.encrypt is .Strict { wire_shake(mut w, false, deadline)? }
@@ -311,7 +311,7 @@ priv fn agree(wanted: Encrypt, answer: tds.Encryption) -> bool fails { Error } {
 }
 
 priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, past: Option<tds.Feature>, deadline: Option<u64>) -> Verdict
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let features: Vec<tds.Feature> = [
         tds.Feature { id: tds.FEATURE_UTF8 },
         tds.Feature { id: tds.FEATURE_JSON, data: [1] },
@@ -349,7 +349,7 @@ priv fn log_in(mut c: Client, config: Config, to: Target, later: bool, past: Opt
 
 /// Reads the answer to a login, or to a token sent after it.
 priv fn read_verdict(mut c: Client, to: Target, with_token: bool, deadline: Option<u64>) -> Verdict
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Error } {
     let route: Option<Target> = .None
     let asks: Option<tds.FedAuthInfo> = .None
     let accepted = false

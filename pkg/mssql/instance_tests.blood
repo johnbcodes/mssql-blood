@@ -28,7 +28,7 @@ priv fn questions(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<Vec<u8>>
 
 test "an instance is found, and hears its name" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             within<Error>(shore, signposted([says(directions(.Some(FIRST_PORT))?)])?) { connect(named_settings())?.close() }
@@ -51,7 +51,7 @@ test "an instance is found, and hears its name" {
 
 test "lost datagrams are sent again" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let good = directions(.Some(FIRST_PORT))?
@@ -80,7 +80,7 @@ test "lost datagrams are sent again" {
 
 test "all addresses are asked at once" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let good = directions(.Some(FIRST_PORT))?
@@ -108,7 +108,7 @@ test "all addresses are asked at once" {
 
 test "answers of no use" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let good = directions(.Some(FIRST_PORT))?
@@ -127,7 +127,7 @@ test "answers of no use" {
 
 test "an address that is given up does not keep us awake" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let w = signposted([.Several([[], [], [], [], []])])?
@@ -146,7 +146,7 @@ test "an address that is given up does not keep us awake" {
 
 test "another instance at the port" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let cases: Vec<(Vec<u8>, bool)> = [([0], true), ([], true), ([1], false), ([255], false)]
@@ -169,7 +169,7 @@ test "another instance at the port" {
 test "names of one letter" {
     assert full_name(next_target("db\\T", 7, "")) == "db\\T"
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let good = says(directions(.Some(FIRST_PORT))?)
@@ -195,7 +195,7 @@ test "redirects to an instance" {
     here.settings.redirect = .Some(mssql_mock.Redirect { host: "other\\TWO", port: FIRST_PORT + 1 })
     let next = workshop()?
     next.settings.instance = "two"
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = nowhere()
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -211,7 +211,7 @@ test "a lost session finds its instance at a new port" {
     let (here, there) = (workshop()?, workshop()?)
     here.settings.instance = "ONE"
     there.settings.instance = "ONE"
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = nowhere()
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -244,7 +244,7 @@ priv fn ask_late(shore: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.
 
 test "a cancelled task does not wait for Browser" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             within<Error>(shore, signposted([.Silence])?) {
@@ -261,7 +261,7 @@ test "a cancelled task does not wait for Browser" {
 }
 
 test "an instance over real sockets" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, ossl.Native } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let script = mssql_mock.Script.new()?
         script.settings.instance = "SqlExpress"
         let state = std.sync.Mutex.new(mssql_mock.State.from_script(move script))

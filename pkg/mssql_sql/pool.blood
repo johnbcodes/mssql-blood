@@ -27,7 +27,7 @@ pub fn Pool.open(move config: mssql.Config, options: mssql.PoolOptions) -> Pool 
 }
 
 /// Closes every connection. The server rolls back the transactions that are still open.
-pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let Pool { core } = move p
     std.sync.Shared.release_with<Core>(move core, |move c: Core| c.close())
 }
@@ -40,7 +40,7 @@ pub fn Pool.last_failure(p: Pool) -> Option<Failure> {
     std.sync.Shared.with<Core, Option<Failure>>(p.core, |c: Core| c.failure.with { mut f => f.clone() })
 }
 
-priv fn Core.close(move c: Core) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn Core.close(move c: Core) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let Core { connections, transactions, failure } = move c
     let _ = std.sync.Mutex.into_inner(move failure)
     let Transactions { idle, .. } = std.sync.Mutex.into_inner(move transactions)
@@ -82,7 +82,7 @@ priv fn statement(kind: sql.BatchKind, text: str, values: [sql.Val]) -> Statemen
 
 /// The server remembers plans by the statement's text, so `sql`'s statement ids are not needed.
 priv fn run_one(mut c: mssql.Client, s: Statement) -> sql.BatchOut
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Failure } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Failure } {
     // Without values the text can go as it is. Temporary tables then outlive it.
     if s.params.is_empty() { told(try c.start_batch(s.text))? } else { told(try c.start_query(s.text, s.params))? }
     let columns: Vec<tds.Column> = []
@@ -104,7 +104,7 @@ priv fn run_one(mut c: mssql.Client, s: Statement) -> sql.BatchOut
 
 /// The connection for a statement: the transaction's, or any.
 priv fn Core.session(core: Core, scope_: sql.TxScope, writes: bool) -> Session
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Failure } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Failure } {
     let .In(id) = scope_ else { return Session { id: 0, read_only: false, lease: told(try core.connections.acquire())? } }
     let s = core.take(id)?
     if s.read_only && writes {
@@ -115,7 +115,7 @@ priv fn Core.session(core: Core, scope_: sql.TxScope, writes: bool) -> Session
 }
 
 /// Whether a statement of its own left a transaction open, which ends here.
-priv fn Core.leave(core: Core, move s: Session) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn Core.leave(core: Core, move s: Session) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     if s.id != 0 {
         core.put_back(move s)
         return false
@@ -125,14 +125,14 @@ priv fn Core.leave(core: Core, move s: Session) -> bool needs { std.sys.Net, std
     left_open
 }
 
-priv fn Core.free(core: Core, move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn Core.free(core: Core, move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     let Session { lease, .. } = move s
     core.connections.release(move lease)
 }
 
 /// Runs `body` on the transaction's connection, or on any.
 @inline priv fn Core.on<T>(core: Core, scope_: sql.TxScope, writes: bool, body: |mut mssql.Client| -> Result<T, Failure>) -> T
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Failure } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Failure } {
     let s = core.session(scope_, writes)?
     let r = body(mut s.lease.client)
     let left_open = core.leave(move s)
@@ -142,7 +142,7 @@ priv fn Core.free(core: Core, move s: Session) needs { std.sys.Net, std.sys.Poll
 }
 
 priv fn Core.run(core: Core, scope_: sql.TxScope, kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.BatchOut
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.settle(try {
         let s = statement(kind, text, values)?
         core.on<sql.BatchOut>(scope_, !(kind is .Query)) { mut c => try run_one(mut c, s) }?
@@ -151,7 +151,7 @@ priv fn Core.run(core: Core, scope_: sql.TxScope, kind: sql.BatchKind, text: str
 
 /// One after the other on one connection, up to the first failure. What ran before it stays.
 priv fn Core.run_batch(core: Core, scope_: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     if ops.is_empty() && scope_ is .Auto { return [] }
     core.settle(try {
         let all: Vec<Statement> = []
@@ -165,7 +165,7 @@ priv fn Core.run_batch(core: Core, scope_: sql.TxScope, ops: [sql.BatchOp]) -> V
 }
 
 priv fn run_all(mut c: mssql.Client, all: [Statement], inside: bool) -> Vec<sql.BatchOut>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Failure } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Failure } {
     let out: Vec<sql.BatchOut> = []
     for s in all {
         if inside && !c.in_transaction() { fail no_transaction("a statement of the batch ended the transaction") }
@@ -174,7 +174,7 @@ priv fn run_all(mut c: mssql.Client, all: [Statement], inside: bool) -> Vec<sql.
     move out
 }
 
-priv fn Core.run_script(core: Core, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn Core.run_script(core: Core, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.settle(try {
         let s = Statement { kind: .Exec, text: translate_script(script)?, params: [] }
         core.on<()>(.Auto, true) { mut c => (try run_one(mut c, s)).map(|move _out| ()) }?
@@ -206,7 +206,7 @@ priv fn Core.not_busy(core: Core, id: u64) { core.transactions.with { mut all =>
 
 /// Keeps the transaction for its next statement, unless it is over: the server ends it by itself
 /// after a deadlock, for example. Later statements must not run without it.
-priv fn Core.put_back(core: Core, move t: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn Core.put_back(core: Core, move t: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
     if t.lease.client.is_open() && t.lease.client.in_transaction() {
         core.transactions.with { mut all =>
             all.busy.retain(|b| b != t.id)
@@ -219,7 +219,7 @@ priv fn Core.put_back(core: Core, move t: Session) needs { std.sys.Net, std.sys.
 }
 
 /// Gives the connection back, which has to be out of the transaction by now.
-priv fn Core.end(core: Core, move t: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Failure } {
+priv fn Core.end(core: Core, move t: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } fails { Failure } {
     core.not_busy(t.id)
     let left_open = t.lease.client.in_transaction()
     core.free(move t)
@@ -227,7 +227,7 @@ priv fn Core.end(core: Core, move t: Session) needs { std.sys.Net, std.sys.Poll,
 }
 
 priv fn Core.begin_at(core: Core, isolation: tds.Isolation, read_only: bool) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.settle(try {
         let lease = told(try core.connections.acquire())?
         match move (try lease.client.begin(isolation)) {
@@ -247,12 +247,12 @@ priv fn Core.begin_at(core: Core, isolation: tds.Isolation, read_only: bool) -> 
 /// SQL Server locks as it goes, so `Immediate` is like `Deferred`. It has no transactions for
 /// reading only either: see `Core.commit`.
 priv fn Core.begin(core: Core, mode: sql.TxMode) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.begin_at(if mode is .Exclusive { .Serializable } else { .ReadCommitted }, mode is .ReadOnly)?
 }
 
 /// A transaction for reading only is rolled back, so that nothing it may have written stays.
-priv fn Core.commit(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn Core.commit(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.settle(try {
         let t = core.take(id)?
         let r = if t.read_only { try t.lease.client.rollback() } else { try t.lease.client.commit() }
@@ -266,7 +266,7 @@ priv fn Core.commit(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std.s
     })?
 }
 
-priv fn Core.rollback(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn Core.rollback(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     // Often follows a failure, which `last_failure` should go on telling about.
     let t = match move (try core.take(id)) { .Ok(t) => move t, .Err(f) => fail f.error }
     let r = try t.lease.client.rollback()
@@ -282,7 +282,7 @@ priv fn Core.rollback(core: Core, id: u64) needs { std.sys.Net, std.sys.Dns, std
 }
 
 priv fn Core.savepoint(core: Core, id: u64, op: sql.SavepointOp, seq: u64)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     core.settle(try {
         if seq == 0 { fail usage("savepoints count from 1") }
         core.on<()>(.In(id), false) { mut c =>
@@ -298,38 +298,38 @@ priv fn Core.savepoint(core: Core, id: u64, op: sql.SavepointOp, seq: u64)
 
 // --- For the layers, which can call functions but no private methods ---
 
-priv fn pool_close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ossl.Native } { p.close() }
+priv fn pool_close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } { p.close() }
 
 priv fn pool_run(p: Pool, scope_: sql.TxScope, kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.BatchOut
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<sql.BatchOut, sql.Error>>(p.core, |c: Core| try c.run(scope_, kind, text, values))?
 }
 
 priv fn pool_run_batch(p: Pool, scope_: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<Vec<sql.BatchOut>, sql.Error>>(p.core, |c: Core| try c.run_batch(scope_, ops))?
 }
 
-priv fn pool_run_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_run_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<(), sql.Error>>(p.core, |c: Core| try c.run_script(script))?
 }
 
-priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<u64, sql.Error>>(p.core, |c: Core| try c.begin(mode))?
 }
 
-priv fn pool_begin_with(p: Pool, isolation: tds.Isolation) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_begin_with(p: Pool, isolation: tds.Isolation) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<u64, sql.Error>>(p.core, |c: Core| try c.begin_at(isolation, false))?
 }
 
-priv fn pool_commit(p: Pool, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_commit(p: Pool, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<(), sql.Error>>(p.core, |c: Core| try c.commit(id))?
 }
 
-priv fn pool_rollback(p: Pool, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_rollback(p: Pool, id: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<(), sql.Error>>(p.core, |c: Core| try c.rollback(id))?
 }
 
-priv fn pool_savepoint(p: Pool, id: u64, op: sql.SavepointOp, seq: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { sql.Error } {
+priv fn pool_savepoint(p: Pool, id: u64, op: sql.SavepointOp, seq: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { sql.Error } {
     std.sync.Shared.with<Core, Result<(), sql.Error>>(p.core, |c: Core| try c.savepoint(id, op, seq))?
 }

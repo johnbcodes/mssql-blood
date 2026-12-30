@@ -3,12 +3,12 @@ namespace mssql
 
 priv fn pool_for(port: u16, options: PoolOptions) -> Pool fails { Error } { Pool.open(settings(port, .Never), options)? }
 
-priv fn ping(p: Pool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn ping(p: Pool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     p.with<(), Error>() { mut c => assert c.batch("SELECT 1")?.sets.len() == 1 }?
 }
 
 /// Two connections at once.
-priv fn two(p: Pool) -> (Lease, Lease) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn two(p: Pool) -> (Lease, Lease) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let a = p.acquire()?
     errdefer p.discard(move a)
     let b = p.acquire()?
@@ -78,7 +78,7 @@ test "a pool uses connections again" {
 /// Runs `body` with a pool of one. On each connection the server answers in turn with a count (`x`) or a new
 /// session (`r`), and then not at all.
 @inline priv fn pooling<E>(shore: std.sync.Shared<std.sync.Mutex<World>>, answers: str, check_after: std.time.Duration, body: |Pool| -> () fails E)
-    needs { std.sys.Net, std.sys.Poll, ossl.Native } fails { Error, E } {
+    needs { std.sys.Net, std.sys.Poll, mssql_tls.Tls } fails { Error, E } {
     let all: Vec<Vec<u8>> = [hello()?, welcome([])?]
     for a in std.bytes.of_str(answers) { all.push(if a == 'x' { reply([done(tds.DONE_COUNT, 7)])? } else { reply([.EnvChange(.ConnectionReset), done(0, 0)])? }) }
     enter_world(shore, parrot(move all)?)
@@ -92,7 +92,7 @@ test "a pool uses connections again" {
 }
 
 /// How many milliseconds a request on a connection of the pool takes.
-priv fn timed(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn timed(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let began = time_in(shore)
     assert p.with<Results, Error>() { mut c => c.batch("x")? }?.affected == [7]
     (time_in(shore) - began) / 1_000_000
@@ -114,7 +114,7 @@ priv fn asked_of(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> {
 
 test "a session is new before the next user comes" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             pooling<Error>(shore, "xrxrxr", std.time.seconds(30)) { p =>
@@ -133,7 +133,7 @@ test "a session is new before the next user comes" {
 
 test "connections that were idle for long have to answer" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             pooling<Error>(shore, "xrxrrxr", std.time.seconds(30)) { p =>
@@ -156,7 +156,7 @@ test "connections that were idle for long have to answer" {
 
 test "connections that are lost while idle" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             // The server hung up after its answer, which shows at once.
@@ -421,7 +421,7 @@ test "a turn that never comes" {
 
 test "a place that nobody came to fill" {
     let shore = nowhere()
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
             let config = plain_settings()

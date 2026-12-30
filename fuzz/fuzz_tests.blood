@@ -7,7 +7,7 @@ test "the token seeds are read to the end" {
 }
 
 test "the seeds for Always Encrypted are understood" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         assert der_framing(seeds(10)?[0])? == 256
         // Five tokens; one result that a client decrypted; a call; a load of one row; a value.
         assert [always_encrypted(s)? for s in seeds(11)?] == [6, 1, 1, 2, 1]
@@ -15,7 +15,7 @@ test "the seeds for Always Encrypted are understood" {
 }
 
 test "the seeds get a client through" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         for s in seeds(2)? {
             let end: Result<(), mssql.Error> = try connection_provider(s)
             // One of them sends the client from server to server.
@@ -33,7 +33,7 @@ test "the seeds get a client through" {
 }
 
 test "made-up settings, parameters and rows get through" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         // User "sa", then empty texts.
         connection_provider_context([0, 0, 0, 0x10, 0, 1, 15, 2, 115, 97])?
         // @p7 int = 5, as a query and as a call.
@@ -49,7 +49,7 @@ test "made-up settings, parameters and rows get through" {
 
 /// Inputs that once ended the program.
 test "what fuzzing has found stays fixed" {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         // A table with a vector column that is shorter than a vector's own header.
         let answer: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 97, 15, 38, 0, 0, 0, 4, 0, 0, 1, 0, 0, 0, 1]
         let why: str = try { let _ = bulk_copy(answer)?; "" } catch { mssql.Error.Protocol(why) => why.clone(), _ => ? }
@@ -62,7 +62,7 @@ test "what fuzzing has found stays fixed" {
 
 test "every target takes any bytes" (seed: u64) {
     let t = std.tape.fresh(seed)
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         for which in 0..NAMES.len() {
             for s in seeds(which)? {
                 run_target(which, s)

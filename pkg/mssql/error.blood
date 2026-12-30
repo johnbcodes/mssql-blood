@@ -12,7 +12,7 @@ pub enum Error {
     /// The network failed.
     Io(std.sys.IoError),
     /// TLS failed, for instance because the certificate is not trusted.
-    Tls(ossl.Error),
+    Tls(mssql_tls.Error),
     /// Always Encrypted cannot do its part: a key is missing or wrong, an encrypted value was changed,
     /// or the server does not go along. If this comes with an answer, the rest of that is skipped.
     Encryption(str),
@@ -74,7 +74,7 @@ priv fn sys<T: ?Discard>(move r: Result<T, std.sys.IoError>) -> T fails { Error 
     }
 }
 
-priv fn tls<T: ?Discard>(move r: Result<T, ossl.Error>) -> T fails { Error } {
+priv fn tls<T: ?Discard>(move r: Result<T, mssql_tls.Error>) -> T fails { Error } {
     match move r { .Ok(x) => move x, .Err(e) => fail .Tls(move e) }
 }
 

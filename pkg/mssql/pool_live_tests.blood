@@ -35,7 +35,7 @@ priv const SESSION_SQL: str = "SELECT DB_NAME(), @@LANGUAGE, @@TRANCOUNT, OBJECT
 }
 
 /// The next user can make the same temporary table only if this one's is gone.
-priv fn own_table(p: Pool, n: i32) -> tds.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn own_table(p: Pool, n: i32) -> tds.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     one(p.with<Results, Error>() { mut c =>
         let _ = c.batch("CREATE TABLE #mine (n int); INSERT #mine VALUES ($n)")?
         c.query("SELECT SUM(n) FROM #mine WHERE n = @n", [Param.int("n", n)])?

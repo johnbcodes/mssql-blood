@@ -1,0 +1,9 @@
+{
+    "mutate": ["pkg/mssql_tls"],
+    "tests": ["pkg/mssql_tls"],
+    "blood": "dev/blood-asan.sh",
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "output": "pathogen-report/mssql_tls",
+    "incremental": true,
+    "reporters": ["text", "json"]
+}

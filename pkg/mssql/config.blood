@@ -35,7 +35,7 @@ pub struct Config {
     /// The login's own default if empty.
     pub database: str = "",
     pub encrypt: Encrypt = .On,
-    pub trust: ossl.Trust = .System,
+    pub trust: mssql_tls.Trust = .System,
     /// The name the certificate must carry, where that is not `host`.
     pub certificate_host: Option<str> = .None,
     /// Limits everything `connect` does except looking up `host`. Zero waits as long as it takes.

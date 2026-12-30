@@ -1,0 +1,35 @@
+/// What only implementations of `Tls` need: how `Config` and `Conn` stand for something of theirs.
+namespace mssql_tls
+
+/// Something that an implementation keeps.
+@derive(Copy)
+pub enum Handle {
+    /// Memory of C code. Only `std.Unsafe` can make up such an address.
+    Native(std.ffi.MutPtr<u8>),
+    /// A place in a table, such as `raw` of a `std.SlotMap.Key`.
+    Slot(u64),
+}
+
+/// Tells the handles of one provider from those of all others. Nobody can make up another's.
+@derive(Copy, Eq)
+pub struct Issuer { priv id: u64 }
+
+pub fn Issuer.next() -> Issuer { Issuer { id: std.sync.next_unique_id() } }
+
+/// Settings shared by many connections, for one side of them.
+pub linear struct Config { priv issuer: Issuer, priv handle: Handle }
+
+/// One connection's TLS state, which the implementation keeps: the operations change it through a plain
+/// borrow. Two tasks cannot share one, since it is linear.
+pub linear struct Conn { priv issuer: Issuer, priv handle: Handle }
+
+pub fn Config.mint(issuer: Issuer, handle: Handle) -> Config { Config { issuer, handle } }
+pub fn Conn.mint(issuer: Issuer, handle: Handle) -> Conn { Conn { issuer, handle } }
+
+/// None if another provider made it.
+@inline pub fn Config.handle(c: Config, issuer: Issuer) -> Option<Handle> { if c.issuer == issuer { .Some(c.handle) } else { .None } }
+@inline pub fn Conn.handle(c: Conn, issuer: Issuer) -> Option<Handle> { if c.issuer == issuer { .Some(c.handle) } else { .None } }
+
+/// Forgets it without freeing anything, which is all that one provider can do about another's.
+pub fn Config.abandon(move c: Config) { let Config { issuer: _, handle: _ } = move c }
+pub fn Conn.abandon(move c: Conn) { let Conn { issuer: _, handle: _ } = move c }

@@ -78,7 +78,7 @@ priv fn parse(args: [str]) -> Options fails { Misuse } {
     }
 }
 
-priv fn identity(o: Options) -> ossl.Identity needs { std.sys.Fs } fails { Misuse, std.sys.IoError } {
+priv fn identity(o: Options) -> mssql_tls.Identity needs { std.sys.Fs } fails { Misuse, std.sys.IoError } {
     if o.pfx.len > 0 { return .Pfx { data: std.sys.Fs.read(o.pfx)?, password: std.Redacted.new(o.pfx_password.clone()) } }
     if o.cert.len == 0 || o.key.len == 0 { fail Misuse { why: "--tls-mode ${o.tls_mode} needs --cert and --key, or --pfx" } }
     .Pem { cert: std.sys.Fs.read(o.cert)?, key: std.sys.Fs.read(o.key)? }
@@ -93,7 +93,7 @@ priv fn security(o: Options) -> mssql_mock.Security needs { std.sys.Fs } fails {
     }
 }
 
-priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, ossl.Native }
+priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mssql_tls.Tls }
     fails { Misuse, std.sys.IoError, tds.Error, mssql_mock.ServerError } {
     let host: str = if o.host == "localhost" { "127.0.0.1" } else { o.host.clone() }
     let addr = try { std.sys.SocketAddr.parse_ip(host, o.port)? } catch { _ => fail Misuse { why: "--host needs an IP address, not '${o.host}'" } }
@@ -117,7 +117,7 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    provide { ossl.Native } {
+    provide { mssql_tls.awslc.Native } {
         let why: str = try {
             let o = parse(std.os.args())?
             if o.help { std.sys.Stdio.write_out(USAGE)?; return 0 }

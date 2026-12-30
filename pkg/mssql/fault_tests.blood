@@ -43,7 +43,7 @@ priv fn world(move scripts: Vec<mssql_mock.Script>) -> std.sync.Shared<std.sync.
 }
 
 /// Has the server do piece `n` of the work, and checks that the answer is the one to that.
-priv fn work(mut c: Client, n: i32, mut wrong: Option<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } fails { Error } {
+priv fn work(mut c: Client, n: i32, mut wrong: Option<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
     let r = c.call("work_$n", [])?
     if r.sets.len() != 1 || r.sets[0].rows != [[tds.Value.Int(n)]] { wrong = .Some("piece $n got another answer") }
 }
@@ -84,7 +84,7 @@ priv fn attacked_settings() -> Config {
 
 /// Logs in on the server that is there, wherever the way leads, and has it do piece 1.
 priv fn arrive(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let r: Result<(), Error> = try {
         let c = connect(attacked_settings())?
@@ -100,7 +100,7 @@ test "connecting, whatever fails" {
     let here = workshop()?
     here.settings.redirect = .Some(mssql_mock.Redirect { host: "other", port: FIRST_PORT + 1 })
     let there = workshop()?
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([move here, move there])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -114,7 +114,7 @@ test "connecting, whatever fails" {
 
 test "looking for an address that answers, whatever fails" {
     let there = workshop()?
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = std.sync.Shared.new_mutex<World>(World {
             scripts: [move there], addresses: ["10.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.1"], distance_ns: 100_000_000,
         })
@@ -130,7 +130,7 @@ test "looking for an address that answers, whatever fails" {
 
 /// Finds its instance twice, the second time to continue a lost session.
 priv fn search(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let all: Vec<(i32, Said)> = []
     let r: Result<(), Error> = try {
@@ -153,7 +153,7 @@ priv fn search(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
 test "finding an instance, whatever fails" {
     let there = workshop()?
     there.settings.instance = "ONE"
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = std.sync.Shared.new_mutex<World>(World { scripts: [move there], browser: [says(directions(.Some(FIRST_PORT))?)] })
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -167,7 +167,7 @@ test "finding an instance, whatever fails" {
 
 /// A session that is lost twice, once with a transaction open.
 priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let all: Vec<(i32, Said)> = []
     let r: Result<(), Error> = try {
@@ -218,7 +218,7 @@ priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
 // Slow machines may need more than the usual 30 seconds.
 @timeout(ms: 180_000) test "a session goes on, whatever fails" {
     let there = workshop()?
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([move there])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -232,7 +232,7 @@ priv fn carry_on(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
 
 /// Requests that are given up half way or take too long, with others after them.
 priv fn lose_patience(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let all: Vec<(i32, Said)> = []
     let late = false
@@ -270,7 +270,7 @@ test "time runs out, whatever fails" {
     slow.delay = std.time.seconds(20)
     there.on("slow", slow)?
     there.settings.attention_delay = std.time.millis(100)
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([move there])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -284,7 +284,7 @@ test "time runs out, whatever fails" {
 
 /// Does piece `n` on a connection of the pool, which must be as good as new. `last` is what its
 /// user does before giving it back.
-priv fn borrow(p: Pool, n: i32, last: str, mut wrong: Option<str>) -> Said needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native } {
+priv fn borrow(p: Pool, n: i32, last: str, mut wrong: Option<str>) -> Said needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } {
     // Waiting for a turn that never comes would take for ever.
     if p.permits.available_permits() != 2 { wrong = .Some("the pool has lost a place"); return .NotDone }
     match move (try p.acquire()) {
@@ -301,7 +301,7 @@ priv fn borrow(p: Pool, n: i32, last: str, mut wrong: Option<str>) -> Said needs
 
 /// Users of a pool who leave their connections in all kinds of states.
 priv fn share(p: Pool, shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let all: Vec<(i32, Said)> = []
     match move (try two(p)) {
@@ -370,7 +370,7 @@ priv fn assault_part(name: str, part: u64, options: crip.Options, scene: () -> O
 priv const PARTS: u64 = 8
 
 priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot, std.test.Asserts } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot, std.test.Asserts } {
     assault_part("pool", part, .{ depth: 2, max_runs: 50_000 }) {
         start_over(shore)
         match move (try Pool.open(attacked_settings(), .{ max_size: 2, wait_timeout: std.time.seconds(0) })) {
@@ -388,7 +388,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 // Over 32,000 runs in all, so they are shared out. Slow machines may still need more than the usual 30
 // seconds for a part. The layers have to be provided in the tests themselves.
 @timeout(ms: 180_000) test "a pool, whatever fails, part 1 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 0) } }
@@ -396,7 +396,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 2 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 1) } }
@@ -404,7 +404,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 3 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 2) } }
@@ -412,7 +412,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 4 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 3) } }
@@ -420,7 +420,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 5 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 4) } }
@@ -428,7 +428,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 6 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 5) } }
@@ -436,7 +436,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 7 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 6) } }
@@ -444,7 +444,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 }
 
 @timeout(ms: 180_000) test "a pool, whatever fails, part 8 of 8" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([workshop()?])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } { provide { Foe.Net, Foe.Dns, Foe.Poll, Foe.Clock } { attack_pool(shore, 7) } }
@@ -453,7 +453,7 @@ priv fn attack_pool(shore: std.sync.Shared<std.sync.Mutex<World>>, part: u64)
 
 /// Five rows, two at a time.
 priv fn copy_rows(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let copied = 0u64
     let six = Said.NotDone
@@ -490,7 +490,7 @@ priv fn copy_rows(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
 test "a bulk copy, whatever fails" {
     let there = workshop()?
     there.on("SELECT TOP (0) * FROM [t]", mssql_mock.Response.rows([tds.Column { name: "n", info: .int(4), flags: 9 }], []))?
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([move there])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
@@ -504,7 +504,7 @@ test "a bulk copy, whatever fails" {
 
 /// A session behind TLS that is lost once.
 priv fn keep_secrets(shore: std.sync.Shared<std.sync.Mutex<World>>, encrypt: Encrypt) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let wrong: Option<str> = .None
     let all: Vec<(i32, Said)> = []
     let r: Result<(), Error> = try {
@@ -526,10 +526,10 @@ priv fn keep_secrets(shore: std.sync.Shared<std.sync.Mutex<World>>, encrypt: Enc
 }
 
 test "TLS, whatever fails" {
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         for (encrypt, veil) in [(Encrypt.On, Veil.WrappedHandshake), (.Strict, .Handshake)] {
-            let limits = if veil == .Handshake { ossl.Limits { alpn: [tds.TDS_8_ALPN] } } else { ossl.Limits { tls12_only: true } }
-            let shore = std.sync.Shared.new_mutex<World>(World { scripts: [workshop()?], tls: .Some(ossl.Config.server(identity(), limits)?), veil })
+            let limits = if veil == .Handshake { mssql_tls.Limits { alpn: [tds.TDS_8_ALPN] } } else { mssql_tls.Limits { tls12_only: true } }
+            let shore = std.sync.Shared.new_mutex<World>(World { scripts: [workshop()?], tls: .Some(mssql_tls.Config.server(identity(), limits)?), veil })
             defer sink(move shore)
             provide { Sea(shore), Lookout(shore), Hours(shore) } {
                 crip.assault("$encrypt", .{}) {
@@ -570,7 +570,7 @@ priv fn leak(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str> {
 
 /// A session with a secret, which is lost once.
 priv fn keep_sealed(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, ossl.Native, crip.Plot } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto, crip.Plot } {
     let all: Vec<(i32, Said)> = []
     let r: Result<(), Error> = try {
         let config = attacked_settings()
@@ -593,7 +593,7 @@ priv fn keep_sealed(shore: std.sync.Shared<std.sync.Mutex<World>>) -> Option<str
 
 test "Always Encrypted, whatever fails" {
     let there = sealed_workshop()?
-    provide { crip.Plot.Live, ossl.Native } {
+    provide { crip.Plot.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
         let shore = world([move there])
         defer sink(move shore)
         provide { Sea(shore), Lookout(shore), Hours(shore) } {
