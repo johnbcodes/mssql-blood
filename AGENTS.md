@@ -13,6 +13,17 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<ty
 
 Older commits don't follow this format. Don't copy their style, and don't rewrite commits on `main` to match.
 
+## Blood versions and workarounds
+
+`.github/actions/setup-blood/action.yml` says how to move to a new version of Blood.
+
+`dev/blood-workarounds.md` lists the code that is written in a certain way only because a version of Blood needs it.
+
+- When an upgrade makes you work around a bug in Blood, add it to the list in the same change, with a link to the issue on `anomalyco/blood`, and put a comment with that link at the code. If there is no issue, ask before opening one. Code that follows an intended change in Blood is not a workaround.
+- Whenever you test this project against another version of Blood, check every entry: put the original code back in a copy of the repository, and run the entry's check with that version. `blood check` alone is not enough, since some code is refused only when it is built.
+- If the original code works again, restore it, and remove the entry and the comment. Otherwise, update "Last checked".
+- Say in your report which workarounds are still needed and which are not.
+
 ## Merging pull requests
 
 Commits are signed, and `main` keeps a linear history. Merge only when asked to, and only once the checks have passed.
