@@ -13,6 +13,12 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<ty
 
 Older commits don't follow this format. Don't copy their style, and don't rewrite commits on `main` to match.
 
+### Documentation skips CI
+
+Changes to nothing but Markdown files get a branch and pull request of their own, with `[skip ci]` on a line of its own in the body of every commit, above the trailers.
+
+Never use `[skip ci]` on a branch with other changes: GitHub looks only at the newest commit of a push, and would skip CI for all of them. Documentation that belongs to a code change goes on the branch with the code, without `[skip ci]`.
+
 ## Blood versions and workarounds
 
 `.github/actions/setup-blood/action.yml` says how to move to a new version of Blood.
@@ -33,5 +39,7 @@ Do not use GitHub's merge button or `gh pr merge`: "Rebase and merge" rewrites t
 gh pr checks <number> && gh api -X PATCH repos/johnbcodes/mssql-blood/git/refs/heads/main \
   -f sha="$(gh pr view <number> --json headRefOid --jq .headRefOid)" -F force=false
 ```
+
+A pull request with only documentation has no checks, so `gh pr checks` fails. Run only the `gh api` part of the command.
 
 GitHub then marks the pull request as merged. Never set `force=true`: if GitHub refuses because this is not a fast-forward, `main` has moved on. Then rebase the branch locally (`git fetch origin && git rebase origin/main <branch>`, which signs the commits again), push it with `git push --force-with-lease origin <branch>`, wait for the checks, and run the command again.
