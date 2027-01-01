@@ -20,6 +20,7 @@ This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/
 | `pkg/tds` | The TDS 7.4 and 8.0 wire format, without any I/O |
 | `pkg/mssql` | The client: queries, procedures, prepared statements, transactions, bulk copy, table-valued parameters, named instances, Microsoft Entra access tokens, connection pool, automatic reconnect, data classification, Always Encrypted |
 | `pkg/mssql_sql` | An adapter for Blood's own [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) package |
+| `pkg/mssql_entra` | Gets [Microsoft Entra access tokens](#getting-tokens) for service principals and managed identities |
 | `pkg/mssql_mock` | A mock SQL Server for tests |
 | `pkg/mssql_tls`, `pkg/mssql_crypto` | What the client needs of TLS and cryptography, as services that a program can provide in [more than one way](#tls-and-cryptography) |
 | `pkg/mssql_tls/awslc`, `pkg/mssql_crypto/awslc` | Both through AWS-LC, which is linked in |
@@ -176,7 +177,34 @@ Or fetch one when the server asks. It says what the token is for (`info.spn`) an
 let c = mssql.connect_with_token<MyError>(mssql.Config { host: "example.database.windows.net", database: "app" }) { info => fetch_token(info.spn, info.sts_url)? }?
 ```
 
-The client does not get tokens from Entra by itself.
+#### Getting tokens
+
+`mssql` itself does not talk to Entra. `mssql_entra` does, for service principals with a client secret and for managed identities:
+
+```blood
+let tokens = mssql_entra.Tokens.new(.Secret { tenant: "contoso.com", client_id: "...", secret: std.Redacted.new(move secret) }, .Public)?
+defer tokens.close()
+
+let c = mssql.connect_with_token<mssql_entra.Error>(mssql.Config { host: "example.database.windows.net", database: "app" }) { _info => tokens.get()? }?
+```
+
+`Pool.acquire_with_token` takes the same callback. `Tokens` keeps a token until five minutes before its end, so this does not ask Entra for every connection.
+
+- `mssql_entra.Credential.managed_identity("")` is the managed identity of wherever the program runs: a virtual machine, an App Service, a Function or a Container App. Pass the client ID of a user-assigned identity, or "" for the system-assigned one.
+- The secret goes only to the login server of the `Cloud` you name: `.Public`, `.UsGovernment` or `.China`. What the SQL server says about that, `info.sts_url`, is not used.
+- Certificates, federated credentials (such as AKS workload identity) and Azure Arc are not supported.
+
+It asks through Blood's `http.Client`, which your program provides. Blood calls its own HTTP and TLS packages early and unaudited; `tls.awslc` leaves the cryptography to AWS-LC.
+
+```blood
+provide { std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
+    provide { http.Client.Live } { run() }
+}
+```
+
+Azure gives out the tokens of managed identities over plain HTTP, from an address inside the machine. `http.Client.Live` refuses that, so provide `http.ClientFetch(.{ allow_http: true, allow_private_ips: true })` in its place.
+
+In your `package.blood`, `mssql_entra` needs `Dep { name: "mssql_entra", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }`, because `http` asks for all of these. `http` needs the same without `.Env`, and `tls.awslc` needs `allow_ffi: true, caps: [.Fs, .Random]`, both with `source: .Blood`. The `grants` are those in this project's `workspace.blood`.
 
 ## Develop
 
@@ -297,13 +325,14 @@ Compare only runs from the same machine and version of Blood. Times vary by a fe
 
 ### Mutation testing
 
-[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql`, `pkg/mssql_tls` and `pkg/mssql_crypto`, each with a settings file of its own.
+[Pathogen](https://github.com/drj613/pathogen) changes the code in small ways and checks that a test notices. It is a program of its own, which this project does not depend on. It covers `pkg/tds`, with the settings in `pathogen.json`, and `pkg/mssql`, `pkg/mssql_mock`, `pkg/mssql_sql`, `pkg/mssql_entra`, `pkg/mssql_tls` and `pkg/mssql_crypto`, each with a settings file of its own.
 
 ```sh
 pathogen                                          # tests every change to tds; allow half an hour or more
 pathogen --config pathogen-mssql.json             # the same for mssql
 pathogen --config pathogen-mssql_mock.json        # and for the mock server, in a few minutes
 pathogen --config pathogen-mssql_sql.json         # for the adapter to sql
+pathogen --config pathogen-mssql_entra.json       # for getting tokens from Entra
 pathogen --config pathogen-mssql_tls.json         # and for TLS, where leaks count too
 pathogen --config pathogen-mssql_crypto.json      # and for cryptography, the same
 pathogen pkg/tds/rpc.blood:60-80                  # only some lines
@@ -337,7 +366,8 @@ These are ordinary tests, so `blood test` runs them. The scene for the pool is s
 - [x] Bulk copy
 - [x] Table-valued parameters
 - [x] Microsoft Entra access tokens (tested only against the mock server)
-- [ ] Getting Entra tokens without outside help, for service principals and managed identities
+- [x] Getting Entra tokens for service principals with a secret, and for managed identities (not tested with real ones)
+- [ ] Getting Entra tokens with certificates, federated credentials and Azure Arc
 - [x] Always Encrypted, with master keys that the program has itself
 - [ ] Always Encrypted with keys in Azure Key Vault, and with secure enclaves
 - [ ] Kerberos
@@ -357,7 +387,7 @@ These are ordinary tests, so `blood test` runs them. The scene for the pool is s
 **Testing**
 
 - [x] Test named instances with a real SQL Server Browser
-- [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
+- [ ] Test Entra tokens on a live Azure SQL database, passed in, fetched on request, and from `mssql_entra`. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
 - [x] Test Always Encrypted against Microsoft's client for .NET, in both directions
 - [x] Fault-injection testing with [crip](https://github.com/drj613/crip)

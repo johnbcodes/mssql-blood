@@ -1,0 +1,272 @@
+/// Against a stub of `http.Client`, a small HTTP server on this machine, and `mssql_mock`.
+namespace mssql_entra
+
+bundle Machine = { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, mssql_tls.awslc.Native, mssql_crypto.awslc.Native }
+
+priv const GOOD: str = "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"first\"}"
+priv const SECOND: str = "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"second\"}"
+
+priv fn principal() -> Credential { .Secret { tenant: "contoso.com", client_id: "app 1", secret: std.Redacted.new("s&c=r+t%é") } }
+
+priv fn answer(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
+}
+
+/// The one request so far.
+priv fn sent() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    assert all.len() == 1
+    all[0].clone()
+}
+
+/// What somebody gets who asks once.
+priv fn once(move c: Credential, cloud: Cloud) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let t = Tokens.new(move c, cloud)?
+    defer t.close()
+    token_of(t)?
+}
+
+priv fn token_of(t: Tokens) -> str needs { http.Client, std.sys.Clock } fails { Error } { t.get()?.expose().clone() }
+
+test "a service principal asks with its secret" {
+    for (cloud, login, scope) in [
+        (Cloud.Public, "https://login.microsoftonline.com", "https%3A%2F%2Fdatabase.windows.net%2F.default"),
+        (Cloud.UsGovernment, "https://login.microsoftonline.us", "https%3A%2F%2Fdatabase.usgovcloudapi.net%2F.default"),
+        (Cloud.China, "https://login.partner.microsoftonline.cn", "https%3A%2F%2Fdatabase.chinacloudapi.cn%2F.default"),
+    ] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+            answer(200, GOOD)
+            assert once(principal(), cloud)? == "first"
+            let r = sent()
+            assert r.method is .Post && r.url == "$login/contoso.com/oauth2/v2.0/token"
+            assert r.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+            assert r.body == .Text { data: "grant_type=client_credentials&client_id=app+1&scope=$scope&client_secret=s%26c%3Dr%2Bt%25%C3%A9" }
+        }
+    }
+}
+
+test "how long and how large an answer may be" {
+    for c in [principal(), Credential.Machine {}, Credential.App { endpoint: "http://localhost", header: std.Redacted.new("h") }] {
+        let r = request_for(c, .Public)?
+        assert r.timeout == http.ClientTimeout { connect_ms: 3000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+        assert r.max_response_bytes == 1_048_576
+    }
+}
+
+test "a tenant stays within its part of the address" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        answer(200, GOOD)
+        let odd = Credential.Secret { tenant: "a/../b?c#d", client_id: "x", secret: std.Redacted.new("y") }
+        assert once(move odd, .Public)? == "first"
+        assert sent().url == "https://login.microsoftonline.com/a%2F..%2Fb%3Fc%23d/oauth2/v2.0/token"
+    }
+}
+
+test "a virtual machine asks the metadata service" {
+    for (id, more) in [("", ""), ("a b", "&client_id=a%20b")] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+            answer(200, "{\"access_token\":\"vm\",\"refresh_token\":\"\",\"expires_in\":\"3599\",\"expires_on\":\"1506484173\",\"token_type\":\"Bearer\"}")
+            assert once(.Machine { client_id: id.clone() }, .Public)? == "vm"
+            let r = sent()
+            assert r.method is .Get && r.headers.get("metadata") == .Some("true") && r.body.is_empty()
+            assert r.url == "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fdatabase.windows.net%2F$more"
+        }
+    }
+}
+
+test "an app asks the endpoint that Azure names" {
+    for (id, more) in [("", ""), ("m", "&client_id=m")] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+            answer(200, "{\"access_token\":\"app\",\"expires_on\":\"5000\",\"resource\":\"x\",\"token_type\":\"Bearer\"}")
+            assert once(.App { endpoint: "http://127.0.0.1:41/msi/token", header: std.Redacted.new("h1"), client_id: id.clone() }, .Public)? == "app"
+            let r = sent()
+            assert r.method is .Get && r.headers.get("x-identity-header") == .Some("h1")
+            assert r.url == "http://127.0.0.1:41/msi/token?api-version=2019-08-01&resource=https%3A%2F%2Fdatabase.windows.net%2F$more"
+        }
+    }
+}
+
+test "the managed identity of wherever we run" {
+    provide { std.sys.Env.Test } {
+        assert Credential.managed_identity("me") is .Machine { client_id } && client_id == "me"
+        std.sys.Env.Test.set("IDENTITY_ENDPOINT", "http://localhost/x")
+        assert Credential.managed_identity("me") is .Machine { .. }
+        std.sys.Env.Test.set("IDENTITY_HEADER", "h")
+        assert Credential.managed_identity("me") is .App { endpoint, header, client_id } && endpoint == "http://localhost/x" && header.expose() == "h" && client_id == "me"
+    }
+}
+
+test "a token is kept until five minutes before its end" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let t = Tokens.new(principal(), .Public)?
+        defer t.close()
+        answer(200, GOOD)
+        assert token_of(t)? == "first"
+        answer(200, SECOND)
+        std.sys.Clock.Test.advance(std.time.seconds(3298))
+        assert token_of(t)? == "first" && http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert token_of(t)? == "second" && http.ClientStubCtrl.request_count() == 2
+        assert token_of(t)? == "second" && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "the last token serves while there is no new one" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let t = Tokens.new(principal(), .Public)?
+        defer t.close()
+        answer(200, GOOD)
+        assert token_of(t)? == "first"
+        answer(400, "")
+        std.sys.Clock.Test.advance(std.time.seconds(3598))
+        assert token_of(t)? == "first" && http.ClientStubCtrl.request_count() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert (try token_of(t)) is .Err(.Refused { status: 400, .. })
+    }
+}
+
+test "what may pass is asked three times" {
+    let cases: Vec<(Credential, u16, u64)> = [
+        (principal(), 429, 3), (principal(), 500, 3), (principal(), 503, 3), (principal(), 404, 1), (principal(), 410, 1),
+        (principal(), 400, 1), (principal(), 401, 1), (principal(), 499, 1), (principal(), 302, 1), (principal(), 204, 1),
+        (Credential.Machine {}, 404, 3), (Credential.Machine {}, 410, 3), (Credential.Machine {}, 429, 3), (Credential.Machine {}, 500, 3), (Credential.Machine {}, 400, 1), (Credential.Machine {}, 403, 1),
+    ]
+    for (c, status, times) in cases {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+            answer(status, "")
+            assert (try once(c.clone(), .Public)) is .Err(.Refused { status: s, .. }) && s == status
+            assert http.ClientStubCtrl.request_count() == times
+            // One second, then two.
+            assert std.sys.Clock.now() == (if times == 3 { 3_000_000_000 } else { 0 })
+        }
+    }
+}
+
+/// Has the stub answer well once somebody has slept.
+priv layer Recovers: std.sys.Clock needs { std.sys.Clock, http.ClientStubCtrl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        answer(200, GOOD)
+    }
+}
+
+test "a second try can work" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, Recovers } {
+        answer(503, "")
+        assert once(principal(), .Public)? == "first" && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "the other side says why not" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let t = Tokens.new(principal(), .Public)?
+        defer t.close()
+        answer(401, "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS7000215: Invalid client secret provided.\",\"error_codes\":[7000215]}")
+        assert (try token_of(t)) == .Err(.Refused { status: 401, code: "invalid_client", message: "AADSTS7000215: Invalid client secret provided." })
+        for body in ["", "<html>", "[]", "{\"error\":{\"code\":1}}"] {
+            answer(400, body)
+            assert (try token_of(t)) == .Err(.Refused { status: 400, code: "", message: "" })
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Connect { detail: "no route" } }))
+        assert (try token_of(t)) is .Err(.Unreachable(why)) && std.text.contains(why, "no route") && !std.text.contains(why, "s%26c")
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { prefix: std.bytes.of_str("{\"access"), kind: .BodyRead { detail: "cut" } }))
+        assert (try token_of(t)) is .Err(.Unreachable(_))
+    }
+}
+
+/// When the token in this answer ends, if we asked at 1000.
+priv fn ends(body: str) -> Option<i64> { match move (try read_token(std.bytes.of_str(body), 1000)) { .Ok(k) => .Some(k.ends), .Err(_) => .None } }
+
+test "what an answer has to have" {
+    // Without a time it is used once.
+    assert ends("{\"access_token\":\"x\"}") == .Some(1000)
+    assert ends("{\"access_token\":\"x\",\"expires_in\":60,\"expires_on\":9}") == .Some(1060)
+    assert ends("{\"access_token\":\"x\",\"expires_in\":\"60\"}") == .Some(1060)
+    assert ends("{\"access_token\":\"x\",\"expires_on\":\"7000\"}") == .Some(7000)
+    assert ends("{\"access_token\":\"x\",\"expires_on\":7000}") == .Some(7000)
+    assert ends("{\"access_token\":\"x\",\"expires_in\":4294967295}") == .Some(4294968295)
+    for odd in ["4294967296", "18446744073709551615", "-1", "1.5", "\"soon\"", "\"\""] { assert ends("{\"access_token\":\"x\",\"expires_in\":$odd}") == .Some(1000) }
+    for bad in ["", "{}", "[]", "x", "{\"access_token\":\"\"}", "{\"access_token\":1}", "{\"access_token\":null}"] {
+        assert (try read_token(std.bytes.of_str(bad), 0)) is .Err(.Protocol(_))
+    }
+}
+
+test "credentials that make no sense" {
+    let bad: Vec<Credential> = [
+        .Secret { tenant: "", client_id: "a", secret: std.Redacted.new("b") },
+        .Secret { tenant: "a", client_id: "", secret: std.Redacted.new("b") },
+        .Secret { tenant: "a", client_id: "b", secret: std.Redacted.new("") },
+        .App { endpoint: "", header: std.Redacted.new("a") },
+        .App { endpoint: "http://localhost", header: std.Redacted.new("") },
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        for c in bad { assert (try once(c.clone(), .Public)) is .Err(.Usage(_)) }
+        let t = Tokens.new(.App { endpoint: "http://localhost", header: std.Redacted.new("a\r\nb: c") }, .Public)?
+        defer t.close()
+        assert (try token_of(t)) is .Err(.Usage(why)) && !std.text.contains(why, "b: c") && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+/// Answers one HTTP request, and returns it.
+priv fn serve_one(listener: std.os.Fd, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while !std.text.contains(text_of(got), "\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body"))?
+    text_of(got)
+}
+
+priv fn text_of(b: std.bytes.Bytes) -> str { try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" } }
+
+test "over real HTTP, which the client has to allow" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled } {
+        let listener = std.sys.Net.listen(.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/msi/token"
+        let app = Credential.App { endpoint, header: std.Redacted.new("h1") }
+        provide { http.Client.Live } {
+            assert (try once(app.clone(), .Public)) is .Err(.Unreachable(why)) && std.text.contains(why, "allow_http")
+        }
+        provide { http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+            scope {
+                let server = fork { serve_one(listener, GOOD)? }
+                let token = { errdefer server.cancel(); once(app.clone(), .Public)? }
+                let heard = server.join()?
+                assert token == "first"
+                assert std.text.starts_with(heard, "GET /msi/token?api-version=2019-08-01&resource=https%3A%2F%2Fdatabase.windows.net%2F HTTP/1.1\r\n")
+                assert std.text.contains(std.text.ascii_lower_str(heard), "\r\nx-identity-header: h1\r\n")
+            }
+        }
+    }
+}
+
+priv fn let_go(move state: std.sync.Mutex<mssql_mock.State>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+test "logging in to SQL Server with it" {
+    provide { Machine, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        answer(200, GOOD)
+        let state = std.sync.Mutex.new(mssql_mock.State.new()?)
+        defer let_go(move state)
+        let tokens = Tokens.new(principal(), .Public)?
+        defer tokens.close()
+        scope {
+            let mock = fork { mssql_mock.serve(.localhost(0), .Plain, state)? }
+            defer mock.cancel()
+            let config = mssql.Config { host: "localhost", port: mssql_mock.port_of(state)?, encrypt: .Never }
+            let c = mssql.connect_with_token<Error>(config) { _info => tokens.get()? }?
+            c.close()
+            let pool = mssql.Pool.open(move config, .{})?
+            defer pool.close()
+            let lease = pool.acquire_with_token<Error>() { _info => tokens.get()? }?
+            pool.release(move lease)
+            for i in 0..2u64 { assert state.with { mut s => s.connections[i].token_text() } == .Some("first") }
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}

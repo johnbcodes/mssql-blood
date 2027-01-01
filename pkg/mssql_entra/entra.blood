@@ -1,0 +1,219 @@
+/// Gets Microsoft Entra access tokens for Azure SQL.
+///
+///     let tokens = mssql_entra.Tokens.new(.Secret { tenant: "...", client_id: "...", secret: std.Redacted.new(move secret) }, .Public)?
+///     defer tokens.close()
+///     let c = mssql.connect_with_token<mssql_entra.Error>(config) { _info => tokens.get()? }?
+///
+/// Where the secret goes depends only on the `Cloud`, never on what the SQL server says.
+namespace mssql_entra
+
+/// The Azure that the database is in.
+@derive(Copy, Eq, Show)
+pub enum Cloud { Public, UsGovernment, China }
+
+/// Who asks for a token.
+pub enum Credential {
+    /// A service principal with a client secret. `tenant` is the directory's ID or one of its domains.
+    Secret { tenant: str, client_id: str, secret: std.Redacted<str> },
+    /// The managed identity of a virtual machine, which Azure's metadata service (IMDS) knows. An empty
+    /// `client_id` means the one that belongs to the machine itself.
+    Machine { client_id: str = "" },
+    /// The managed identity of an App Service, a Function or a Container App. Azure passes the program
+    /// `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`.
+    App { endpoint: str, header: std.Redacted<str>, client_id: str = "" },
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The credential makes no sense. Nothing was sent.
+    Usage(str),
+    /// There was no answer, or not a whole one.
+    Unreachable(str),
+    /// The answer was no: the HTTP status, and the code and explanation that came with it, if any.
+    Refused { status: u16, code: str, message: str },
+    /// The answer is not one that we understand.
+    Protocol(str),
+}
+
+/// How long before its end a token is replaced.
+priv const MARGIN_S: i64 = 300
+/// How often to ask in all, when the answer is to come back later.
+priv const TRIES: u64 = 3
+/// Tokens have a few KB.
+priv const MAX_ANSWER: u64 = 1 << 20
+priv const MACHINE_ENDPOINT: str = "http://169.254.169.254/metadata/identity/oauth2/token"
+
+/// A token, and when it ends in seconds since 1970.
+priv struct Kept { token: std.Redacted<str>, ends: i64 }
+
+/// Tokens for one identity. It keeps the last one until five minutes before its end, so a pool can ask
+/// for each connection. Tasks can share it by borrowing.
+pub struct Tokens {
+    priv credential: Credential,
+    priv cloud: Cloud,
+    priv kept: std.sync.Mutex<Option<Kept>>,
+}
+
+pub fn Tokens.new(move credential: Credential, cloud: Cloud) -> Tokens fails { Error } {
+    match credential {
+        .Secret { tenant, client_id, secret } => {
+            if tenant.len == 0 { fail .Usage("the tenant is empty") }
+            if client_id.len == 0 { fail .Usage("the client ID is empty") }
+            if secret.expose().len == 0 { fail .Usage("the client secret is empty") }
+        }
+        .Machine { .. } => {}
+        .App { endpoint, header, .. } => {
+            if endpoint.len == 0 { fail .Usage("the identity endpoint is empty") }
+            if header.expose().len == 0 { fail .Usage("the identity header is empty") }
+        }
+    }
+    Tokens { credential: move credential, cloud, kept: std.sync.Mutex.new(.None) }
+}
+
+/// Forgets the token.
+pub fn Tokens.close(move t: Tokens) {
+    let Tokens { kept, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// The managed identity of wherever the program runs: an App if Azure set its two variables, else a
+/// Machine. An empty `client_id` means the system-assigned identity.
+pub fn Credential.managed_identity(client_id: str) -> Credential needs { std.sys.Env } {
+    if std.sys.Env.var("IDENTITY_ENDPOINT") is .Some(endpoint) && std.sys.Env.var("IDENTITY_HEADER") is .Some(header) {
+        return .App { endpoint: endpoint.clone(), header: std.Redacted.new(header.clone()), client_id: client_id.clone() }
+    }
+    .Machine { client_id: client_id.clone() }
+}
+
+/// A token for Azure SQL, for `mssql.connect_with_token` or `Config.access_token`. If a new one cannot
+/// be had, the last one serves until its end. Tasks that ask at the same moment may each fetch one.
+pub fn Tokens.get(t: Tokens) -> std.Redacted<str> needs { http.Client, std.sys.Clock } fails { Error } {
+    if kept_for(t, MARGIN_S) is .Some(token) { return move token }
+    match move (try fetch(t.credential, t.cloud)) {
+        .Ok(new) => {
+            let token = std.Redacted.new(new.token.expose().to_owned())
+            t.kept.with { mut k => k = .Some(move new) }
+            token
+        }
+        .Err(why) => {
+            if kept_for(t, 0) is .Some(token) { return move token }
+            fail move why
+        }
+    }
+}
+
+/// The last token, if it lasts for more than `margin` seconds.
+priv fn kept_for(t: Tokens, margin: i64) -> Option<std.Redacted<str>> needs { std.sys.Clock } {
+    let now = now_s()
+    t.kept.with { mut k => if k is .Some(x) && x.ends - now > margin { .Some(std.Redacted.new(x.token.expose().to_owned())) } else { .None } }
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Who gives out tokens.
+priv fn Cloud.login(c: Cloud) -> str {
+    match c {
+        .Public => "https://login.microsoftonline.com",
+        .UsGovernment => "https://login.microsoftonline.us",
+        .China => "https://login.partner.microsoftonline.cn",
+    }
+}
+
+/// What the token is for.
+priv fn Cloud.resource(c: Cloud) -> str {
+    match c {
+        .Public => "https://database.windows.net/",
+        .UsGovernment => "https://database.usgovcloudapi.net/",
+        .China => "https://database.chinacloudapi.cn/",
+    }
+}
+
+priv fn fetch(c: Credential, cloud: Cloud) -> Kept needs { http.Client, std.sys.Clock } fails { Error } {
+    let request = request_for(c, cloud)?
+    let managed = !(c is .Secret { .. })
+    loop (tried: u64 = 1) {
+        let began = now_s()
+        let r = try { http.Client.execute(request)? } catch { e => fail .Unreachable(e.describe()) }
+        if r.status == 200 { break read_token(r.bytes(), began)? }
+        if tried == TRIES || !passes(r.status, managed) { fail refusal(r.status, r.bytes()) }
+        std.sys.Clock.sleep(std.time.seconds(tried.to_i64()))
+        continue(tried + 1)
+    }
+}
+
+/// Whether the same question may get another answer soon. The metadata service says 404 and 410 while
+/// it is being updated.
+priv fn passes(status: u16, managed: bool) -> bool {
+    status == 429 || status >= 500 || (managed && (status == 404 || status == 410))
+}
+
+priv fn request_for(c: Credential, cloud: Cloud) -> http.ClientRequest fails { Error } {
+    let request = match c {
+        .Secret { tenant, client_id, secret } => {
+            let url = cloud.login()
+            url.push("/")
+            std.url.encode_component(mut url, tenant)
+            url.push("/oauth2/v2.0/token")
+            let form = "grant_type=client_credentials&client_id="
+            std.url.encode_form(mut form, client_id)
+            form.push("&scope=")
+            // The resource ends with a slash already. mssql-rs asks for the same scope.
+            std.url.encode_form(mut form, cloud.resource())
+            form.push(".default")
+            form.push("&client_secret=")
+            std.url.encode_form(mut form, secret.expose())
+            headed(http.ClientRequest.post(url).with_text_body(form), "Content-Type", "application/x-www-form-urlencoded")?
+        }
+        .Machine { client_id } => headed(http.ClientRequest.get(question(MACHINE_ENDPOINT, "2018-02-01", cloud, client_id)), "Metadata", "true")?,
+        .App { endpoint, header, client_id } =>
+            headed(http.ClientRequest.get(question(endpoint, "2019-08-01", cloud, client_id)), "X-IDENTITY-HEADER", header.expose())?,
+    }
+    // Together with the other tries, this should fit into `mssql.Config.connect_timeout`.
+    request.with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }).with_max_response_bytes(MAX_ANSWER)
+}
+
+priv fn headed(move r: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    try { r.with_header(name, value)? } catch { _ => fail .Usage("the value for the header $name has a character that headers do not have") }
+}
+
+/// What to ask for a managed identity's token.
+priv fn question(endpoint: str, version: str, cloud: Cloud, client_id: str) -> str {
+    let url = "$endpoint?api-version=$version&resource="
+    std.url.encode_component(mut url, cloud.resource())
+    if client_id.len > 0 {
+        url.push("&client_id=")
+        std.url.encode_component(mut url, client_id)
+    }
+    url
+}
+
+/// `began` is when we asked, since the token's time already runs.
+priv fn read_token(body: [u8], began: i64) -> Kept fails { Error } {
+    let kept = try {
+        let c = std.json.Cursor.new(body)
+        let token = c.field("access_token")?.as_str()?
+        // App Service leaves out `expires_in`. Managed identities send numbers as text.
+        let ends = match number(c, "expires_in")? {
+            .Some(n) => began + n,
+            .None => number(c, "expires_on")? ?? began,
+        }
+        Kept { token: std.Redacted.new(token), ends }
+    } catch { _ => fail .Protocol("the answer has no token that we can read") }
+    if kept.token.expose().len == 0 { fail .Protocol("the token is empty") }
+    kept
+}
+
+/// A count of seconds, as a number or as text. None if it is missing, or too large to be one.
+priv fn number(c: std.json.Cursor, name: str) -> Option<i64> fails { std.json.Bad } {
+    let .Some(x) = c.opt_field(name)? else { return .None }
+    let n: Option<u64> = if x.kind()? is .Str { let s = x.as_str()?; try std.num.parse_u64(s) } else { try x.as_u64() }
+    if n is .Some(v) && v <= 0xFFFF_FFFF { .Some(v.to_i64()) } else { .None }
+}
+
+/// What the other side said. Entra explains itself in JSON, others may not.
+priv fn refusal(status: u16, body: [u8]) -> Error {
+    let c = std.json.Cursor.new(body)
+    .Refused { status, code: text_in(c, "error"), message: text_in(c, "error_description") }
+}
+
+priv fn text_in(c: std.json.Cursor, name: str) -> str { try { c.str_or(name, "")? } catch { _ => "" } }

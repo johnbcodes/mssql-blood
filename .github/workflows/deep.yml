@@ -108,6 +108,7 @@ jobs:
           - { package: mssql, config: pathogen-mssql.json, out: pathogen-report/mssql, max: 400 }
           - { package: mssql_mock, config: pathogen-mssql_mock.json, out: pathogen-report/mssql_mock, max: 1000 }
           - { package: mssql_sql, config: pathogen-mssql_sql.json, out: pathogen-report/mssql_sql, max: 1000 }
+          - { package: mssql_entra, config: pathogen-mssql_entra.json, out: pathogen-report/mssql_entra, max: 1000 }
           - { package: mssql_tls, config: pathogen-mssql_tls.json, out: pathogen-report/mssql_tls, max: 1000 }
           - { package: mssql_crypto, config: pathogen-mssql_crypto.json, out: pathogen-report/mssql_crypto, max: 1000 }
     env:

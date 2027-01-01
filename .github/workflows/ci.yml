@@ -135,6 +135,7 @@ jobs:
           - { package: mssql, config: pathogen-mssql }
           - { package: mssql_mock, config: pathogen-mssql_mock }
           - { package: mssql_sql, config: pathogen-mssql_sql }
+          - { package: mssql_entra, config: pathogen-mssql_entra }
           - { package: mssql_tls, config: pathogen-mssql_tls }
           - { package: mssql_crypto, config: pathogen-mssql_crypto }
     env:

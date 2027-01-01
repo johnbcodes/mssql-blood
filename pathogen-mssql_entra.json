@@ -1,0 +1,9 @@
+{
+    "mutate": ["pkg/mssql_entra"],
+    "tests": ["pkg/mssql_entra/entra_tests.blood"],
+    "ignoreCalls": ["Protocol", "Usage"],
+    "ignorePatterns": ["fuzz/artifacts", "fuzz/build", "fuzz/corpus"],
+    "output": "pathogen-report/mssql_entra",
+    "incremental": true,
+    "reporters": ["text", "json"]
+}
