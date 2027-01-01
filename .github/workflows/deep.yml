@@ -1,4 +1,4 @@
-name: Fuzzing and mutation testing
+name: Fuzzing, mutation testing and named instances
 
 # Twice a week, because GitHub deletes caches that nobody used for 7 days, and each run builds on the
 # one before. Not on the hour, when GitHub is busy.
@@ -59,6 +59,35 @@ jobs:
             fuzz/build/*.log
           if-no-files-found: ignore
           retention-days: 30
+
+  # Takes too long for every pull request, and only SQL Server on Windows has named instances.
+  named-instances:
+    name: Named instances
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-blood
+      - name: Install two instances of SQL Server
+        shell: pwsh
+        run: dev/named-instances.ps1 install
+      - name: Test them
+        shell: pwsh
+        run: |
+          . dev/windows-env.ps1
+          dev/named-instances.ps1 test
+      - name: Show what SQL Server says
+        if: failure()
+        shell: pwsh
+        run: |
+          $root = "$env:ProgramFiles\Microsoft SQL Server"
+          Get-ChildItem "$root\*\Setup Bootstrap\Log\Summary.txt", "$root\MSSQL*\MSSQL\Log\ERRORLOG" -ErrorAction Ignore |
+              ForEach-Object { "--- $_"; Get-Content $_ -Tail 100 }
+          exit 0
 
   mutation:
     name: Mutation testing of ${{ matrix.package }}

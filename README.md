@@ -234,7 +234,7 @@ blood test
 ```
 
 - `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
-- The live tests of named instances need two instances of SQL Server on Windows, such as Express, with TCP, SQL logins and SQL Server Browser turned on. Set `MSSQL_TEST_INSTANCES` and `MSSQL_TEST_INSTANCE_PASSWORD`, as described in `pkg/mssql/instance_live_tests.blood`. CI does not run them.
+- The live tests of named instances need two instances of SQL Server on Windows. As an administrator, `dev/named-instances.ps1 install` installs them, which accepts Microsoft's license terms, and `dev/named-instances.ps1 test` runs the tests. For instances of your own, see `pkg/mssql/instance_live_tests.blood`.
 - Connecting to `localhost` takes about a quarter of a second longer if the server listens only on IPv4, because Windows tries IPv6 first and is slow to say that nobody listens there. Use `127.0.0.1` for such a server.
 - Use PowerShell, not Git Bash. There, Blood finds a `tar` that cannot unpack AWS-LC, and says that it "failed to inspect native archive".
 - Windows fetches some trusted roots only when they are first needed, which AWS-LC does not ask it to do, so a valid certificate from a less common authority may be refused.
@@ -243,7 +243,7 @@ blood test
 
 GitHub checks every pull request and every push to `main`: `blood check` and `blood test` on Linux, macOS and Windows, and on Linux also the live tests, the memory checks and 20 seconds of fuzzing per target. Pull requests get warnings on changed lines that no test would miss.
 
-On Tuesdays and Fridays, `.github/workflows/deep.yml` fuzzes each target for 15 minutes and runs the mutation tests. They stop after a number of changes, and the next run goes on from there. [zizmor](https://docs.zizmor.sh) looks for security holes in the workflows. To check them yourself, run `zizmor --persona pedantic .`
+On Tuesdays and Fridays, `.github/workflows/deep.yml` fuzzes each target for 15 minutes, tests named instances on Windows, and runs the mutation tests. Those stop after a number of changes, and the next run goes on from there. [zizmor](https://docs.zizmor.sh) looks for security holes in the workflows. To check them yourself, run `zizmor --persona pedantic .`
 
 To use a new version of Blood, see `.github/actions/setup-blood/action.yml`.
 

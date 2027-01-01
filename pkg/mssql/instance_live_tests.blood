@@ -1,5 +1,6 @@
-/// Named instances with a real SQL Server Browser, which only SQL Server on Windows has. Without
-/// MSSQL_TEST_INSTANCES these tests do nothing, and pass.
+/// Named instances with a real SQL Server Browser, which only SQL Server on Windows has.
+/// `dev/named-instances.ps1` installs two and runs these tests on them. Without MSSQL_TEST_INSTANCES
+/// they do nothing, and pass.
 ///
 /// MSSQL_TEST_INSTANCES names two instances on this machine, such as `SQLEXPRESS,SECOND`, and
 /// MSSQL_TEST_INSTANCE_PASSWORD is the password of `sa` on both. They need TCP and SQL logins turned
