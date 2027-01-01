@@ -122,7 +122,8 @@ pub fn Pool.acquire(p: Pool) -> Lease
 /// It is closed instead if it is broken, in the middle of an answer or a bulk copy, or in a
 /// transaction, which the server then rolls back.
 pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mssql_tls.Tls } {
-    let sound = lease.client.phase is .Idle && !lease.client.in_transaction()
+    // `ask_afresh` refuses a connection that is not idle, before it sends anything.
+    let sound = !lease.client.in_transaction()
     hand_back(p, move lease, sound)
 }
 

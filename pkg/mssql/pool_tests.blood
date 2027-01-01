@@ -262,6 +262,33 @@ test "a pool keeps no connection that is in the middle of something" {
     }
 }
 
+test "a pool asks nothing of a connection that is not idle" {
+    let script = numbers_table()?
+    let last = mssql_mock.Response.affected(1)
+    last.close = true
+    script.on("last words", last)?
+    provide { Machine } {
+        with_client<Error>(move script) { mut _c, state =>
+            let p = pool_for(mssql_mock.port_of(state) ?? 0, .{ max_size: 1 })?
+            defer p.close()
+            // In the middle of an answer, in the middle of a bulk copy, and broken.
+            p.with<(), Error>() { mut c => c.start_batch("SELECT 1")? }?
+            p.with<(), Error>() { mut c => let _ = c.start_bulk("t", .{})?; c.bulk_row([.Int(1)])? }?
+            p.with<(), Error>() { mut c =>
+                let _ = c.batch("last words")?
+                await_silence(mut c)
+                assert (try c.batch("SELECT 1")) is .Err(_) && !c.is_open()
+            }?
+            let s = p.stats()
+            assert s.idle == 0 && s.in_use == 0 && s.invalidated == 3 && s.hits == 0
+            // The first is `_c`.
+            assert state.with { mut s => [x.resets for x in s.connections] } == [0, 0, 0, 0]
+            ping(p)?
+            assert p.stats().idle == 1
+        }?
+    }
+}
+
 test "a login that fails leaves its place free" {
     provide { Machine } {
         with_mock<Error>(.Plain) { state, port =>
