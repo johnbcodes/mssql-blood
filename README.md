@@ -1,5 +1,7 @@
 # mssql-blood
 
+[![Blood version](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjohnbcodes%2Fmssql-blood%2Fmain%2F.github%2Factions%2Fsetup-blood%2FSHA256SUMS.txt&search=blood-%28%5B0-9.%5D%2B%29-linux&replace=%241&label=Blood&color=8b0000)](https://github.com/anomalyco/blood/releases)
+
 A SQL Server client and mock server written in [Blood](https://blood-lang.org).
 
 This project is heavily influenced by Microsoft's [mssql-rs](https://github.com/microsoft/mssql-rs). It began as an effort to recreate that project's `mssql-tds` and `mssql-mock-tds` crates in Blood, and their source code was the main reference for its features and protocol details. The code is written anew for Blood and the API is different, so it is not a drop-in replacement.
