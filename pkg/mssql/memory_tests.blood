@@ -152,9 +152,16 @@ priv linear struct World {
 
 priv fn World.blame(mut w: World, what: str) { if w.trouble is .None { w.trouble = .Some(what.clone()) } }
 
+/// The number of a socket in memory, from the form in which the system's would come. That one is
+/// negative, so it is never a real socket's.
+priv fn number_of(raw: i32) -> u64 {
+    let first: i32 = match std.os.Fd.virtual(0) { .Some(fd) => std.os.into_raw(move fd), .None => 0 }
+    (first - raw).to_u64()
+}
+
 /// Which letterbox this is, if it is one.
 priv fn World.letterbox(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
-    let raw = fd.borrow().raw_fd().to_u64()
+    let raw = number_of(fd.borrow().raw_fd())
     if raw < FIRST_LETTERBOX { return .None }
     if w.letterboxes[raw - FIRST_LETTERBOX].closed { w.blame("$what on a closed letterbox") }
     .Some(raw - FIRST_LETTERBOX)
@@ -222,7 +229,7 @@ priv fn World.wait_for_ships(mut w: World, poller: u64, end: Option<u64>) -> Vec
 }
 
 priv fn World.line(mut w: World, fd: std.os.Fd, what: str) -> Option<u64> {
-    let raw = fd.borrow().raw_fd().to_u64()
+    let raw = number_of(fd.borrow().raw_fd())
     if raw < FIRST_FD || raw - FIRST_FD >= w.lines.len() { w.blame("$what on a socket that was never opened"); return .None }
     if w.lines[raw - FIRST_FD].closed { w.blame("$what on a closed socket"); return .None }
     if what != "closing" && w.voyage(raw) is .Some(_) { w.blame("$what before the connection is there") }
@@ -547,12 +554,12 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
             (fd, w.distance_ns == 0)
         }
         if no_way { fail std.sys.io_of(std.os.EHOSTUNREACH, "") }
-        let socket = std.os.from_raw(fd.to_i32())
+        let .Some(socket) = std.os.Fd.virtual(fd.to_u32()) else { fail unused() }
         if there { .Connected { fd: move socket } } else { .InProgress { fd: move socket } }
     }
     fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
         let failure = std.sync.Shared.with_mutex<World, Option<i32>>(shore) { mut w =>
-            let .Some(i) = w.voyage(fd.borrow().raw_fd().to_u64()) else { w.blame("finishing a connection that was not begun"); return .None }
+            let .Some(i) = w.voyage(number_of(fd.borrow().raw_fd())) else { w.blame("finishing a connection that was not begun"); return .None }
             if !(w.voyages[i].due is .Some(d) && d <= w.now) { w.blame("finishing a connection too early") }
             if w.voyages[i].watch is .Some(_) { w.blame("finishing a connection that is still watched") }
             w.voyages[i].over = true
@@ -627,7 +634,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
     }
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd().to_u64()
+        let raw = number_of(fd.borrow().raw_fd())
         std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
             for i in 0..w.voyages.len() { if w.voyages[i].fd == raw { w.voyages[i].closed = true } }
             if raw >= FIRST_ADRIFT && raw < FIRST_LETTERBOX { return }
@@ -639,7 +646,7 @@ priv layer Sea(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.
     fn socket(_f: std.sys.IpFamily, k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         if !(k is .Datagram) { fail unused() }
         let id = std.sync.Shared.with_mutex<World, u64>(shore) { mut w => w.letterboxes.push(Letterbox {}); w.letterboxes.len() - 1 }
-        std.os.from_raw((FIRST_LETTERBOX + id).to_i32())
+        std.os.Fd.virtual((FIRST_LETTERBOX + id).to_u32()) ?? fail unused()
     }
     fn connect_fd(fd: std.os.Fd, a: std.sys.SocketAddr) fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<World, ()>(shore) { mut w => if w.letterbox(fd, "connecting") is .Some(at) { w.letterboxes[at].to = .Some(a) } }
@@ -671,17 +678,17 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
         p
     }
     fn register(mut p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
-        if fd.to_u64() >= FIRST_LETTERBOX {
+        if number_of(fd) >= FIRST_LETTERBOX {
             let tag = std.sys.test_poll_tag(p)
             std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
                 let .Some(poller) = tag else { w.blame("watching mail with a closed poller"); return }
-                w.posts.push(Post { poller, letterbox: fd.to_u64() - FIRST_LETTERBOX, token: t.raw })
+                w.posts.push(Post { poller, letterbox: number_of(fd) - FIRST_LETTERBOX, token: t.raw })
             }
             return
         }
         let tag = std.sys.test_poll_tag(p)
         let sails = std.sync.Shared.with_mutex<World, bool>(shore) { mut w =>
-            let .Some(at) = w.voyage(fd.to_u64()) else { return false }
+            let .Some(at) = w.voyage(number_of(fd)) else { return false }
             let .Some(poller) = tag else { w.blame("watching a connection with a closed poller"); return true }
             if !i.contains(.Writable) { w.blame("a connection is there once it is writable") }
             w.voyages[at].watch = .Some((poller, t.raw))
@@ -695,9 +702,9 @@ priv layer Lookout(shore: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll 
     fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
         let tag = std.sys.test_poll_tag(p)
         std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
-            if w.voyage(fd.to_u64()) is .Some(at) { w.voyages[at].watch = .None }
+            if w.voyage(number_of(fd)) is .Some(at) { w.voyages[at].watch = .None }
             for i in 0..w.posts.len() {
-            if tag == .Some(w.posts[i].poller) && w.posts[i].letterbox + FIRST_LETTERBOX == fd.to_u64() { let _ = try w.posts.remove(i); return }
+            if tag == .Some(w.posts[i].poller) && w.posts[i].letterbox + FIRST_LETTERBOX == number_of(fd) { let _ = try w.posts.remove(i); return }
             }
         }
     }
@@ -775,6 +782,6 @@ priv fn watch(shore: std.sync.Shared<std.sync.Mutex<World>>, p: std.sys.Poller, 
     let tag = std.sys.test_poll_tag(p)
     std.sync.Shared.with_mutex<World, ()>(shore) { mut w =>
         let .Some(id) = tag else { w.blame("watching with a closed poller"); return }
-        w.pollers[id] = Watch { line: .Some(fd.to_u64() - FIRST_FD), reads: i.contains(.Readable), writes: i.contains(.Writable) }
+        w.pollers[id] = Watch { line: .Some(number_of(fd) - FIRST_FD), reads: i.contains(.Readable), writes: i.contains(.Writable) }
     }
 }

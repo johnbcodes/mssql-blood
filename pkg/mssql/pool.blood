@@ -184,9 +184,12 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
             (move found, s.drain_retired())
         }
         close_all(move old)
-        match move found {
-            .Ok(.Create { ticket }) => return .Vacant(move ticket),
-            .Ok(.Reused { value: idle, ticket }) => {
+        // In two steps because of https://github.com/anomalyco/blood/issues/14063. See dev/blood-workarounds.md.
+        // There are no more permits than places.
+        let .Ok(outcome) = move found else { fail .Exhausted }
+        match move outcome {
+            .Create { ticket } => return .Vacant(move ticket),
+            .Reused { value: idle, ticket } => {
                 let Idle { client: c, since } = move idle
                 let rested = now.saturating_sub(since)
                 match move (try wake(mut c, rested >= p.check_after_ns, .Some(now.saturating_add(RESET_NS)))) {
@@ -203,8 +206,6 @@ priv fn find_place(p: Pool) -> Place needs { std.sys.Net, std.sys.Poll, std.sys.
                     }
                 }
             }
-            // There are no more permits than places.
-            .Err(_) => fail .Exhausted,
         }
     }
     fail .Exhausted

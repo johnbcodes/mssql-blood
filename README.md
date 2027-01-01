@@ -203,7 +203,7 @@ Its `package.blood` needs `Dep { name: "mssql_tls.awslc", allow_ffi: true, caps:
 
 - To use something else, write a `layer` for one of the services. `pkg/mssql_tls/tls_tests.blood` has a small one in plain Blood. TDS 7.4 needs TLS 1.2, and TDS 8.0 needs TLS 1.3 with ALPN. Always Encrypted needs RSA with OAEP and PKCS #1 signatures, and AES-256 in CBC mode.
 - A program that never encrypts can provide `mssql_tls.Disabled`, and one without Always Encrypted `mssql_crypto.Disabled`. Neither needs any C.
-- Blood downloads AWS-LC as a finished library, checks it against the SHA-256 in `package.blood`, and links it in. Nothing has to be installed, neither to build nor to run. These are the files that Blood's own `tls.awslc` and `crypto.awslc` use. Those two packages cannot take the place of ours, since they lack TLS 1.2, AES-CBC and RSA.
+- Blood downloads AWS-LC as a finished library, checks it against the SHA-256 in `package.blood`, and links it in. Nothing has to be installed, neither to build nor to run. These are the files that Blood's own `tls.awslc` and `crypto.awslc` use. Those two packages cannot take the place of ours, since they lack TLS 1.2, AES-CBC and RSA-OAEP.
 - `mssql_tls.Trust.System`, the default, asks the operating system for its trusted certificates once, when the first connection needs them. A program notices later changes after a restart. `SSL_CERT_FILE` and `SSL_CERT_DIR` have no effect; use `Trust.Pem` for certificates of your own.
 - Servers that ask for new keys in the middle of a TLS 1.2 connection are refused, since AWS-LC does not do that.
 

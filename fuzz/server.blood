@@ -36,7 +36,7 @@ layer Server(script: std.sync.Shared<std.sync.Mutex<Script>>): Peer, std.sys.Net
             s.arrived.clear()
             s.sent.clear()
         }
-        .Connected { fd: std.os.from_raw(1000) }
+        .Connected { fd: std.os.Fd.virtual(0) ?? fail nothing_yet() }
     }
     fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Script, u64>(script) { mut s =>

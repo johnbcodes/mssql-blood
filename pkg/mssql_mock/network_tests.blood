@@ -2,8 +2,8 @@
 /// clock goes ahead only while the server sleeps.
 namespace mssql_mock
 
-priv const DOOR: i32 = 999
-priv const FIRST: i32 = 1000
+priv const DOOR: u32 = 999
+priv const FIRST: u32 = 1000
 
 /// What happens next, once the server has nothing left to do.
 priv enum Act {
@@ -61,7 +61,14 @@ priv struct Network {
 
 priv fn Network.blame(mut n: Network, what: str) { if n.trouble is .None { n.trouble = .Some(what.clone()) } }
 
-priv fn Network.line(mut n: Network, fd: i32, what: str) -> Option<u64> {
+/// The number of a socket in memory, from the form in which the system's would come. That one is
+/// negative, so it is never a real socket's.
+priv fn number_of(raw: i32) -> u32 {
+    let first: i32 = match std.os.Fd.virtual(0) { .Some(fd) => std.os.into_raw(move fd), .None => 0 }
+    (first - raw).to_u32()
+}
+
+priv fn Network.line(mut n: Network, fd: u32, what: str) -> Option<u64> {
     if fd < FIRST || (fd - FIRST).to_u64() >= n.lines.len() { n.blame("$what on no line"); return .None }
     let at = (fd - FIRST).to_u64()
     if n.lines[at].closed { n.blame("$what on a closed line"); return .None }
@@ -100,7 +107,7 @@ priv fn Network.news(mut n: Network) -> Vec<std.sys.PollEvent> {
 priv fn unused() -> std.sys.IoError { std.sys.io_of(std.os.EINVAL, "not in this network") }
 
 priv layer Wires(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Net {
-    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(DOOR) }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.Fd.virtual(DOOR) ?? fail unused() }
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 1433 }
     fn accept_nonblocking(_l: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let (code, id) = std.sync.Shared.with_mutex<Network, (i32, u64)>(net) { mut n =>
@@ -109,12 +116,12 @@ priv layer Wires(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Net {
             (code, n.lines.len())
         }
         if code != 0 { fail std.sys.io_of(code, "") }
-        std.os.from_raw(FIRST - 1 + id.to_i32())
+        std.os.Fd.virtual(FIRST - 1 + id.to_u32()) ?? fail unused()
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd()
+        let id = number_of(fd.borrow().raw_fd())
         let taken = std.sync.Shared.with_mutex<Network, Option<u64>>(net) { mut n =>
-            let .Some(at) = n.line(raw, "sending") else { return .None }
+            let .Some(at) = n.line(id, "sending") else { return .None }
             if n.lines[at].deaf { return .None }
             let count = tx.len() - from
             if n.lines[at].room is .Some(k) { count = std.num.min(count, k); n.lines[at].room = .Some(k - count) }
@@ -127,9 +134,9 @@ priv layer Wires(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Net {
         count
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd()
+        let id = number_of(fd.borrow().raw_fd())
         let (code, part) = std.sync.Shared.with_mutex<Network, (i32, Vec<u8>)>(net) { mut n =>
-            let .Some(at) = n.line(raw, "reading") else { return (std.os.EBADF, []) }
+            let .Some(at) = n.line(id, "reading") else { return (std.os.EBADF, []) }
             if n.lines[at].snaps { return (std.os.ECONNRESET, []) }
             let count = std.num.min(max, n.lines[at].inbox.len())
             if count == 0 { return (if n.lines[at].left { 0 } else { std.os.EAGAIN }, []) }
@@ -142,10 +149,10 @@ priv layer Wires(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Net {
         part.len()
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = std.os.into_raw(move fd)
+        let id = number_of(std.os.into_raw(move fd))
         std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
-            if raw == DOOR { if n.door_closed { n.blame("the door closes twice") }; n.door_closed = true; return }
-            if n.line(raw, "closing") is .Some(at) { n.lines[at].closed = true }
+            if id == DOOR { if n.door_closed { n.blame("the door closes twice") }; n.door_closed = true; return }
+            if n.line(id, "closing") is .Some(at) { n.lines[at].closed = true }
         }
     }
 
@@ -171,8 +178,8 @@ priv layer Watchman(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Poll
     fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
     fn register(mut _p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
-            if fd == DOOR { return }
-            if n.line(fd, "watching") is .Some(at) {
+            if number_of(fd) == DOOR { return }
+            if n.line(number_of(fd), "watching") is .Some(at) {
                 if n.lines[at].watched { n.blame("a line is watched twice") }
                 n.lines[at].watched = true
                 n.lines[at].token = t.raw
@@ -183,7 +190,7 @@ priv layer Watchman(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Poll
     }
     fn modify(mut _p: std.sys.Poller, fd: i32, t: std.sys.Token, i: std.sys.Interest) fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Network, ()>(net) { mut n =>
-            if n.line(fd, "watching") is .Some(at) {
+            if n.line(number_of(fd), "watching") is .Some(at) {
                 let (reads, writes) = (i.contains(.Readable), i.contains(.Writable))
                 if !n.lines[at].watched || n.lines[at].token != t.raw { n.blame("a change to what is not watched") }
                 if n.lines[at].reads == reads && n.lines[at].writes == writes { n.blame("a change that changes nothing") }
@@ -193,7 +200,7 @@ priv layer Watchman(net: std.sync.Shared<std.sync.Mutex<Network>>): std.sys.Poll
         }
     }
     fn deregister(mut _p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex<Network, ()>(net) { mut n => if n.line(fd, "looking away") is .Some(at) { n.lines[at].watched = false } }
+        std.sync.Shared.with_mutex<Network, ()>(net) { mut n => if n.line(number_of(fd), "looking away") is .Some(at) { n.lines[at].watched = false } }
     }
     /// Fails once the story is over, which ends the server.
     fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, t: Option<u64>) -> u64 fails { std.sys.IoError } {
@@ -419,7 +426,7 @@ test "what the poller is asked" {
 /// A client with TLS, as the server sees it. Its line is the network's first.
 priv fn caller(s: Server, phase: Phase) -> Client needs { mssql_tls.Tls } fails { std.sys.IoError } {
     Client {
-        fd: std.os.from_raw(FIRST), tls: open_tls(s)?, phase, wrapped: .new(65536), session: .new(0, true), tx: std.bytes.Bytes.new(), watched: READS,
+        fd: std.os.Fd.virtual(FIRST) ?? fail unused(), tls: open_tls(s)?, phase, wrapped: .new(65536), session: .new(0, true), tx: std.bytes.Bytes.new(), watched: READS,
     }
 }
 

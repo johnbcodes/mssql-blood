@@ -91,7 +91,7 @@ layer Stage(server: std.sync.Shared<std.sync.Mutex<Prompter>>): std.sys.Net, std
             let fresh: Option<mssql_tls.Conn> = if p.setup is .Some(c) { try c.open("") } else { .None }
             if std.mem.replace(mut p.tls, move fresh) is .Some(old) { old.close() }
         }
-        .Connected { fd: std.os.from_raw(1000) }
+        .Connected { fd: std.os.Fd.virtual(0) ?? fail unused() }
     }
     fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<Prompter, u64>(server) { mut p =>
