@@ -179,7 +179,7 @@ The client does not get tokens from Entra by itself.
 
 ## Develop
 
-So far this has been built and tested only with Blood 0.0.28, on Linux x86-64, Windows Server 2025 x86-64, and macOS 26 on Apple silicon. On Linux it needs Clang. For the others, see [macOS](#macos) and [Windows](#windows).
+So far this has been built and tested only with Blood 0.0.30, on Linux x86-64, Windows Server 2025 x86-64, and macOS 26 on Apple silicon. On Linux it needs Clang. For the others, see [macOS](#macos) and [Windows](#windows).
 
 ```sh
 blood check
