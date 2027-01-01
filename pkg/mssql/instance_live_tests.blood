@@ -1,0 +1,107 @@
+/// Named instances with a real SQL Server Browser, which only SQL Server on Windows has. Without
+/// MSSQL_TEST_INSTANCES these tests do nothing, and pass.
+///
+/// MSSQL_TEST_INSTANCES names two instances on this machine, such as `SQLEXPRESS,SECOND`, and
+/// MSSQL_TEST_INSTANCE_PASSWORD is the password of `sa` on both. They need TCP and SQL logins turned
+/// on, and Browser has to run. Their certificates are not checked.
+namespace mssql
+
+/// Settings for the first and the second instance, or `None` without them.
+priv fn neighbours() -> Option<(Config, Config)> needs { std.sys.Env } {
+    let .Some(names) = std.sys.Env.var("MSSQL_TEST_INSTANCES") else { return .None }
+    let Ok(both) = (try std.text.split_once(names, ",")) else { return .None }
+    .Some((resident(both.before), resident(both.after)))
+}
+
+priv fn resident(name: str) -> Config needs { std.sys.Env } {
+    let password = std.sys.Env.var("MSSQL_TEST_INSTANCE_PASSWORD") ?? ""
+    Config { host: "127.0.0.1", instance: name.clone(), user: "sa", password: std.Redacted.new(move password), trust: .Anyone, app_name: "live tests" }
+}
+
+/// The name and the port by which the server itself knows this connection.
+priv fn whereabouts(mut c: Client) -> (str, u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, mssql_tls.Tls, mssql_crypto.Crypto } fails { Error } {
+    let r = c.batch("SELECT CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)), local_tcp_port FROM sys.dm_exec_connections WHERE session_id = @@SPID")?
+    let .Int(port) = r.sets[0].rows[0][1].clone() else { fail .Protocol("no port") }
+    (text_of(r.sets[0].rows[0][0]), port.to_u16())
+}
+
+@tag("live") test "live: Browser tells two instances apart" {
+    provide { Real } {
+        let .Some((first, second)) = neighbours() else { return }
+        let ports: Vec<u16> = []
+        for config in [first, second] {
+            let port = find_port(config, .None)?
+            for (host, encrypt) in [("127.0.0.1", Encrypt.On), ("127.0.0.1", Encrypt.LoginOnly), ("localhost", Encrypt.On)] {
+                let same = config.clone()
+                same.host = host.clone()
+                same.encrypt = encrypt
+                let c = connect(same)?
+                defer c.close()
+                assert whereabouts(mut c)? == (config.instance.clone(), port)
+            }
+            ports.push(port)
+        }
+        assert ports[0] != ports[1]
+    }
+}
+
+@tag("live") test "live: Browser does not know every instance" {
+    provide { Real } {
+        let .Some((config, _)) = neighbours() else { return }
+        config.instance = "NOSUCHINSTANCE"
+        assert refusal(config) is .Some(.NoInstance(_))
+    }
+}
+
+@tag("live") test "live: a stale port does not lead to another instance" {
+    provide { Real } {
+        let .Some((first, second)) = neighbours() else { return }
+        let port = find_port(second, .None)?
+        let stale = Target { host: first.host.clone(), port, database: "", instance: first.instance.clone() }
+        match move (try greet(first, stale, false, .None)) {
+            .Ok(c) => { c.close(); assert false }
+            .Err(e) => assert e is .NoInstance(_)
+        }
+    }
+}
+
+@tag("live") test "live: a lost session finds its instance again" {
+    provide { Real } {
+        let .Some((first, second)) = neighbours() else { return }
+        for config in [first, second] {
+            let judge = connect(config)?
+            defer judge.close()
+            let c = connect(config)?
+            defer c.close()
+            let _ = c.batch("USE tempdb")?
+            let before = whereabouts(mut c)?
+            kill(mut judge, mut c)?
+            assert whereabouts(mut c)? == before && c.database == "tempdb"
+        }
+    }
+}
+
+/// Runs only with MSSQL_TEST_MOVES, since somebody has to restart the first instance meanwhile, on
+/// another port: set its TcpDynamicPorts to 0 in the registry, and restart its service.
+@tag("live") test "live: a session follows its instance to another port" {
+    provide { Real } {
+        if std.sys.Env.var("MSSQL_TEST_MOVES") is .None { return }
+        let .Some((config, _)) = neighbours() else { return }
+        config.reconnects = 60
+        config.reconnect_wait = std.time.millis(1000)
+        config.timeout = std.time.millis(90_000)
+        let c = connect(config)?
+        defer c.close()
+        let _ = c.batch("USE tempdb")?
+        let (name, port) = whereabouts(mut c)?
+        let now = port
+        for _i in 0..240 {
+            std.sys.Clock.sleep(std.time.millis(500))
+            let (still, at) = whereabouts(mut c)?
+            assert still == name && c.database == "tempdb"
+            now = at
+            if now != port { break }
+        }
+        assert now != port
+    }
+}

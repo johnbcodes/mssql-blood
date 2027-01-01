@@ -67,8 +67,7 @@ The client then asks SQL Server Browser on that machine for the port, over UDP 1
 
 If a firewall blocks UDP 1434, or Browser is not running, use the instance's port instead. Named pipes are not supported.
 
-> [!NOTE]
-> Asking Browser has only been tested against this project's mock server, because SQL Server on Linux has neither Browser nor named instances. That a server confirms its name was tested with SQL Server 2025.
+This was tested with two instances of SQL Server 2025 Express on Windows.
 
 ### Connection pool
 
@@ -235,6 +234,7 @@ blood test
 ```
 
 - `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
+- The live tests of named instances need two instances of SQL Server on Windows, such as Express, with TCP, SQL logins and SQL Server Browser turned on. Set `MSSQL_TEST_INSTANCES` and `MSSQL_TEST_INSTANCE_PASSWORD`, as described in `pkg/mssql/instance_live_tests.blood`. CI does not run them.
 - Connecting to `localhost` takes about a quarter of a second longer if the server listens only on IPv4, because Windows tries IPv6 first and is slow to say that nobody listens there. Use `127.0.0.1` for such a server.
 - Use PowerShell, not Git Bash. There, Blood finds a `tar` that cannot unpack AWS-LC, and says that it "failed to inspect native archive".
 - Windows fetches some trusted roots only when they are first needed, which AWS-LC does not ask it to do, so a valid certificate from a less common authority may be refused.
@@ -346,7 +346,7 @@ These are ordinary tests, so `blood test` runs them. The scene for the pool is s
 - [x] Automatic reconnect
 - [x] Data classification
 - [x] An adapter for Blood's `sql` package
-- [x] Named instances (Browser tested only against the mock server)
+- [x] Named instances
 - [x] Windows
 - [x] macOS
 
@@ -356,7 +356,7 @@ These are ordinary tests, so `blood test` runs them. The scene for the pool is s
 
 **Testing**
 
-- [ ] Test named instances with a real SQL Server Browser, which needs SQL Server on Windows.
+- [x] Test named instances with a real SQL Server Browser
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
 - [x] Test Always Encrypted against Microsoft's client for .NET, in both directions
