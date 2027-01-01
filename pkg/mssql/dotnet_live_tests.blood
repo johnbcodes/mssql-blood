@@ -1,0 +1,42 @@
+/// The middle part of `dev/dotnet-interop.sh`, which sets MSSQL_TEST_DOTNET to the name of the database that
+/// .NET made. Without that, this does nothing, and passes.
+namespace mssql
+
+priv fn must_seal(name: str, info: tds.TypeInfo, v: tds.Value) -> Param { Param { name: name.clone(), info: info.clone(), value: v.clone() }.encrypted() }
+
+@tag("live") test "live: values from and for .NET" {
+    provide { Real, std.sys.SystemStdio } {
+        let .Some(database) = std.sys.Env.var("MSSQL_TEST_DOTNET") else { return }
+        let .Some(config) = real(.On) else { return }
+        config.database = move database
+        config.master_keys = [dotnet_master()]
+        let c = connect(config)?
+        defer c.close()
+        // One key that .NET wrapped and one of our own.
+        let wrapped = dotnet_master().new_column_key()?
+        let _ = c.batch("CREATE COLUMN ENCRYPTION KEY k2 WITH VALUES (COLUMN_MASTER_KEY = m1, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = ${hex(wrapped)})")?
+        let cases = c.batch("SELECT type FROM cases ORDER BY n")?.sets[0].clone()
+        assert cases.rows.len() > 0
+        let wrong: Vec<str> = []
+        for n in 0..cases.rows.len() {
+            let t = text_of(cases.rows[n][0])
+            let done: Result<(), Error> = try {
+                let source = c.batch("SELECT v, given FROM plain_$n")?.sets[0].clone()
+                let info = source.columns[0].info.clone()
+                let (v, given) = (source.rows[0][0].clone(), source.rows[0][1].clone())
+                // A bulk copy adds fraction digits, but a parameter has to have them.
+                let exact = if given is .Decimal(_) { v.clone() } else { given.clone() }
+                let back = c.batch("SELECT d, r FROM theirs_$n ORDER BY n")?.sets[0].clone()
+                if back.rows != [[v.clone(), v.clone()], [.Null, .Null], [v.clone(), v.clone()]] { wrong.push("$n, $t: .NET's values came back as others") }
+                let _ = c.batch("CREATE TABLE ours_$n (d $t ${protected("k1", "DETERMINISTIC")} NULL, r $t ${protected("k2", "RANDOMIZED")} NULL, n int)")?
+                let _ = c.query("INSERT ours_$n VALUES (@d, @r, 1)", [must_seal("d", info, exact), must_seal("r", info, exact)])?
+                let _ = c.query("INSERT ours_$n VALUES (@d, @r, 2)", [must_seal("d", info, .Null), must_seal("r", info, .Null)])?
+                let _ = c.bulk_copy("ours_$n", .{ encrypted: ["d", "r"] }, [[given.clone(), given.clone(), .Int(3)]])?
+                let found = c.query("SELECT COUNT(*) FROM theirs_$n WHERE d = @d", [must_seal("d", info, exact)])?
+                if one(found) != .Int(2) { wrong.push("$n, $t: found ${one(found)} of .NET's values") }
+            }
+            if done is .Err(e) { wrong.push("$n, $t: ${e.text()}") }
+        }
+        none_wrong(wrong)
+    }
+}

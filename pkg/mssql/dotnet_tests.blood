@@ -1,0 +1,96 @@
+/// Always Encrypted, against values that Microsoft's client for .NET encrypted. They are in
+/// dotnet_values_tests.blood, which `dev/dotnet-interop.sh fixtures` writes.
+namespace mssql
+
+priv fn dotnet_master() -> MasterKey { MasterKey { path: DOTNET_PATH, pem: std.Redacted.new(MASTER_PEM.clone()) } }
+
+priv fn dotnet_key() -> tds.ColumnKey fails { std.Malformed } {
+    let k = key_as_sent(hex_of(DOTNET_WRAPPED)?)
+    k.wrapped[0].path = DOTNET_PATH
+    k
+}
+
+priv fn latin_bytes(s: [u8]) -> tds.Value { .Text(.CodePage { bytes: s.to_vec(), collation: .latin1() }) }
+
+/// What the script gave to .NET, in the order of `dotnet_values`. Where a column of a fixed length has two
+/// values, the second was shorter than the column.
+priv fn given_to_dotnet() -> Vec<(tds.TypeInfo, tds.Value)> {
+    let latin = tds.Collation.latin1()
+    let char6 = tds.TypeInfo { id: .Char, len: 6, collation: latin }
+    let nchar6 = tds.TypeInfo { id: .NChar, len: 12, collation: latin }
+    let binary4 = tds.TypeInfo { id: .Binary, len: 4 }
+    let money = tds.TypeInfo { id: .MoneyN, len: 8 }
+    let small_money = tds.TypeInfo { id: .MoneyN, len: 4 }
+    let datetime = tds.TypeInfo { id: .DateTimeN, len: 8 }
+    [
+        (.bit(), .Bit(true)), (.int(1), .TinyInt(255)), (.int(2), .SmallInt(-32768)), (.int(4), .Int(std.i32.MIN)), (.int(8), .BigInt(std.i64.MIN)),
+        (.float(4), .Real(-1.5)), (.float(8), .Float(1e300)),
+        (.decimal(5, 2), .Decimal(tds.Decimal { negative: true, lo: 12345, precision: 5, scale: 2 })),
+        (.decimal(5, 2), .Decimal(tds.Decimal { lo: 150, precision: 5, scale: 2 })),
+        (.decimal(38, 10), .Decimal(tds.Decimal { hi: 669260594276348691, lo: 14143994772844922133, precision: 38, scale: 10 })),
+        (tds.TypeInfo { id: .NumericN, len: 9, precision: 18, scale: 0 }, .Decimal(tds.Decimal { negative: true, lo: 999999999999999999, precision: 18, scale: 0 })),
+        (small_money.clone(), .SmallMoney(std.i32.MIN)), (small_money, .SmallMoney(std.i32.MAX)), (money.clone(), .Money(std.i64.MAX)), (money, .Money(-1)),
+        (tds.TypeInfo { id: .DateN, len: 3 }, .Date(3652058)),
+        (.time(.TimeN, 0), .Time(863990000000)), (.time(.TimeN, 3), .Time(452967890000)), (.time(.TimeN, 7), .Time(863999999999)),
+        (.time(.DateTime2N, 0), .DateTime2 { days: 738944, ticks: 452960000000 }), (.time(.DateTime2N, 3), .DateTime2 { days: 738944, ticks: 452967890000 }),
+        (.time(.DateTime2N, 7), .DateTime2 { days: 3652058, ticks: 863999999999 }),
+        (.time(.DateTimeOffsetN, 0), .DateTimeOffset { days: 738944, ticks: 245960000000, offset: 345 }),
+        (.time(.DateTimeOffsetN, 5), .DateTimeOffset { days: 738944, ticks: 758967890100, offset: -510 }),
+        (tds.TypeInfo { id: .DateTimeN, len: 4 }, .SmallDateTime { days: 65535, minutes: 1439 }),
+        (datetime.clone(), .DateTime { days: 2958463, ticks: 25919999 }), (datetime, .DateTime { days: -53690, ticks: 1 }),
+        (tds.TypeInfo { id: .Guid, len: 16 }, .Guid(std.Uuid { hi: 0x6F96_19FF_8B86_D011, lo: 0xB42D_00C0_4FC9_64FF })),
+        (.nvarchar(20), wide("żółć 🦀")), (.nvarchar(20), wide("")), (.nvarchar_max(), wide("ż")),
+        (nchar6.clone(), wide("ab    ")), (nchar6, wide("ab")),
+        (.varchar(20, latin), latin_bytes([0x63, 0x61, 0x66, 0xE9, 0x80])), (tds.TypeInfo { id: .VarChar, len: tds.MAX_LEN, collation: latin }, latin_bytes([0x78])),
+        (char6.clone(), latin_bytes([0x61, 0x62, 0x20, 0x20, 0x20, 0x20])), (char6, latin_bytes([0x61, 0x62])),
+        (.varbinary(20), .Binary([0, 0xFF])), (.varbinary(20), .Binary([])), (.varbinary_max(), .Binary([1, 2])),
+        (binary4.clone(), .Binary([1, 2, 0, 0])), (binary4, .Binary([1, 2])),
+    ]
+}
+
+/// An `assert` would not say what is wrong.
+priv fn none_wrong(wrong: Vec<str>) needs { std.sys.Stdio } {
+    for w in wrong { std.sys.Stdio.eprintln(w) }
+    assert wrong.is_empty()
+}
+
+test "a column key that .NET wrapped" {
+    provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
+        let (key, _at) = unwrap_any([dotnet_master()], dotnet_key()?)?
+        let known = cell_key(root())?
+        assert key.cipher == known.cipher && key.mac == known.mac && key.iv == known.iv
+        // Ours looks the same but for the random parts and the path's case, which newer versions of .NET keep.
+        let wrapped = hex_of(DOTNET_WRAPPED)?
+        let mine = wrap_key(dotnet_master(), root())?
+        let from = WRAPPED_HEADER_LEN
+        let to = from + DOTNET_PATH.len * 2
+        assert mine.len() == wrapped.len() && mine[0..from] == wrapped[0..from]
+        assert wrapped[from..to] == tds.Text.from_str(DOTNET_PATH).bytes() && mine[from..to] == tds.Text.from_str(std.text.lower(DOTNET_PATH)).bytes()
+    }
+}
+
+test "values that .NET encrypted" {
+    provide { std.sys.SystemStdio, mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
+        let (key, _at) = unwrap_any([dotnet_master()], dotnet_key()?)?
+        let theirs = dotnet_values()
+        let given = given_to_dotnet()
+        assert theirs.len() == given.len()
+        // Everything that went wrong, since one type often says something about the others.
+        let wrong: Vec<str> = []
+        for i in 0..given.len() {
+            let (name, same, random) = theirs[i]
+            let (info, v) = given[i]
+            // Short values fill a column of a fixed length on the way back.
+            let full = tds.Value.from_normal(v.normal(info)?, info)?
+            for (kind, sealed) in [(tds.DETERMINISTIC, same.clone()), (tds.RANDOMIZED, random.clone())] {
+                let l = lock_of(key, tds.Cipher { info: info.clone(), kind }, .varbinary_max())?
+                let back = opened_value(l, .Binary(hex_of(sealed)?))?
+                if back != full { wrong.push("$i, $name: $back is not $full") }
+                let plain = open_with(l, hex_of(sealed)?)?
+                if plain != v.normal(info)? { wrong.push("$i, $name: .NET encrypts ${hex(plain)}, not ${hex(v.normal(info)?)}") }
+                if kind == tds.DETERMINISTIC && sealed_value(l, v)? != .Binary(hex_of(sealed)?) { wrong.push("$i, $name: looks different") }
+            }
+        }
+        none_wrong(wrong)
+    }
+}

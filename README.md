@@ -155,7 +155,7 @@ let _ = c.query("UPDATE people SET name = @name WHERE id = @id", [mssql.Param.te
 - The server does not convert encrypted values. A parameter needs the column's type, or a smaller one of its kind: `int` for `bigint`, or `varchar(11)` for `char(11)`, but not `Param.text` for a `varchar`. `Param.sized` sets the size. Values can only be compared for equality, and only in `DETERMINISTIC` columns.
 - If the table's encryption changes, the next statement can fail once. The client then asks again.
 - A value that was changed, or whose key is missing, fails with `Error.Encryption`. The connection stays usable. A server that does not support Always Encrypted fails the login.
-- Values have the same format as in Microsoft's .NET client. Its Rust client, which this project otherwise follows, writes times with fewer than 7 fraction digits in another way.
+- Values have the same format as in Microsoft's .NET client, which is [tested](#always-encrypted-and-net). Its Rust client, which this project otherwise follows, writes times with fewer than 7 fraction digits in another way.
 - `Client.always_encrypted` turns it off for a while, to get the encrypted bytes as they are.
 
 Keys in Azure Key Vault or a Windows certificate store have to be exported first, and secure enclaves are not supported.
@@ -246,6 +246,18 @@ GitHub checks every pull request and every push to `main`: `blood check` and `bl
 On Tuesdays and Fridays, `.github/workflows/deep.yml` fuzzes each target for 15 minutes and runs the mutation tests. They stop after a number of changes, and the next run goes on from there. [zizmor](https://docs.zizmor.sh) looks for security holes in the workflows. To check them yourself, run `zizmor --persona pedantic .`
 
 To use a new version of Blood, see `.github/actions/setup-blood/action.yml`.
+
+### Always Encrypted and .NET
+
+```sh
+dev/sql-server.sh start
+dev/dotnet-interop.sh             # about 15 seconds, after the first run
+dev/dotnet-interop.sh fixtures    # also saves what .NET wrote
+```
+
+This checks that Microsoft's client for .NET and this one can read each other's encrypted values. .NET wraps a key and writes a column of every type. Blood reads and finds those values, and writes the same ones with a key of its own. Then .NET reads and finds them, and compares the bytes of the deterministic ones. All of it runs in Docker, so .NET need not be installed.
+
+`blood test` compares Blood with the values in `pkg/mssql/dotnet_values_tests.blood`, which needs neither a server nor .NET.
 
 ### Fuzzing
 
@@ -347,7 +359,7 @@ These are ordinary tests, so `blood test` runs them. The scene for the pool is s
 - [ ] Test named instances with a real SQL Server Browser, which needs SQL Server on Windows.
 - [ ] Test Entra tokens on a live Azure SQL database, both passed in and fetched on request. This needs a logical server with a Microsoft Entra admin, a firewall rule for the test machine, and a token for `https://database.windows.net/`.
 - [x] Fuzz testing with libFuzzer
-- [ ] Test Always Encrypted against values that Microsoft's own clients wrote, not just against their source code
+- [x] Test Always Encrypted against Microsoft's client for .NET, in both directions
 - [x] Fault-injection testing with [crip](https://github.com/drj613/crip)
 - [x] Mutation testing with [pathogen](https://github.com/drj613/pathogen)
 - [x] Memory checks of the C code with AddressSanitizer and UBSan
