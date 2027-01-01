@@ -234,7 +234,7 @@ blood test
 ```
 
 - `dev/sql-server.sh`, fuzzing and the memory checks need Linux, for which WSL will do. The live tests also run from Windows against a server in WSL: set `MSSQL_TEST_PORT`, `MSSQL_TEST_PASSWORD` and `MSSQL_TEST_CERT`, as described in `pkg/mssql/live_tests.blood`, and run `blood test --tag live`.
-- The live tests of named instances need two instances of SQL Server on Windows. As an administrator, `dev/named-instances.ps1 install` installs them, which accepts Microsoft's license terms, and `dev/named-instances.ps1 test` runs the tests. For instances of your own, see `pkg/mssql/instance_live_tests.blood`.
+- The live tests of named instances need two instances of SQL Server on Windows. `dev/named-instances.ps1 install` installs them, which accepts Microsoft's license terms. They run only between `dev/named-instances.ps1 start` and `dev/named-instances.ps1 stop`, never by themselves, and `dev/named-instances.ps1 test` runs the tests. For instances of your own, see `pkg/mssql/instance_live_tests.blood`.
 - Connecting to `localhost` takes about a quarter of a second longer if the server listens only on IPv4, because Windows tries IPv6 first and is slow to say that nobody listens there. Use `127.0.0.1` for such a server.
 - Use PowerShell, not Git Bash. There, Blood finds a `tar` that cannot unpack AWS-LC, and says that it "failed to inspect native archive".
 - Windows fetches some trusted roots only when they are first needed, which AWS-LC does not ask it to do, so a valid certificate from a less common authority may be refused.

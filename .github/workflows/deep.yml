@@ -75,6 +75,9 @@ jobs:
       - name: Install two instances of SQL Server
         shell: pwsh
         run: dev/named-instances.ps1 install
+      - name: Start them
+        shell: pwsh
+        run: dev/named-instances.ps1 start
       - name: Test them
         shell: pwsh
         run: |
